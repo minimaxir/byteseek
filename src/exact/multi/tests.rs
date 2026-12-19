@@ -51,7 +51,7 @@ fn packed_searcher_preserves_leftmost_longest_and_pattern_index_ties() {
         engine.packed_leftmost_longest.is_some()
     );
     assert!(engine.line_matcher.is_none());
-    assert!(engine.leftmost_longest.is_none());
+    assert!(engine.leftmost_longest.get().is_some_and(Option::is_none));
     assert_eq!(engine.standard().patterns_len(), patterns.len());
 
     let matches = searcher
@@ -357,6 +357,30 @@ fn anchored_line_counts_match_per_line_matching() {
 }
 
 #[test]
+fn large_pattern_sets_count_lines_with_standard_automaton() {
+    let patterns = (0..140)
+        .map(|index| format!("name-{index:03}").into_bytes())
+        .collect::<Vec<_>>();
+    let haystack = b"nothing here\nNAME-000 and name-139\nNAME-001\nname-000 again\n";
+
+    for case_mode in [CaseMode::Sensitive, CaseMode::AsciiInsensitive] {
+        let config = SearchConfig::builder().case_mode(case_mode).build();
+        let engine = MultiPatternEngine::new(&patterns, config).expect("patterns should compile");
+        let pattern_lengths = patterns.iter().map(Vec::len).collect::<Vec<_>>();
+
+        assert!(engine.line_matcher.is_none());
+        assert_eq!(
+            engine.folded_line_automaton.is_some(),
+            case_mode == CaseMode::AsciiInsensitive
+        );
+        assert_eq!(
+            engine.count_matching_lines(haystack, config, &pattern_lengths),
+            reference_line_count(&patterns, haystack, case_mode)
+        );
+    }
+}
+
+#[test]
 fn lazy_standard_automaton_from_folded_patterns_matches_an_eager_build() {
     let config = insensitive_config();
     let patterns = vec![b"WaRn".to_vec(), b"warn".to_vec(), b"ErRoR".to_vec()];
@@ -477,4 +501,103 @@ fn matching_line_bytes_counts_each_line_once() {
 
     assert_eq!(matching_line_bytes(haystack, &matches), 5 + 2);
     assert_eq!(matching_line_bytes(haystack, &[]), 0);
+}
+
+#[test]
+fn long_pattern_line_counts_use_direct_finders() {
+    let patterns = vec![b"a".repeat(2_048), b"b".repeat(2_048), b"c".repeat(2_048)];
+    let mut haystack = b"b".repeat(2_048);
+    haystack.extend_from_slice(b"\n");
+    haystack.extend_from_slice(&b"A".repeat(2_048));
+    haystack.extend_from_slice(b"\n");
+    haystack.extend_from_slice(&b"a".repeat(4_097));
+    haystack.extend_from_slice(b"\n");
+    haystack.extend_from_slice(&b"b".repeat(2_048));
+    haystack.extend_from_slice(b"\nnothing\n");
+
+    let pattern_lengths = patterns.iter().map(Vec::len).collect::<Vec<_>>();
+    for config in [SearchConfig::default(), insensitive_config()] {
+        let engine = MultiPatternEngine::new(&patterns, config).expect("valid patterns");
+        assert!(engine.packed_leftmost_longest.is_none());
+        assert!(engine.line_matcher.is_none());
+        assert!(engine.literal_line_search.is_some());
+        assert!(engine.folded_line_automaton.is_none());
+        assert_matches_automaton(&patterns, &haystack, config);
+
+        let mut visited = Vec::new();
+        let count = engine.visit_matching_lines(&haystack, config, &pattern_lengths, |at| {
+            visited.push(at);
+        });
+        assert_eq!(
+            count,
+            reference_line_count(&patterns, &haystack, config.case_mode())
+        );
+        assert!(visited.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+}
+
+#[test]
+fn mixed_pattern_lengths_keep_line_matcher() {
+    let patterns = vec![b"e".to_vec(), b"x".repeat(2_048), b"y".repeat(2_048)];
+    let haystack = b"e\n";
+    let pattern_lengths = patterns.iter().map(Vec::len).collect::<Vec<_>>();
+
+    for case_mode in [CaseMode::Sensitive, CaseMode::AsciiInsensitive] {
+        let config = SearchConfig::builder().case_mode(case_mode).build();
+        let engine = MultiPatternEngine::new(&patterns, config).expect("valid patterns");
+        assert!(engine.packed_leftmost_longest.is_none());
+        assert!(engine.literal_line_search.is_none());
+        assert!(engine.line_matcher.is_some());
+        assert_eq!(
+            engine.count_matching_lines(haystack, config, &pattern_lengths),
+            reference_line_count(&patterns, haystack, case_mode)
+        );
+    }
+}
+
+#[test]
+fn folded_direct_finders_respect_chunk_boundaries() {
+    let patterns = vec![b"a".repeat(2_048), b"b".repeat(2_048), b"c".repeat(2_048)];
+    let mut haystack = vec![b'x'; FOLDED_CHUNK_LEN - 100];
+    haystack.extend_from_slice(b"\n");
+    haystack.extend_from_slice(&b"A".repeat(2_048));
+    haystack.extend_from_slice(b"\n");
+    haystack.extend_from_slice(&b"b".repeat(2_048));
+    haystack.extend_from_slice(b"\n");
+    let pattern_lengths = patterns.iter().map(Vec::len).collect::<Vec<_>>();
+    let a_start = FOLDED_CHUNK_LEN - 100 + 1;
+    let b_start = a_start + 2_048 + 1;
+
+    for case_mode in [CaseMode::Sensitive, CaseMode::AsciiInsensitive] {
+        let config = SearchConfig::builder().case_mode(case_mode).build();
+        let engine = MultiPatternEngine::new(&patterns, config).expect("valid patterns");
+        assert!(engine.literal_line_search.is_some());
+        let mut visited = Vec::new();
+        let count = engine.visit_matching_lines(&haystack, config, &pattern_lengths, |at| {
+            visited.push(at);
+        });
+        let expected = if case_mode == CaseMode::Sensitive {
+            vec![b_start]
+        } else {
+            vec![a_start, b_start]
+        };
+        assert_eq!(count, expected.len());
+        assert_eq!(visited, expected);
+        assert_eq!(count, reference_line_count(&patterns, &haystack, case_mode));
+    }
+}
+
+#[test]
+fn constructor_validation_preserves_empty_pattern_errors() {
+    let config = SearchConfig::default();
+    assert_eq!(
+        MultiPatternEngine::new(&[], config).err(),
+        Some(crate::SearchError::EmptyPatternSet)
+    );
+
+    let patterns = [b"ok".to_vec(), Vec::new()];
+    assert_eq!(
+        MultiPatternEngine::new(&patterns, config).err(),
+        Some(crate::SearchError::EmptyPattern { index: 1 })
+    );
 }

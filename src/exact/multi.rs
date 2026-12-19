@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 
 use aho_corasick::{AhoCorasick, Match as AhoMatch, packed};
 use grep_regex::RegexMatcher;
-use memchr::{memchr, memrchr};
+use memchr::{memchr, memmem, memrchr};
 use smallvec::SmallVec;
 
 use super::{BlockPlan, LiteralScanner, STOP, collect_up_to, count_up_to};
@@ -16,6 +16,18 @@ use crate::{
 
 /// Bytes folded per chunk for ASCII-insensitive packed search; chunks extend to a line end.
 const FOLDED_CHUNK_LEN: usize = 32 * 1024;
+
+/// Pattern sets above this size bypass the literal regex line matcher.
+const LARGE_LINE_MATCHER_PATTERN_COUNT: usize = 128;
+/// Long literals bypass the regex line matcher; small sets may use direct finders instead.
+const LINE_MATCHER_MAX_PATTERN_LEN: usize = 64;
+/// Direct finders are only worthwhile when a long literal set is also small.
+const LITERAL_FINDER_MAX_PATTERNS: usize = 16;
+
+#[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
+const MAX_AUTOMATON_INDEX: usize = i32::MAX as usize - 1;
+#[cfg(target_pointer_width = "16")]
+const MAX_AUTOMATON_INDEX: usize = isize::MAX as usize - 1;
 
 /// Bytes per line-aligned block over which whole-word search chooses between searching only
 /// the matching lines and searching the block whole.
@@ -69,12 +81,21 @@ fn candidate_match_at(candidate: AhoMatch, offset: usize) -> Match {
     }
 }
 
+/// Owned finders for line counting; folded mode preserves byte offsets.
+#[derive(Debug, Clone)]
+struct LiteralLineSearch {
+    finders: Vec<memmem::Finder<'static>>,
+    fold_haystack: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct MultiPatternEngine {
-    /// Standard-semantics automaton. With a packed searcher it serves only overlapping,
-    /// whole-word, and parallel-boundary paths, so it is then built on first use.
+    /// Standard-semantics automaton, built on first use when another backend cannot serve the
+    /// requested operation.
     standard: OnceLock<AhoCorasick>,
-    leftmost_longest: Option<AhoCorasick>,
+    leftmost_longest: OnceLock<Option<AhoCorasick>>,
+    /// Original patterns used by the lazy automata when packed search is unavailable.
+    automaton_patterns: Vec<Vec<u8>>,
     /// Leftmost-longest SIMD searcher. When `fold_haystack`, it holds folded patterns and
     /// searches folded line-aligned chunks.
     packed_leftmost_longest: Option<Box<packed::Searcher>>,
@@ -86,24 +107,129 @@ pub(crate) struct MultiPatternEngine {
     config: SearchConfig,
     /// Literal line matcher for line counting without a packed searcher.
     line_matcher: Option<RegexMatcher>,
+    /// Sensitive automaton over folded patterns for insensitive line-count fallbacks.
+    folded_line_automaton: Option<AhoCorasick>,
+    /// Direct finders for a small set of long, line-local literals.
+    literal_line_search: Option<LiteralLineSearch>,
+}
+
+/// Returns whether the standard automaton can be built lazily. If the conservative bound is
+/// exceeded, callers build it eagerly to surface the backend's actual error.
+fn can_build_standard_lazily(patterns: &[Vec<u8>]) -> Result<bool, SearchError> {
+    if patterns.is_empty() {
+        return Err(SearchError::EmptyPatternSet);
+    }
+    if let Some((index, _)) = patterns
+        .iter()
+        .enumerate()
+        .find(|(_, pattern)| pattern.is_empty())
+    {
+        return Err(SearchError::EmptyPattern { index });
+    }
+    let total_len = patterns
+        .iter()
+        .try_fold(0_usize, |total, pattern| total.checked_add(pattern.len()));
+    // Bound states times their possible byte transitions and failure-match entries. This keeps
+    // lazy automaton construction from panicking on inputs that exceed backend state limits.
+    let work = total_len
+        .and_then(|total| total.checked_add(1))
+        .and_then(|states| states.checked_mul(patterns.len().saturating_add(256)));
+    Ok(total_len.is_some_and(|total| total <= MAX_AUTOMATON_INDEX)
+        && work.is_some_and(|work| work <= MAX_AUTOMATON_INDEX))
+}
+
+fn build_literal_line_search(
+    patterns: &[Vec<u8>],
+    config: SearchConfig,
+    packed: bool,
+) -> Option<LiteralLineSearch> {
+    if packed
+        || config.whole_word()
+        || config.overlapping()
+        || patterns.len() > LITERAL_FINDER_MAX_PATTERNS
+        || !patterns
+            .iter()
+            .all(|pattern| pattern.len() > LINE_MATCHER_MAX_PATTERN_LEN)
+        || patterns.iter().any(|pattern| pattern.contains(&b'\n'))
+    {
+        return None;
+    }
+
+    let fold_haystack = config.case_mode() == CaseMode::AsciiInsensitive;
+    let finders = patterns
+        .iter()
+        .map(|pattern| {
+            if fold_haystack {
+                let folded = fold_ascii_bytes(pattern);
+                memmem::Finder::new(folded.as_slice()).into_owned()
+            } else {
+                memmem::Finder::new(pattern.as_slice()).into_owned()
+            }
+        })
+        .collect();
+    Some(LiteralLineSearch {
+        finders,
+        fold_haystack,
+    })
 }
 
 impl MultiPatternEngine {
     pub(crate) fn new(patterns: &[Vec<u8>], config: SearchConfig) -> Result<Self, SearchError> {
+        let lazy_standard = can_build_standard_lazily(patterns)?;
         let packed_leftmost_longest = build_packed_searcher(patterns, config);
-        let (standard, leftmost_longest, line_matcher) = if packed_leftmost_longest.is_some() {
-            (OnceLock::new(), None, None)
+        let literal_line_search =
+            build_literal_line_search(patterns, config, packed_leftmost_longest.is_some());
+        let has_newline_patterns = patterns.iter().any(|pattern| pattern.contains(&b'\n'));
+        let all_long_patterns = patterns
+            .iter()
+            .all(|pattern| pattern.len() > LINE_MATCHER_MAX_PATTERN_LEN);
+        let use_line_matcher = packed_leftmost_longest.is_none()
+            && literal_line_search.is_none()
+            && patterns.len() <= LARGE_LINE_MATCHER_PATTERN_COUNT
+            && (has_newline_patterns || !all_long_patterns);
+        // Defer construction when the bound proves it safe; otherwise build now so `new`
+        // returns the backend's actual error instead of rejecting a valid pattern set.
+        let standard = if packed_leftmost_longest.is_some() || lazy_standard {
+            OnceLock::new()
         } else {
-            // Eager construction surfaces automaton errors from `new`.
-            (
-                OnceLock::from(build_automaton(
-                    patterns,
-                    config,
-                    aho_corasick::MatchKind::Standard,
-                )?),
-                build_automaton(patterns, config, aho_corasick::MatchKind::LeftmostLongest).ok(),
-                Some(build_line_matcher(patterns, config)?),
-            )
+            OnceLock::from(build_automaton(
+                patterns,
+                config,
+                aho_corasick::MatchKind::Standard,
+            )?)
+        };
+        let (standard, leftmost_longest, line_matcher, automaton_patterns) =
+            if packed_leftmost_longest.is_some() {
+                (standard, OnceLock::from(None), None, Vec::new())
+            } else {
+                (
+                    standard,
+                    OnceLock::new(),
+                    use_line_matcher
+                        .then(|| build_line_matcher(patterns, config))
+                        .transpose()?,
+                    patterns.to_vec(),
+                )
+            };
+        let folded_line_automaton = if packed_leftmost_longest.is_none()
+            && !config.boolean_queries()
+            && config.structured_mode().is_none()
+            && config.case_mode() == CaseMode::AsciiInsensitive
+            && !use_line_matcher
+            && literal_line_search.is_none()
+            && !has_newline_patterns
+        {
+            let folded_patterns = patterns
+                .iter()
+                .map(|pattern| fold_ascii_bytes(pattern))
+                .collect::<Vec<_>>();
+            Some(build_automaton(
+                &folded_patterns,
+                SearchConfig::default(),
+                aho_corasick::MatchKind::Standard,
+            )?)
+        } else {
+            None
         };
         let packed_patterns = match (&packed_leftmost_longest, config.case_mode()) {
             (None, _) => Vec::new(),
@@ -123,11 +249,14 @@ impl MultiPatternEngine {
             packed_patterns,
             standard,
             leftmost_longest,
+            automaton_patterns,
             fold_haystack: packed_leftmost_longest.is_some()
                 && config.case_mode() == CaseMode::AsciiInsensitive,
             packed_leftmost_longest,
             config,
             line_matcher,
+            folded_line_automaton,
+            literal_line_search,
         })
     }
 
@@ -151,19 +280,32 @@ impl MultiPatternEngine {
     fn standard(&self) -> &AhoCorasick {
         // Packed-eligible pattern sets are a few short literals, far below automaton limits,
         // and case folding commutes with ASCII-insensitive automaton construction.
+        let patterns = if self.packed_leftmost_longest.is_some() {
+            &self.packed_patterns
+        } else {
+            &self.automaton_patterns
+        };
         self.standard.get_or_init(|| {
-            build_automaton(
-                &self.packed_patterns,
-                self.config,
-                aho_corasick::MatchKind::Standard,
-            )
-            .expect("packed-eligible patterns always fit a standard automaton")
+            build_automaton(patterns, self.config, aho_corasick::MatchKind::Standard)
+                .expect("pattern sets always fit a standard automaton")
         })
     }
 
     #[inline]
     fn leftmost_longest(&self) -> &AhoCorasick {
         self.leftmost_longest
+            .get_or_init(|| {
+                if self.packed_leftmost_longest.is_some() {
+                    None
+                } else {
+                    build_automaton(
+                        &self.automaton_patterns,
+                        self.config,
+                        aho_corasick::MatchKind::LeftmostLongest,
+                    )
+                    .ok()
+                }
+            })
             .as_ref()
             .unwrap_or_else(|| self.standard())
     }

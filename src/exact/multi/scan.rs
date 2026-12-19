@@ -64,6 +64,30 @@ pub(super) fn build_packed_searcher(
     builder.build().map(Box::new)
 }
 
+pub(super) fn for_each_folded_chunk(haystack: &[u8], mut scan: impl FnMut(usize, &[u8]) -> bool) {
+    let mut folded = Vec::with_capacity(FOLDED_CHUNK_LEN.min(haystack.len()) + 128);
+    let mut chunk_start = 0_usize;
+    while chunk_start < haystack.len() {
+        let target = chunk_start.saturating_add(FOLDED_CHUNK_LEN);
+        let chunk_end = if target >= haystack.len() {
+            haystack.len()
+        } else {
+            next_line_start(haystack, target)
+        };
+        folded.clear();
+        folded.extend(
+            haystack[chunk_start..chunk_end]
+                .iter()
+                .copied()
+                .map(fold_ascii),
+        );
+        if !scan(chunk_start, &folded) {
+            return;
+        }
+        chunk_start = chunk_end;
+    }
+}
+
 impl MultiPatternEngine {
     /// Calls `scan(offset, piece)` on the haystack as packed search must see it: whole, or as
     /// folded line-aligned chunks when `fold_haystack`. `scan` returns `false` to stop.
@@ -76,28 +100,7 @@ impl MultiPatternEngine {
             scan(0, haystack);
             return;
         }
-
-        let mut folded = Vec::with_capacity(FOLDED_CHUNK_LEN.min(haystack.len()) + 128);
-        let mut chunk_start = 0_usize;
-        while chunk_start < haystack.len() {
-            let target = chunk_start.saturating_add(FOLDED_CHUNK_LEN);
-            let chunk_end = if target >= haystack.len() {
-                haystack.len()
-            } else {
-                next_line_start(haystack, target)
-            };
-            folded.clear();
-            folded.extend(
-                haystack[chunk_start..chunk_end]
-                    .iter()
-                    .copied()
-                    .map(fold_ascii),
-            );
-            if !scan(chunk_start, &folded) {
-                return;
-            }
-            chunk_start = chunk_end;
-        }
+        for_each_folded_chunk(haystack, scan);
     }
 
     /// Visits equal-end groups in automaton order without changing per-mode tie selection.
