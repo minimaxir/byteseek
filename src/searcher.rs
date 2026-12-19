@@ -274,11 +274,11 @@ impl Searcher {
     #[inline]
     pub(crate) fn contains_in_bytes(&self, haystack: &[u8]) -> bool {
         match &self.engine {
+            Engine::Single(engine) => engine.contains(haystack, self.config),
             Engine::Multi(engine) => engine.contains(haystack, self.config, &self.pattern_lengths),
-            Engine::Single(_)
-            | Engine::Approximate(_)
-            | Engine::Boolean(_)
-            | Engine::Structured(_) => self.find_first_in_bytes(haystack).is_some(),
+            Engine::Approximate(_) | Engine::Boolean(_) | Engine::Structured(_) => {
+                self.find_first_in_bytes(haystack).is_some()
+            }
         }
     }
 

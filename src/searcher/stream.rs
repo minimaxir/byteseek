@@ -115,6 +115,43 @@ impl Searcher {
         Ok((matching, total))
     }
 
+    /// Returns whether any match exists in text read from `reader`, stopping at the first match.
+    /// The caller must provide a non-structured, non-whole-word, byte-equivalent search.
+    #[cfg(feature = "cli")]
+    pub(crate) fn contains_in_reader(&self, mut reader: impl Read) -> io::Result<bool> {
+        debug_assert!(!matches!(self.engine, Engine::Structured(_)));
+        debug_assert!(!self.config.whole_word());
+        let mut buffer = vec![0_u8; STREAM_CHUNK_LEN];
+        let mut pending = 0_usize;
+        let carry_len = self.max_pattern_len.saturating_sub(1);
+        // Wait for a full pattern plus a fresh chunk before rescanning, so short reads cannot
+        // repeatedly scan the same carry.
+        let target = carry_len.saturating_add(STREAM_CHUNK_LEN);
+        loop {
+            if pending == buffer.len() {
+                buffer.resize(2 * buffer.len(), 0);
+            }
+            let read = match reader.read(&mut buffer[pending..]) {
+                Ok(0) => {
+                    return Ok(pending > 0 && self.contains_in_bytes(&buffer[..pending]));
+                }
+                Ok(read) => read,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            pending += read;
+            if pending < target && pending < buffer.len() {
+                continue;
+            }
+            if self.contains_in_bytes(&buffer[..pending]) {
+                return Ok(true);
+            }
+            let carry = carry_len.min(pending);
+            buffer.copy_within(pending - carry..pending, 0);
+            pending = carry;
+        }
+    }
+
     /// Counts the matching lines of `bytes`, whole lines in memory that need not be UTF-8, on
     /// this thread and as [`Searcher::count_matching_lines_in_reader`] counts them. Needs a
     /// searcher that is not structured.
@@ -265,6 +302,74 @@ mod tests {
                 searcher.count_nonmatching_lines_in_bytes(text.as_bytes()),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn presence_reader_finds_matches_across_read_boundaries() {
+        let long = "a".repeat(STREAM_CHUNK_LEN + 17);
+        let searchers = [
+            Searcher::new(["needle", "absent"], SearchConfig::default()),
+            Searcher::new(["needle"], SearchConfig::default()),
+            Searcher::new([long.as_str()], SearchConfig::default()),
+        ];
+        let texts = [
+            "needle\n".to_owned(),
+            format!("{}needle\n", "x".repeat(STREAM_CHUNK_LEN - 3)),
+            format!("{}needle\n", "x".repeat(STREAM_CHUNK_LEN)),
+            "x".repeat(2 * STREAM_CHUNK_LEN),
+            format!("prefix{long}suffix\n"),
+        ];
+
+        for searcher in searchers {
+            let searcher = searcher.expect("test searchers compile");
+            for text in &texts {
+                let expected = searcher.contains(text);
+                for step in [1, 3, 7, STREAM_CHUNK_LEN, usize::MAX] {
+                    let reader = ShortReads {
+                        remaining: text.as_bytes(),
+                        step,
+                    };
+                    let found = searcher
+                        .contains_in_reader(reader)
+                        .expect("a reader of bytes in memory does not fail");
+                    assert_eq!(found, expected, "{searcher:?} with reads of {step}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn presence_reader_handles_ascii_insensitive_boundaries() {
+        let config = SearchConfig::builder()
+            .case_mode(CaseMode::AsciiInsensitive)
+            .build();
+        let searchers = [
+            Searcher::new(["NeEdLe", "absent"], config),
+            Searcher::new(["nEeDlE"], config),
+        ];
+        let texts = [
+            "NEEDLE\n".to_owned(),
+            format!("{}NEEDLE\n", "x".repeat(STREAM_CHUNK_LEN - 3)),
+            format!("{}needle\n", "x".repeat(STREAM_CHUNK_LEN)),
+            "x".repeat(2 * STREAM_CHUNK_LEN),
+        ];
+
+        for searcher in searchers {
+            let searcher = searcher.expect("test searchers compile");
+            for text in &texts {
+                let expected = searcher.contains(text);
+                for step in [1, 7, STREAM_CHUNK_LEN, usize::MAX] {
+                    let reader = ShortReads {
+                        remaining: text.as_bytes(),
+                        step,
+                    };
+                    let found = searcher
+                        .contains_in_reader(reader)
+                        .expect("a reader of bytes in memory does not fail");
+                    assert_eq!(found, expected, "{searcher:?} with reads of {step}");
+                }
+            }
         }
     }
 

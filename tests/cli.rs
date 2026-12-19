@@ -290,6 +290,18 @@ fn structured_patterns_parse_each_file_in_the_format_its_extension_names() {
 }
 
 #[test]
+fn inferred_structured_presence_does_not_match_literal_text() {
+    let root = structured_fixture();
+    fs::write(root.path().join("literal.json"), br#"{"value":"$.name"}"#)
+        .expect("literal JSON should be written");
+
+    let output = byteseek(root.path(), &["-l", "$.name", "api.json", "literal.json"]);
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout(&output), "api.json\n");
+}
+
+#[test]
 fn parse_walks_only_files_of_its_format_unless_globs_choose() {
     let root = structured_fixture();
 

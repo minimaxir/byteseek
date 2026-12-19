@@ -1,5 +1,7 @@
 use memchr::memmem;
-use memchr::{memchr_iter, memchr2_iter};
+use std::sync::OnceLock;
+
+use memchr::{memchr, memchr_iter, memchr2, memchr2_iter};
 
 use super::{BlockPlan, LiteralScanner, STOP};
 use crate::profiles;
@@ -75,43 +77,48 @@ fn visit_single_byte_candidates(
 
 #[derive(Debug, Clone)]
 pub(crate) struct SinglePatternEngine {
-    /// Block scanners for long haystacks: case-sensitive and ASCII-insensitive.
-    scanners: Option<[LiteralScanner; 2]>,
+    /// Block scanners for long haystacks, built only when a plan needs them.
+    scanners: OnceLock<Option<[LiteralScanner; 2]>>,
     pattern: Vec<u8>,
     finder: memmem::Finder<'static>,
-    anchor: (usize, u8),
-    shift: [usize; 256],
+    anchor: OnceLock<(usize, u8)>,
+    shift: OnceLock<[usize; 256]>,
 }
 
 impl SinglePatternEngine {
     pub(crate) fn new(pattern: Vec<u8>) -> Self {
-        let mut shift = [pattern.len(); 256];
-        if pattern.len() > 1 {
-            let last = pattern.len() - 1;
-            for (index, byte) in pattern.iter().take(last).copied().enumerate() {
-                shift[usize::from(byte)] = last - index;
-            }
-        }
         let finder = memmem::Finder::new(pattern.as_slice()).into_owned();
-        let anchor = select_anchor(pattern.as_slice());
-        // Single bytes use byte search.
-        let scanner = |case_mode| LiteralScanner::new(std::slice::from_ref(&pattern), case_mode);
-        let scanners = (pattern.len() > 1)
-            .then(|| scanner(CaseMode::Sensitive).zip(scanner(CaseMode::AsciiInsensitive)))
-            .flatten()
-            .map(<[LiteralScanner; 2]>::from);
         Self {
-            scanners,
+            scanners: OnceLock::new(),
             pattern,
             finder,
-            anchor,
-            shift,
+            anchor: OnceLock::new(),
+            shift: OnceLock::new(),
         }
+    }
+
+    fn anchor(&self) -> (usize, u8) {
+        *self
+            .anchor
+            .get_or_init(|| select_anchor(self.pattern.as_slice()))
+    }
+
+    fn shift(&self) -> &[usize; 256] {
+        self.shift.get_or_init(|| {
+            let mut shift = [self.pattern.len(); 256];
+            if self.pattern.len() > 1 {
+                let last = self.pattern.len() - 1;
+                for (index, byte) in self.pattern.iter().take(last).copied().enumerate() {
+                    shift[usize::from(byte)] = last - index;
+                }
+            }
+            shift
+        })
     }
 
     /// The pattern byte anchored searches look for: its first least frequent byte.
     pub(crate) fn anchor_byte(&self) -> u8 {
-        self.anchor.1
+        self.anchor().1
     }
 
     #[inline]
@@ -189,6 +196,21 @@ impl SinglePatternEngine {
         matches
     }
 
+    fn scanners(&self) -> Option<&[LiteralScanner; 2]> {
+        self.scanners
+            .get_or_init(|| {
+                if self.pattern.len() <= 1 {
+                    return None;
+                }
+                let scanner =
+                    |case_mode| LiteralScanner::new(std::slice::from_ref(&self.pattern), case_mode);
+                scanner(CaseMode::Sensitive)
+                    .zip(scanner(CaseMode::AsciiInsensitive))
+                    .map(<[LiteralScanner; 2]>::from)
+            })
+            .as_ref()
+    }
+
     /// The block scanner for `config` with its plan for `haystack`, if usable: patterns of
     /// two or more bytes, long haystacks, and no word boundaries.
     #[inline]
@@ -196,7 +218,7 @@ impl SinglePatternEngine {
         if config.whole_word() {
             return None;
         }
-        let [sensitive, insensitive] = self.scanners.as_ref()?;
+        let [sensitive, insensitive] = self.scanners()?;
         let scanner = match config.case_mode() {
             CaseMode::Sensitive => sensitive,
             CaseMode::AsciiInsensitive => insensitive,
@@ -285,6 +307,26 @@ impl SinglePatternEngine {
     }
 
     pub(crate) fn contains(&self, haystack: &[u8], config: SearchConfig) -> bool {
+        if !config.whole_word() {
+            match config.case_mode() {
+                CaseMode::Sensitive => {
+                    if self.pattern.len() == 1 {
+                        return memchr(self.pattern[0], haystack).is_some();
+                    }
+                    return self.finder.find(haystack).is_some();
+                }
+                CaseMode::AsciiInsensitive if self.pattern.len() == 1 => {
+                    let lower = fold_ascii(self.pattern[0]);
+                    let upper = unfold_ascii(lower);
+                    return if lower == upper {
+                        memchr(lower, haystack).is_some()
+                    } else {
+                        memchr2(lower, upper, haystack).is_some()
+                    };
+                }
+                CaseMode::AsciiInsensitive => {}
+            }
+        }
         self.find_first(haystack, config).is_some()
     }
 

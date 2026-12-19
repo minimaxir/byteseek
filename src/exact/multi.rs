@@ -451,6 +451,20 @@ impl MultiPatternEngine {
         config: SearchConfig,
         pattern_lengths: &[usize],
     ) -> bool {
+        if !config.whole_word()
+            && !config.overlapping()
+            && let Some(searcher) = &self.packed_leftmost_longest
+        {
+            if !self.fold_haystack {
+                return searcher.find(haystack).is_some();
+            }
+            let mut found = false;
+            self.for_each_packed_chunk(haystack, |_, chunk| {
+                found = searcher.find(chunk).is_some();
+                !found
+            });
+            return found;
+        }
         if config.whole_word() || self.packed_leftmost_longest.is_some() {
             self.find_first(haystack, config, pattern_lengths).is_some()
         } else {

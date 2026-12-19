@@ -878,6 +878,32 @@ impl FileSearcher<'_> {
             && self.tally.is_none()
     }
 
+    /// Whether presence output can be produced by a direct streaming search.
+    pub fn presence_by_stream(&self) -> bool {
+        matches!(
+            self.mode,
+            Mode::Quiet | Mode::FilesWithMatches | Mode::FilesWithoutMatch
+        ) && self.searches_whole_text()
+            && !self.structured
+            && self.line_local
+            && !self.searcher.config().whole_word()
+            && self.searcher.matches_bytes_as_text()
+    }
+
+    /// Searches for presence directly from `reader` and writes the selected path or status.
+    pub fn presence_stream(
+        &self,
+        path: &[u8],
+        reader: impl Read,
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
+        let found = self
+            .searcher
+            .contains_in_reader(reader)
+            .context("read failed")?;
+        Ok(self.write_presence(path, found, out))
+    }
+
     /// Whether a file searched in pieces of whole lines gives the output it gives searched
     /// whole. Structured documents parse whole, `--pretty` lays a file's lines out together,
     /// and the presence and match counts of searchers whose matches can span lines search the

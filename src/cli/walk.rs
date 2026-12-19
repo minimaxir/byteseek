@@ -355,6 +355,14 @@ impl<'a> Walker<'a> {
         emit: Option<Emit<'_>>,
     ) -> Result<bool> {
         let streams = self.files.streams();
+        if self.files.presence_by_stream()
+            && !source.binary.stops()
+            && !(streams && source.reads_in_parallel())
+        {
+            return self
+                .files
+                .presence_stream(source.name, source.reader, &mut output.bytes);
+        }
         if !source.binary.stops()
             && self.files.counts_by_stream()
             && !(streams && source.reads_in_parallel())
