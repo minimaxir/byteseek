@@ -42,6 +42,26 @@ fn approximate_search_respects_ascii_case_and_whole_word() {
 }
 
 #[test]
+fn approximate_case_insensitive_search_keeps_exact_maximal_match() {
+    let config = SearchConfig::builder()
+        .case_mode(CaseMode::AsciiInsensitive)
+        .max_edit_distance(Some(1))
+        .build();
+    let searcher = build_searcher(&["Claude"], config);
+    let haystack = "https://www.anthropic.com/news/claude-sonnet-4-5";
+    let start = haystack.find("claude").expect("the exact word is present");
+
+    assert_eq!(
+        searcher.find(haystack),
+        vec![Match {
+            start,
+            end: start + "claude".len(),
+            pattern_index: 0,
+        }]
+    );
+}
+
+#[test]
 fn approximate_search_supports_overlapping_matches() {
     let config = SearchConfig::builder()
         .overlapping(true)
