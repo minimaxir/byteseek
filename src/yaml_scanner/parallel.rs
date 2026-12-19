@@ -4,7 +4,7 @@ use memchr::{memmem, memrchr};
 
 use super::lines::{count_indent, sequence_item_prefix};
 use super::{YamlScanState, close_yaml_frames, update_yaml_sequence_path, yaml_traverse_values};
-use crate::chunks::map_chunks;
+use crate::chunks::map_chunks_deferred;
 use crate::profiles;
 
 /// Smallest document traversed in parallel chunks.
@@ -43,7 +43,7 @@ where
         }
     };
 
-    let chunks = map_chunks(plan.starts.len(), |chunk| {
+    let chunks = map_chunks_deferred(plan.starts.len(), |chunk| {
         let mut state = plan.start_states[chunk].clone();
         let (output, reached) = scan(chunk_range(chunk), &mut state);
         (output, reached.map(|position| link(chunk, position, state)))
@@ -129,7 +129,7 @@ impl YamlChunkPlan {
             return None;
         }
 
-        let segments = map_chunks(starts.len() - 1, |chunk| {
+        let segments = map_chunks_deferred(starts.len() - 1, |chunk| {
             ItemLines::in_range(bytes, &finder, starts[chunk]..starts[chunk + 1])
         });
         let mut start_states = Vec::with_capacity(starts.len());

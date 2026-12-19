@@ -3,7 +3,7 @@ use std::ops::Range;
 use hashbrown::HashMap;
 use memchr::{memchr, memchr_iter, memchr2, memrchr};
 
-use crate::chunks::map_chunks;
+use crate::chunks::map_chunks_deferred;
 use crate::jq_path::{append_array_segment, append_dotted_key_span};
 use crate::json_scanner::collection::{HitPath, collect_hits, push_hit};
 use crate::occurrences::Needle;
@@ -251,7 +251,7 @@ where
     }
     bounds.push(bytes.len());
 
-    let summaries = map_chunks(bounds.len() - 1, |chunk| {
+    let summaries = map_chunks_deferred(bounds.len() - 1, |chunk| {
         summarize_toml_headers(bytes, bounds[chunk]..bounds[chunk + 1])
     });
     let mut state = TomlScanState::new();
@@ -289,7 +289,7 @@ where
             update_toml_table_path(bytes, position, &mut state, 0)?;
         }
     }
-    map_chunks(chunks.len(), |chunk| {
+    map_chunks_deferred(chunks.len(), |chunk| {
         let (range, state) = &chunks[chunk];
         scan(range.clone(), state.clone())
     })

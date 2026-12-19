@@ -5,7 +5,7 @@ use super::collection::HitPath;
 pub(super) use super::traversal::{PrefilteredSplitScan, PrefilteredState};
 use super::traversal::{TraversalHooks, fold_visit, never_prune, scan_value_recursive};
 use super::{member_header, next_item, object_member};
-use crate::chunks::map_chunks;
+use crate::chunks::map_chunks_deferred;
 use crate::jq_path::{append_array_segment, append_json_key_segment};
 use crate::profiles;
 
@@ -14,7 +14,7 @@ pub(crate) const PARALLEL_SCAN_LEN: usize = 128 * 1024;
 /// Smallest group of array elements handed to one parallel scan task.
 const MIN_GROUP_LEN: usize = 16 * 1024;
 /// Element groups per rayon thread, so work stealing can balance uneven groups.
-const GROUPS_PER_THREAD: usize = 4;
+const GROUPS_PER_THREAD: usize = 8;
 
 /// A recursive scalar scan whose results can be split across array elements.
 pub(super) trait SplitScan: Sync {
@@ -174,7 +174,7 @@ fn scan_array_split<S: SplitScan>(
     };
 
     let counts = if S::READS_PATHS {
-        map_chunks(starts.len() - 1, |group| {
+        map_chunks_deferred(starts.len() - 1, |group| {
             1 + shape
                 .starts_between(bytes, starts[group], starts[group + 1])
                 .count()
@@ -195,7 +195,7 @@ fn scan_array_split<S: SplitScan>(
         depth,
         path,
     };
-    let groups = map_chunks(starts.len(), |group| {
+    let groups = map_chunks_deferred(starts.len(), |group| {
         let stop = starts.get(group + 1).copied().unwrap_or(usize::MAX);
         let mut state = scan.new_state();
         let (element_count, end) =

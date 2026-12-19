@@ -2,12 +2,50 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 thread_local! {
     /// Whether this non-worker thread is currently draining a queue.
     static CALLER_IS_DRAINING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A result slot for a chunk. Deferred map-only queues use `OnceLock`, since each result is
+/// written once and consumed after all workers finish. Other queues need to take results while
+/// workers are still running, so they use a mutex.
+enum ResultSlot<R> {
+    Mutex(Mutex<Option<R>>),
+    Once(OnceLock<Mutex<R>>),
+}
+
+impl<R> ResultSlot<R> {
+    fn set(&self, result: R) {
+        match self {
+            Self::Mutex(slot) => {
+                *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
+            }
+            Self::Once(slot) => assert!(
+                slot.set(Mutex::new(result)).is_ok(),
+                "result slot written twice"
+            ),
+        }
+    }
+
+    fn take(&self) -> Option<R> {
+        match self {
+            Self::Mutex(slot) => slot.lock().unwrap_or_else(PoisonError::into_inner).take(),
+            Self::Once(_) => unreachable!("once slots are consumed after mapping"),
+        }
+    }
+
+    fn into_inner(self) -> Option<R> {
+        match self {
+            Self::Mutex(slot) => slot.into_inner().unwrap_or_else(PoisonError::into_inner),
+            Self::Once(slot) => slot
+                .into_inner()
+                .map(|mutex| mutex.into_inner().unwrap_or_else(PoisonError::into_inner)),
+        }
+    }
 }
 
 /// Chunks handed out in order to whichever threads ask, with a result slot per chunk.
@@ -16,7 +54,7 @@ struct ChunkQueue<'m, R, M> {
     /// Each slot is written once, by the thread that maps its chunk, and taken by the caller,
     /// which polls slots in order when it merges early. The locks only make `R: Send` enough,
     /// rather than `Sync`; a single lock would be contended when all helpers finish at once.
-    results: Vec<Mutex<Option<R>>>,
+    results: Vec<ResultSlot<R>>,
     /// The next unclaimed chunk.
     next: AtomicUsize,
     /// Helper tasks spawned so far, and the cap.
@@ -82,21 +120,26 @@ impl<R: Send, M: Fn(usize) -> R + Sync> ChunkQueue<'_, R, M> {
                 scope.spawn(|scope| self.drain(scope, Some(&self.unfinished), do_nothing));
             }
             let result = (self.map)(index);
-            // Poisoning can't leave a slot half written, so it is safe to ignore.
-            *self.results[index]
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(result);
+            self.results[index].set(result);
             between();
         }
     }
 }
 
 impl<R, M> ChunkQueue<'_, R, M> {
+    /// Consumes all result slots after mapping has finished.
+    fn into_results(self) -> Vec<R> {
+        self.results
+            .into_iter()
+            .map(|slot| slot.into_inner().expect("every chunk has a result"))
+            .collect()
+    }
+
     /// Passes `merge` the results from chunk `merged` up to the first one not yet mapped,
     /// advancing `merged` past them.
     fn merge_ready(&self, merged: &mut usize, merge: &mut impl FnMut(usize, R)) {
         while let Some(slot) = self.results.get(*merged) {
-            let Some(result) = slot.lock().unwrap_or_else(PoisonError::into_inner).take() else {
+            let Some(result) = slot.take() else {
                 return;
             };
             merge(*merged, result);
@@ -145,7 +188,16 @@ impl<R, M> ChunkQueue<'_, R, M> {
 ///
 /// Panics if `map` does, after in-flight chunks finish.
 pub(crate) fn map_chunks<R: Send>(chunk_count: usize, map: impl Fn(usize) -> R + Sync) -> Vec<R> {
-    map_with_helpers::<false, _>(chunk_count, map)
+    map_with_helpers::<false, false, _>(chunk_count, map)
+}
+
+/// Maps chunks like [`map_chunks`], but consumes results after all workers finish instead of
+/// taking them from mutex-protected slots as they become ready.
+pub(crate) fn map_chunks_deferred<R: Send>(
+    chunk_count: usize,
+    map: impl Fn(usize) -> R + Sync,
+) -> Vec<R> {
+    map_with_helpers::<false, true, _>(chunk_count, map)
 }
 
 /// Like [`map_chunks`], but nested calls also spawn helpers. For tree-shaped work whose
@@ -158,16 +210,16 @@ pub(crate) fn map_nested_chunks<R: Send>(
     chunk_count: usize,
     map: impl Fn(usize) -> R + Sync,
 ) -> Vec<R> {
-    map_with_helpers::<true, _>(chunk_count, map)
+    map_with_helpers::<true, false, _>(chunk_count, map)
 }
 
 /// Shared body of [`map_chunks`] and, with `NESTED_HELPERS`, [`map_nested_chunks`].
-fn map_with_helpers<const NESTED_HELPERS: bool, R: Send>(
+fn map_with_helpers<const NESTED_HELPERS: bool, const DEFER_RESULTS: bool, R: Send>(
     chunk_count: usize,
     map: impl Fn(usize) -> R + Sync,
 ) -> Vec<R> {
     let mut results = Vec::with_capacity(chunk_count);
-    merge_with_helpers::<NESTED_HELPERS, false, _>(chunk_count, map, |_, result| {
+    merge_with_helpers::<NESTED_HELPERS, false, DEFER_RESULTS, _>(chunk_count, map, |_, result| {
         results.push(result);
     });
     results
@@ -188,7 +240,7 @@ pub(crate) fn merge_chunks<R: Send>(
     map: impl Fn(usize) -> R + Sync,
     merge: impl FnMut(usize, R),
 ) {
-    merge_with_helpers::<false, true, _>(chunk_count, map, merge);
+    merge_with_helpers::<false, true, false, _>(chunk_count, map, merge);
 }
 
 /// Maps chunk indexes `0..chunk_count` like [`merge_chunks`] and joins the elements of their
@@ -268,7 +320,12 @@ pub(crate) fn release_unused_capacity<T>(buffer: &mut Vec<T>) {
 
 /// Shared body of the chunk maps. Unless `MERGE_EARLY`, `merge` only runs once every chunk
 /// is mapped, for results that are cheap to collect.
-fn merge_with_helpers<const NESTED_HELPERS: bool, const MERGE_EARLY: bool, R: Send>(
+fn merge_with_helpers<
+    const NESTED_HELPERS: bool,
+    const MERGE_EARLY: bool,
+    const DEFER_RESULTS: bool,
+    R: Send,
+>(
     chunk_count: usize,
     map: impl Fn(usize) -> R + Sync,
     mut merge: impl FnMut(usize, R),
@@ -283,7 +340,15 @@ fn merge_with_helpers<const NESTED_HELPERS: bool, const MERGE_EARLY: bool, R: Se
     }
     let queue = ChunkQueue {
         map: &map,
-        results: (0..chunk_count).map(|_| Mutex::new(None)).collect(),
+        results: (0..chunk_count)
+            .map(|_| {
+                if DEFER_RESULTS {
+                    ResultSlot::Once(OnceLock::new())
+                } else {
+                    ResultSlot::Mutex(Mutex::new(None))
+                }
+            })
+            .collect(),
         next: AtomicUsize::new(0),
         helpers: AtomicUsize::new(0),
         max_helpers,
@@ -310,7 +375,15 @@ fn merge_with_helpers<const NESTED_HELPERS: bool, const MERGE_EARLY: bool, R: Se
         queue.drain(scope, None, &mut merge_mapped);
         queue.await_helpers(started.elapsed(), &mut merge_mapped);
     });
-    queue.merge_ready(&mut merged, &mut merge);
+    drop(merge_mapped);
+    if DEFER_RESULTS {
+        for (index, result) in queue.into_results().into_iter().enumerate() {
+            merge(index, result);
+            merged += 1;
+        }
+    } else {
+        queue.merge_ready(&mut merged, &mut merge);
+    }
     assert_eq!(
         merged, chunk_count,
         "every chunk is claimed and mapped before the scope ends"
@@ -409,6 +482,21 @@ mod tests {
                 .enumerate()
                 .all(|(chunk, &(double, thread))| double == chunk * 2 && thread == Some(0))
         );
+    }
+
+    #[test]
+    fn map_only_slots_accept_send_but_not_sync_results() {
+        struct NotSync(Cell<usize>);
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("a small pool starts");
+        let mapped = pool.install(|| map_chunks_deferred(32, |index| NotSync(Cell::new(index))));
+
+        for (index, value) in mapped.into_iter().enumerate() {
+            assert_eq!(value.0.get(), index);
+        }
     }
 
     #[test]

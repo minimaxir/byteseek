@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 use hashbrown::{DefaultHashBuilder, HashTable};
 
-use crate::chunks::map_chunks;
+use crate::chunks::map_chunks_deferred;
 use crate::profiles;
 
 /// Returns a clone of one process-wide hasher, so tables from different threads can merge
@@ -172,7 +172,7 @@ impl PredicateObjects {
         if task_count < 2 || !profiles::has_parallel_workers() {
             return map_objects(0..object_count);
         }
-        let mapped = map_chunks(task_count, |task| {
+        let mapped = map_chunks_deferred(task_count, |task| {
             map_objects(object_count * task / task_count..object_count * (task + 1) / task_count)
         });
         let mut complete = Vec::with_capacity(mapped.iter().map(Vec::len).sum());

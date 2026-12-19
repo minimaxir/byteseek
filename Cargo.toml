@@ -164,3 +164,7 @@ harness = false
 [[bench]]
 name = "generalization_bench"
 harness = false
+
+[[bench]]
+name = "holmes_comparison"
+harness = false
