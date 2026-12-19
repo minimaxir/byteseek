@@ -9,6 +9,10 @@ use crate::{CaseMode, SearchConfig};
 /// fast enough that rayon dispatch dominates below it.
 pub(crate) const PARALLEL_SINGLE_THRESHOLD: usize = 512 * 1024;
 
+/// Largest single-pattern result search kept sequential; parallel chunk merging costs more than
+/// it saves below this size.
+pub(crate) const SINGLE_FIND_SEQUENTIAL_THRESHOLD: usize = 16 * 1024 * 1024;
+
 /// Minimum haystack size for parallel multi-pattern search, lower since Aho-Corasick costs
 /// more per byte.
 pub(crate) const PARALLEL_MULTI_THRESHOLD: usize = 64 * 1024;
