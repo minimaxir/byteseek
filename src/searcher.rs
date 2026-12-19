@@ -272,7 +272,7 @@ impl Searcher {
 
     /// Whether `haystack` holds a match, under the conditions of [`Self::find_first_in_bytes`].
     #[inline]
-    fn contains_in_bytes(&self, haystack: &[u8]) -> bool {
+    pub(crate) fn contains_in_bytes(&self, haystack: &[u8]) -> bool {
         match &self.engine {
             Engine::Multi(engine) => engine.contains(haystack, self.config, &self.pattern_lengths),
             Engine::Single(_)
@@ -280,6 +280,16 @@ impl Searcher {
             | Engine::Boolean(_)
             | Engine::Structured(_) => self.find_first_in_bytes(haystack).is_some(),
         }
+    }
+
+    /// Counts matches in bytes when raw-byte matching is equivalent to text matching.
+    #[cfg(feature = "cli")]
+    pub(crate) fn count_in_bytes(&self, haystack: &[u8]) -> usize {
+        let limit = effective_limit(self.config.max_matches(), None);
+        if let Some(count) = self.count_exact(haystack, limit) {
+            return count;
+        }
+        self.find_bytes_with_limit(haystack, None).len()
     }
 
     /// Returns true if at least one match exists in `haystack`.

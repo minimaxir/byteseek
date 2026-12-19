@@ -66,7 +66,6 @@ pub use reporting::{
 };
 pub use searcher::Searcher;
 
-#[cfg(feature = "cli")]
 pub(crate) use matcher::count_lines;
 pub(crate) use matcher::{
     BYTE_ORDER_MARK, LineCounter, append_span, build_automaton, build_line_matcher,

@@ -308,7 +308,6 @@ pub(crate) fn terminated_line_content_end(
 }
 
 /// The lines of `bytes`, as `str::lines` splits them.
-#[cfg(feature = "cli")]
 #[inline]
 pub(crate) fn count_lines(bytes: &[u8]) -> usize {
     let unended = bytes.last().is_some_and(|&byte| byte != b'\n');

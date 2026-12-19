@@ -52,11 +52,35 @@ impl Searcher {
             reader.read_to_string(&mut text)?;
             return Ok(self.count_matching_lines(&text));
         }
+        self.count_lines_in_reader::<false>(reader)
+            .map(|(matching, _)| matching)
+    }
 
+    /// Counts lines without a match in text read from `reader`.
+    ///
+    /// This is used for exact, line-local inverted counts, where the result is the total line
+    /// count minus the matching line count. Structured and multiline searches use the regular
+    /// selection path instead.
+    #[cfg(feature = "cli")]
+    pub(crate) fn count_nonmatching_lines_in_reader(&self, reader: impl Read) -> io::Result<usize> {
+        debug_assert!(!matches!(self.engine, Engine::Structured(_)));
+        self.count_lines_in_reader::<true>(reader)
+            .map(|(matching, total)| {
+                debug_assert!(matching <= total);
+                total - matching
+            })
+    }
+
+    fn count_lines_in_reader<const TOTAL: bool>(
+        &self,
+        mut reader: impl Read,
+    ) -> io::Result<(usize, usize)> {
+        debug_assert!(!matches!(self.engine, Engine::Structured(_)));
         let mut buffer = vec![0_u8; STREAM_CHUNK_LEN];
         // Bytes at the front of `buffer` from a line whose end is not read yet.
         let mut pending = 0_usize;
         let mut count = 0_usize;
+        let mut total = 0_usize;
         let mut counted = 0_usize;
         let mut counter = None;
         loop {
@@ -76,12 +100,19 @@ impl Searcher {
                 continue;
             };
             let complete = pending + last_newline + 1;
+            if TOTAL {
+                total += crate::count_lines(&buffer[..complete]);
+            }
             count += self.count_line_aligned(&buffer[..complete], counted, &mut counter);
             counted += complete;
             buffer.copy_within(complete..filled, 0);
             pending = filled - complete;
         }
-        Ok(count + self.count_line_aligned(&buffer[..pending], counted, &mut counter))
+        let matching = count + self.count_line_aligned(&buffer[..pending], counted, &mut counter);
+        if TOTAL {
+            total += crate::count_lines(&buffer[..pending]);
+        }
+        Ok((matching, total))
     }
 
     /// Counts the matching lines of `bytes`, whole lines in memory that need not be UTF-8, on
@@ -90,6 +121,15 @@ impl Searcher {
     #[cfg(feature = "cli")]
     pub(crate) fn count_matching_lines_in_bytes(&self, bytes: &[u8]) -> usize {
         self.count_line_aligned(bytes, 0, &mut None)
+    }
+
+    /// Counts lines without a match in whole-line `bytes` on this thread.
+    #[cfg(feature = "cli")]
+    pub(crate) fn count_nonmatching_lines_in_bytes(&self, bytes: &[u8]) -> usize {
+        let total = crate::count_lines(bytes);
+        let matching = self.count_matching_lines_in_bytes(bytes);
+        debug_assert!(matching <= total);
+        total - matching
     }
 
     /// Counts the matching lines of `piece`, whole lines that follow `preceded_by` bytes of
@@ -194,6 +234,37 @@ mod tests {
 
                 assert_eq!(count, expected, "{searcher:?} with reads of {step}");
             }
+        }
+    }
+
+    #[test]
+    fn nonmatching_counts_equal_total_minus_matching() {
+        let searcher = Searcher::new(["ERROR", "warn"], SearchConfig::default())
+            .expect("literal patterns compile");
+        for text in [
+            "",
+            "one",
+            "one\n",
+            "\n",
+            "hit\nnone",
+            "hit\nnone\n",
+            &corpus(),
+        ] {
+            let expected = text.lines().count() - searcher.count_matching_lines(text);
+            for step in [1, 1_000, STREAM_CHUNK_LEN, usize::MAX] {
+                let reader = ShortReads {
+                    remaining: text.as_bytes(),
+                    step,
+                };
+                let count = searcher
+                    .count_nonmatching_lines_in_reader(reader)
+                    .expect("a reader of bytes in memory does not fail");
+                assert_eq!(count, expected, "with reads of {step}");
+            }
+            assert_eq!(
+                searcher.count_nonmatching_lines_in_bytes(text.as_bytes()),
+                expected
+            );
         }
     }
 

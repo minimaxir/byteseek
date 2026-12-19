@@ -868,11 +868,11 @@ pub struct FileSearcher<'a> {
 }
 
 impl FileSearcher<'_> {
-    /// Whether the output is a count of matching lines that a stream can give without reading
-    /// the whole input into memory.
+    /// Whether the output is a line count that a stream can give without reading the whole input
+    /// into memory. Exact inverted counts use total lines minus matching lines.
     pub fn counts_by_stream(&self) -> bool {
         self.mode == Mode::Count
-            && !self.selection.invert
+            && (!self.selection.invert || self.line_local)
             && !self.selection.whole_line
             && !self.structured
             && self.tally.is_none()
@@ -916,10 +916,15 @@ impl FileSearcher<'_> {
     ///
     /// Returns the reader's error if a read fails.
     pub fn count_stream(&self, path: &[u8], reader: impl Read, out: &mut Vec<u8>) -> Result<bool> {
-        let count = self
-            .searcher
-            .count_matching_lines_in_reader(reader)
-            .context("read failed")?;
+        let count = if self.selection.invert {
+            self.searcher
+                .count_nonmatching_lines_in_reader(reader)
+                .context("read failed")?
+        } else {
+            self.searcher
+                .count_matching_lines_in_reader(reader)
+                .context("read failed")?
+        };
         Ok(self.write_count(path, self.capped(count), out))
     }
 
@@ -1460,11 +1465,22 @@ impl FileSearcher<'_> {
         }
         if self.counts_by_stream() {
             // Counted as bytes, like `count_stream`, so replaced bytes never match.
-            let count = self.searcher.count_matching_lines_in_bytes(bytes);
+            let count = if self.selection.invert {
+                self.searcher.count_nonmatching_lines_in_bytes(bytes)
+            } else {
+                self.searcher.count_matching_lines_in_bytes(bytes)
+            };
             return then(Some(Scan::MatchingLines(count)));
         }
-        let text = lossy_text(bytes);
         if self.searches_whole_text() {
+            if self.searcher.matches_bytes_as_text() {
+                return then(Some(if self.mode == Mode::CountMatches {
+                    Scan::Matches(self.searcher.count_in_bytes(bytes))
+                } else {
+                    Scan::Presence(self.searcher.contains_in_bytes(bytes))
+                }));
+            }
+            let text = lossy_text(bytes);
             return then(Some(if self.mode == Mode::CountMatches {
                 Scan::Matches(self.searcher.count(&text))
             } else {
@@ -1472,6 +1488,7 @@ impl FileSearcher<'_> {
             }));
         }
 
+        let text = lossy_text(bytes);
         let mut found = self.searcher.find_lines(&text);
         if self.selection.whole_line {
             found.retain_mut(|line| {
@@ -2069,6 +2086,49 @@ mod tests {
             (String::new(), false)
         );
         assert_eq!(run(Mode::Quiet, SELECTION, (0, 0)), (String::new(), true));
+    }
+
+    #[test]
+    fn inverted_count_and_presence_handle_invalid_utf8_and_nuls() {
+        let searcher =
+            Searcher::new(["hit"], SearchConfig::default()).expect("literal pattern compiles");
+        let inverted = Selection {
+            invert: true,
+            ..SELECTION
+        };
+        let files = file_searcher(&searcher, (Mode::Count, inverted), (0, 0), PRINTER);
+        let (out, success) = search_whole(&files, b"hit\n\xff\nnone\n", Binary::Search);
+        assert_eq!(out, b"2\n");
+        assert!(success);
+
+        let capped = Selection {
+            max_count: Some(1),
+            ..inverted
+        };
+        let files = file_searcher(&searcher, (Mode::Count, capped), (0, 0), PRINTER);
+        let (out, success) = search_whole(&files, b"hit\n\xff\nnone\n", Binary::Search);
+        assert_eq!(out, b"1\n");
+        assert!(success);
+
+        let files = file_searcher(&searcher, (Mode::Count, inverted), (0, 0), PRINTER);
+        let (out, success) = search_whole(&files, b"hit\n\0\nnone\n", Binary::Search);
+        assert_eq!(out, b"2\n");
+        assert!(success);
+
+        let files = file_searcher(
+            &searcher,
+            (Mode::FilesWithMatches, SELECTION),
+            (0, 0),
+            PRINTER,
+        );
+        let (out, success) = search_whole(&files, b"\xffhit\nnone\n", Binary::Search);
+        assert_eq!(out, b"t\n");
+        assert!(success);
+
+        let files = file_searcher(&searcher, (Mode::CountMatches, SELECTION), (0, 0), PRINTER);
+        let (out, success) = search_whole(&files, b"\xffhit\nnone\n", Binary::Search);
+        assert_eq!(out, b"1\n");
+        assert!(success);
     }
 
     #[test]
