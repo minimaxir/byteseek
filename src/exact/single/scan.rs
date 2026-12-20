@@ -158,7 +158,7 @@ impl SinglePatternEngine {
         haystack: &[u8],
         visit: impl FnMut(Match) -> bool,
     ) {
-        let (anchor_index, anchor_byte) = self.anchor();
+        let (anchor_index, anchor_byte) = self.anchor;
         let anchor_upper = unfold_ascii(anchor_byte);
         // Positions in the haystack offset by the anchor index are candidate match starts.
         let anchors = &haystack[anchor_index..];
@@ -232,7 +232,7 @@ impl SinglePatternEngine {
         haystack: &[u8],
         mut visit: impl FnMut(Match) -> bool,
     ) {
-        let (anchor_index, anchor_byte) = self.anchor();
+        let (anchor_index, anchor_byte) = self.anchor;
         for anchor_position in memchr_iter(anchor_byte, haystack) {
             if anchor_position < anchor_index {
                 continue;
@@ -258,7 +258,6 @@ impl SinglePatternEngine {
     ) {
         let pattern_len = self.pattern.len();
         let last = pattern_len - 1;
-        let shift = self.shift();
         let mut index = 0;
         while index + pattern_len <= haystack.len() {
             let tail = fold_ascii(haystack[index + last]);
@@ -278,7 +277,7 @@ impl SinglePatternEngine {
                     index += 1;
                 }
             } else {
-                index += shift[usize::from(tail)].max(1);
+                index += self.shift[usize::from(tail)].max(1);
             }
         }
     }
