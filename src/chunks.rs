@@ -60,6 +60,9 @@ struct ChunkQueue<'m, R, M> {
     /// Helper tasks spawned so far, and the cap.
     helpers: AtomicUsize,
     max_helpers: usize,
+    /// How many helpers may have been spawned: one, plus [`SPAWNS_PER_START`] for each that
+    /// has started, so helpers join about as fast as threads wake.
+    spawn_budget: AtomicUsize,
     /// Spawned helper tasks that have not finished.
     unfinished: AtomicUsize,
 }
@@ -88,16 +91,27 @@ impl Drop for Leave<'_> {
 /// What helpers do between chunks.
 fn do_nothing() {}
 
+/// Helpers a started helper lets the queue spawn. Two doubles the helpers each time threads
+/// wake, so long inputs soon use the pool, while a short input that is done before helpers
+/// start leaves few of them for the scope to wait on.
+const SPAWNS_PER_START: usize = 2;
+
 impl<R: Send, M: Fn(usize) -> R + Sync> ChunkQueue<'_, R, M> {
-    /// Claims and maps chunks until none is left, running `between` after each. Each claim
-    /// that leaves more chunks waiting spawns one more helper, so short inputs wake few
-    /// threads. A panic in `map` or `between` stops the other threads claiming chunks.
+    /// Claims and maps chunks until none is left, running `between` after each. A claim
+    /// that leaves more chunks waiting spawns one more helper while the spawn budget allows, so
+    /// threads join only as fast as they wake, and the scope never waits on many helpers that
+    /// arrive to find no work. A panic in `map` or `between` stops the other threads claiming
+    /// chunks.
     fn drain<'scope>(
         &'scope self,
         scope: &rayon::Scope<'scope>,
         unfinished: Option<&'scope AtomicUsize>,
         mut between: impl FnMut(),
     ) {
+        if unfinished.is_some() {
+            self.spawn_budget
+                .fetch_add(SPAWNS_PER_START, Ordering::Relaxed);
+        }
         let _leave = Leave {
             next: &self.next,
             chunk_count: self.results.len(),
@@ -110,9 +124,15 @@ impl<R: Send, M: Fn(usize) -> R + Sync> ChunkQueue<'_, R, M> {
             if index >= self.results.len() {
                 return;
             }
+            let spawned = self.helpers.load(Ordering::Relaxed);
+            // A lost race skips this spawn; the next claim tries again.
             if index + 1 < self.results.len()
-                && self.helpers.load(Ordering::Relaxed) < self.max_helpers
-                && self.helpers.fetch_add(1, Ordering::Relaxed) < self.max_helpers
+                && spawned < self.max_helpers
+                && spawned < self.spawn_budget.load(Ordering::Relaxed)
+                && self
+                    .helpers
+                    .compare_exchange(spawned, spawned + 1, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
             {
                 self.unfinished.fetch_add(1, Ordering::Relaxed);
                 // A named function, since a closure here would have a new type in each
@@ -352,6 +372,7 @@ fn merge_with_helpers<
         next: AtomicUsize::new(0),
         helpers: AtomicUsize::new(0),
         max_helpers,
+        spawn_budget: AtomicUsize::new(1),
         unfinished: AtomicUsize::new(0),
     };
     let mut merged = 0_usize;
@@ -481,6 +502,33 @@ mod tests {
                 .iter()
                 .enumerate()
                 .all(|(chunk, &(double, thread))| double == chunk * 2 && thread == Some(0))
+        );
+    }
+
+    #[test]
+    fn slow_chunks_ramp_helpers_up_to_the_whole_pool() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("a small pool starts");
+        let threads = Mutex::new(std::collections::HashSet::new());
+
+        pool.install(|| {
+            map_chunks(64, |_| {
+                threads
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(rayon::current_thread_index());
+                std::thread::sleep(Duration::from_millis(1));
+            })
+        });
+
+        assert_eq!(
+            threads
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+            4
         );
     }
 

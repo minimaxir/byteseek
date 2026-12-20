@@ -20,6 +20,10 @@ pub(crate) const PARALLEL_MULTI_THRESHOLD: usize = 64 * 1024;
 /// Minimum parallel chunk size in bytes.
 pub(crate) const MIN_CHUNK_SIZE: usize = 16 * 1024;
 
+/// Minimum chunk for parallel line counting, larger since counting skips from anchor to anchor
+/// and so costs far less per byte than collecting matches.
+pub(crate) const MIN_LINE_COUNT_CHUNK: usize = 32 * 1024;
+
 /// Smallest input whose linear pre-passes, such as an ASCII case fold, run in parallel. Below
 /// this, waking the workers costs more than the pass.
 pub(crate) const PARALLEL_PASS_LEN: usize = 1024 * 1024;

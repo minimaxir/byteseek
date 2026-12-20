@@ -683,7 +683,10 @@ impl Searcher {
     }
 
     fn count_matching_lines_parallel(&self, haystack: &[u8]) -> usize {
-        let num_chunks = self.exact_chunk_count(haystack.len());
+        let num_chunks = self
+            .exact_chunk_count(haystack.len())
+            .min(haystack.len() / profiles::MIN_LINE_COUNT_CHUNK)
+            .max(2);
         let splits = line_split_points(haystack, num_chunks);
         // No more threads than chunks.
         let threads = NonZeroUsize::new(rayon::current_num_threads().min(splits.len() - 1))
