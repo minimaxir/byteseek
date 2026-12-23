@@ -14,8 +14,7 @@ use crate::boolean_query::BooleanQueryEngine;
 use crate::exact::{BlockPlan, MultiPatternEngine, PairScanner, SinglePatternEngine};
 use crate::structured::StructuredEngine;
 use crate::{
-    CaseMode, Match, SearchConfig, SearchError, StructuredMatch, effective_limit,
-    normalize_pattern, profiles,
+    CaseMode, Match, SearchConfig, SearchError, StructuredMatch, effective_limit, normalize_pattern,
 };
 
 /// High-performance literal matcher for one or many patterns.
@@ -430,8 +429,6 @@ impl Searcher {
         // text before it.
         if !self.should_parallelize(haystack.len())
             || self.config.whole_word()
-            || (matches!(self.engine, Engine::Single(_))
-                && haystack.len() < profiles::SINGLE_FIND_SEQUENTIAL_THRESHOLD)
             || matches!(self.engine, Engine::Approximate(_))
         {
             return self.find_sequential(haystack, limit);
