@@ -522,7 +522,7 @@ fn into_text(rendered: Vec<u8>) -> String {
 }
 
 /// The digits of `value` in decimal.
-pub(crate) fn decimal_len(value: usize) -> usize {
+fn decimal_len(value: usize) -> usize {
     value.checked_ilog10().map_or(1, |log| log as usize + 1)
 }
 

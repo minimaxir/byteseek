@@ -7,7 +7,7 @@ mod render;
 use aggregation::DisplayRoot;
 
 #[cfg(feature = "cli")]
-pub(crate) use render::{append_byte_size, decimal_len};
+pub(crate) use render::append_byte_size;
 use render::{
     format_summary, render_counted_table, render_directory_density, render_file_table,
     render_pattern_comparison_table, render_pattern_cooccurrence_matrix, render_pattern_table,

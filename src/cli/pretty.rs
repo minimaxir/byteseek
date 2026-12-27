@@ -2,6 +2,7 @@
 //! matches, selected lines have a gutter in the color of the pattern that matched, context
 //! and metadata are faint, and a footer sums up the search.
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -12,10 +13,10 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::cli::changed::LastChange;
 use crate::cli::style::{
-    self, AMBER, BOLD, Depth, FAINT, GRADIENT, Ink, PLAIN, RED, colored, gradient_at,
+    self, AMBER, BOLD, Depth, FAINT, GRADIENT, Ink, PALETTE, PLAIN, RED, colored, gradient_at,
 };
 use crate::cli::walk::STDIN_NAME;
-use crate::reporting::{append_byte_size, decimal_len};
+use crate::reporting::append_byte_size;
 use crate::{Match, Searcher, StructuredMatch, StructuredMatchKind};
 
 /// The gutter beside selected rows; context rows leave it blank, so they stand apart without
@@ -27,6 +28,14 @@ const ELLIPSIS: &str = "\u{2026}";
 const SEPARATOR: &str = " \u{00b7} ";
 /// Columns a tab takes.
 const TAB_WIDTH: usize = 4;
+/// Columns that when a file last changed takes beside its heading.
+const DATE_ROOM: usize = 29;
+/// Narrower terminals show headings without when files last changed.
+const DATED_WIDTH: usize = 72;
+/// Fewest columns a path or pattern is cut to.
+const MIN_LABEL: usize = 12;
+/// Colors of ours, each with a basic color standing in for it, that patterns take turns with.
+const BASIC_PATTERNS: [u32; 5] = [GRADIENT[0], GRADIENT[2], GRADIENT[3], AMBER, GRADIENT[1]];
 /// Largest share of the width the path column of structured rows takes.
 const PATH_SHARE: usize = 2;
 
@@ -100,12 +109,18 @@ pub struct Pretty<'a> {
     pub width: Option<usize>,
     /// Number of patterns, which share the gradient between them.
     pub patterns: usize,
+    /// Show line numbers.
+    pub numbers: bool,
+    /// Show columns after line numbers.
+    pub columns: bool,
+    /// Head each file's matches with its path.
+    pub headings: bool,
     /// The patterns without structured parsing, to find where a structured value matched.
     pub values: Option<&'a Searcher>,
 }
 
 /// Display columns of `text` as rendered: tabs expanded, control characters as one symbol.
-fn columns(text: &str) -> usize {
+pub fn columns(text: &str) -> usize {
     text.chars().map(char_columns).sum()
 }
 
@@ -117,12 +132,45 @@ fn char_columns(character: char) -> usize {
     }
 }
 
-fn plural(count: usize, one: &str, many: &str) -> String {
+/// The end of `text` that fits in `room` columns, after an ellipsis if some was cut.
+pub fn cut_start(text: &str, room: Option<usize>) -> Cow<'_, str> {
+    let Some(room) = room.filter(|&room| columns(text) > room) else {
+        return Cow::Borrowed(text);
+    };
+    let mut left = room.saturating_sub(1);
+    let kept = text.char_indices().rev().take_while(|&(_, character)| {
+        let fits = char_columns(character) <= left;
+        left = left.saturating_sub(char_columns(character));
+        fits
+    });
+    let from = kept.last().map_or(text.len(), |(index, _)| index);
+    Cow::Owned(format!("{ELLIPSIS}{}", &text[from..]))
+}
+
+/// The start of `text` that fits in `room` columns, before an ellipsis if some was cut.
+pub fn cut_end(text: &str, room: Option<usize>) -> Cow<'_, str> {
+    let Some(room) = room.filter(|&room| columns(text) > room) else {
+        return Cow::Borrowed(text);
+    };
+    let mut left = room.saturating_sub(1);
+    let end = text
+        .char_indices()
+        .find(|&(_, character)| {
+            let full = char_columns(character) > left;
+            left = left.saturating_sub(char_columns(character));
+            full
+        })
+        .map_or(text.len(), |(index, _)| index);
+    Cow::Owned(format!("{}{ELLIPSIS}", &text[..end]))
+}
+
+/// `count` with the noun for it.
+pub fn plural(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
 /// `bytes` in binary units, like `3.2 MB`.
-fn byte_size(bytes: u64) -> String {
+pub fn byte_size(bytes: u64) -> String {
     let mut size = String::new();
     append_byte_size(&mut size, bytes);
     size
@@ -163,6 +211,24 @@ fn file_url(host: &str, path: &Path) -> Option<String> {
     Some(url)
 }
 
+/// Where the lines of a text start.
+#[derive(Debug)]
+pub struct LineStarts(Vec<usize>);
+
+impl LineStarts {
+    /// Finds the lines of `text`.
+    pub fn new(text: &str) -> Self {
+        let after_breaks = memchr_iter(b'\n', text.as_bytes()).map(|index| index + 1);
+        Self(std::iter::once(0).chain(after_breaks).collect())
+    }
+
+    /// The line that holds the byte at `offset`, and the byte's column, both counted from 1.
+    pub fn place(&self, offset: usize) -> (usize, usize) {
+        let line = self.0.partition_point(|&start| start <= offset);
+        (line, offset - self.0[line - 1] + 1)
+    }
+}
+
 /// Collapses runs of whitespace, so a multi-line value fits on one row.
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -177,6 +243,17 @@ impl Pretty<'_> {
     pub fn pattern_color(&self, index: usize) -> u32 {
         if self.patterns <= 1 {
             GRADIENT[0]
+        } else if self.depth == Depth::EightBit {
+            // Colors between the stops round to few palette entries, so patterns take entries.
+            let last = PALETTE.len() - 1;
+            let step = if self.patterns <= PALETTE.len() {
+                index * last / (self.patterns - 1)
+            } else {
+                index % PALETTE.len()
+            };
+            PALETTE[step]
+        } else if self.depth == Depth::Basic {
+            BASIC_PATTERNS[index % BASIC_PATTERNS.len()]
         } else {
             gradient_at(index as f32 / (self.patterns - 1) as f32)
         }
@@ -185,6 +262,12 @@ impl Pretty<'_> {
     /// Writes `path` with a faint directory and a bold name, as a terminal hyperlink when
     /// colors are on.
     fn path(&self, out: &mut Vec<u8>, path: &[u8]) {
+        self.path_within(out, path, self.width);
+    }
+
+    /// Writes `path` as [`Self::path`] does, without its start if it takes more than `room`
+    /// columns.
+    fn path_within(&self, out: &mut Vec<u8>, path: &[u8], room: Option<usize>) {
         let text = String::from_utf8_lossy(path);
         let url = (self.depth != Depth::None && path != STDIN_NAME)
             .then(|| file_url(&HOST, Path::new(text.as_ref())))
@@ -192,11 +275,8 @@ impl Pretty<'_> {
         if let Some(url) = &url {
             out.extend_from_slice(format!("\x1b]8;;{url}\x1b\\").as_bytes());
         }
-        let (directory, name) = text
-            .rsplit_once('/')
-            .map_or(("", text.as_ref()), |(dir, name)| {
-                (&text[..dir.len() + 1], name)
-            });
+        let shown = cut_start(&text, room);
+        let (directory, name) = shown.split_at(shown.rfind('/').map_or(0, |slash| slash + 1));
         self.paint(out, FAINT, directory);
         self.paint(out, BOLD, name);
         if url.is_some() {
@@ -206,13 +286,25 @@ impl Pretty<'_> {
 
     /// Writes a file's heading: its path, then faint counts.
     fn header(&self, out: &mut Vec<u8>, path: &[u8], counts: &[String]) {
-        self.path(out, path);
-        self.paint(out, FAINT, &format!("  {}", counts.join(SEPARATOR)));
+        if !self.headings {
+            return;
+        }
+        let counts = format!("  {}", counts.join(SEPARATOR));
+        let dates = self.width.is_none_or(|width| width >= DATED_WIDTH);
+        let taken = columns(&counts) + if dates { DATE_ROOM } else { 0 };
+        let room = self
+            .width
+            .map(|width| width.saturating_sub(taken).max(MIN_LABEL));
+        self.path_within(out, path, room);
+        self.paint(out, FAINT, &counts);
         out.push(b'\n');
     }
 
     /// Writes when a file last changed, to end its heading.
     pub fn last_change(&self, out: &mut Vec<u8>, change: LastChange) {
+        if self.width.is_some_and(|width| width < DATED_WIDTH) {
+            return;
+        }
         self.paint(
             out,
             FAINT,
@@ -220,10 +312,34 @@ impl Pretty<'_> {
         );
     }
 
-    /// Writes the line-number column and the gutter that start a row, blank without `gutter`.
-    fn margin(&self, out: &mut Vec<u8>, width: usize, number: Option<usize>, gutter: Option<Ink>) {
-        let number = number.map_or_else(String::new, |number| number.to_string());
-        self.paint(out, FAINT, &format!("{number:>width$} "));
+    /// Says that a file is binary from its NUL byte at `offset` on, under the lines shown
+    /// before it, or else under a heading with `path`.
+    pub fn binary(&self, out: &mut Vec<u8>, path: Option<&[u8]>, offset: usize) {
+        match path {
+            Some(path) => self.header(out, path, &["binary file matches".to_owned()]),
+            None => {
+                let from = format!("{GAP} binary from byte {offset} on; -a searches it as text\n");
+                self.paint(out, FAINT, &from);
+            }
+        }
+    }
+
+    /// What the number column shows for a match at `column` of line `number`, both counted
+    /// from 1.
+    fn place(&self, number: usize, column: Option<usize>) -> String {
+        match column.filter(|_| self.columns) {
+            _ if !self.numbers => String::new(),
+            Some(column) => format!("{number}:{column}"),
+            None => number.to_string(),
+        }
+    }
+
+    /// Writes the number column, `width` wide, and the gutter that start a row, blank
+    /// without `gutter`.
+    fn margin(&self, out: &mut Vec<u8>, width: usize, place: &str, gutter: Option<Ink>) {
+        if width > 0 {
+            self.paint(out, FAINT, &format!("{place:>width$} "));
+        }
         match gutter {
             Some(ink) => self.paint(out, ink, GUTTER),
             None => out.push(b' '),
@@ -356,37 +472,39 @@ impl Pretty<'_> {
 
     /// Writes a file's selected lines, their context, and gaps under a heading.
     pub fn lines(&self, out: &mut Vec<u8>, path: &[u8], rows: &[Row]) {
-        let (mut lines, mut matches, mut last) = (0, 0, 0);
+        let (mut lines, mut matches) = (0, 0);
+        let mut places = Vec::with_capacity(rows.len());
         for row in rows {
-            match row {
+            places.push(match row {
                 Row::Selected(number, _, found) => {
                     lines += 1;
                     matches += found.len();
-                    last = *number;
+                    let column = found.iter().map(|span| span.start + 1).min();
+                    self.place(*number, column)
                 }
-                Row::Context(number, _) => last = *number,
-                Row::Gap => {}
-            }
+                Row::Context(number, _) => self.place(*number, None),
+                Row::Gap => String::new(),
+            });
         }
         let mut counts = vec![plural(lines, "line", "lines")];
         if matches > lines {
             counts.push(plural(matches, "match", "matches"));
         }
         self.header(out, path, &counts);
-        let width = decimal_len(last);
+        let width = places.iter().map(String::len).max().unwrap_or(0);
         let room = self.room(width);
-        for row in rows {
+        for (row, place) in rows.iter().zip(&places) {
             match *row {
                 Row::Gap => {
                     self.paint(out, FAINT, &format!("{:>width$} {GAP}", ""));
                     out.push(b'\n');
                 }
-                Row::Context(number, text) => {
-                    self.margin(out, width, Some(number), None);
+                Row::Context(_, text) => {
+                    self.margin(out, width, place, None);
                     self.text(out, text, &[], FAINT, room);
                     out.push(b'\n');
                 }
-                Row::Selected(number, text, found) => {
+                Row::Selected(_, text, found) => {
                     // Lines selected by `-v` or `NOT` alone have no match to take a color from.
                     let gutter = found
                         .iter()
@@ -394,7 +512,7 @@ impl Pretty<'_> {
                         .map_or(PLAIN, |span| {
                             colored(self.pattern_color(span.pattern_index))
                         });
-                    self.margin(out, width, Some(number), Some(gutter));
+                    self.margin(out, width, place, Some(gutter));
                     self.text(out, text, &self.match_spans(found), PLAIN, room);
                     out.push(b'\n');
                 }
@@ -406,11 +524,21 @@ impl Pretty<'_> {
     pub fn only_matches(&self, out: &mut Vec<u8>, path: &[u8], rows: &[(usize, &str, &[Match])]) {
         let matches: usize = rows.iter().map(|row| row.2.len()).sum();
         self.header(out, path, &[plural(matches, "match", "matches")]);
-        let width = decimal_len(rows.last().map_or(0, |row| row.0));
+        let place = |number, span: &Match| self.place(number, Some(span.start + 1));
+        let width = (rows.iter())
+            .flat_map(|&(number, _, found)| found.iter().map(move |span| place(number, span).len()))
+            .max()
+            .unwrap_or(0);
         for &(number, text, found) in rows {
             for (index, span) in found.iter().enumerate() {
                 let ink = colored(self.pattern_color(span.pattern_index));
-                self.margin(out, width, (index == 0).then_some(number), Some(ink));
+                // Without columns, matches after a line's first have nothing to add.
+                let place = if index == 0 || self.columns {
+                    place(number, span)
+                } else {
+                    String::new()
+                };
+                self.margin(out, width, &place, Some(ink));
                 let piece = String::from_utf8_lossy(&text.as_bytes()[span.start..span.end]);
                 self.text(out, &piece, &[], ink.bold(), self.room(width));
                 out.push(b'\n');
@@ -461,17 +589,13 @@ impl Pretty<'_> {
         found: &[StructuredMatch],
     ) {
         self.header(out, path, &[plural(found.len(), "match", "matches")]);
-        let line_starts: Vec<usize> = std::iter::once(0)
-            .chain(memchr_iter(b'\n', text.as_bytes()).map(|index| index + 1))
-            .collect();
-        let line_of = |offset: usize| line_starts.partition_point(|&start| start <= offset);
-        let width = decimal_len(
-            found
-                .iter()
-                .map(|item| line_of(item.start))
-                .max()
-                .unwrap_or(1),
-        );
+        let lines = LineStarts::new(text);
+        let place = |item: &StructuredMatch| {
+            let (line, column) = lines.place(item.start);
+            self.place(line, Some(column))
+        };
+        let width = found.iter().map(|item| place(item).len()).max();
+        let width = width.unwrap_or(0);
         let path_cap = self
             .width
             .map_or(usize::MAX, |columns| columns / PATH_SHARE);
@@ -490,7 +614,7 @@ impl Pretty<'_> {
                 StructuredMatchKind::PathValue | StructuredMatchKind::Predicate => (true, true),
             };
             let ink = colored(self.pattern_color(item.pattern_index));
-            self.margin(out, width, Some(line_of(item.start)), Some(ink));
+            self.margin(out, width, &place(item), Some(ink));
             self.json_path(
                 out,
                 &item.path,
@@ -526,13 +650,17 @@ impl Pretty<'_> {
     /// Writes a file's count of selected lines, or of matches when `matches` is set, beside
     /// its path.
     pub fn count(&self, out: &mut Vec<u8>, path: &[u8], count: usize, matches: bool) {
-        self.path(out, path);
-        out.extend_from_slice(b"  ");
         let counted = if matches {
             plural(count, "match", "matches")
         } else {
             plural(count, "line", "lines")
         };
+        if self.headings {
+            let taken = columns(&counted) + 2;
+            let room = (self.width).map(|width| width.saturating_sub(taken).max(MIN_LABEL));
+            self.path_within(out, path, room);
+            out.extend_from_slice(b"  ");
+        }
         self.figure(out, &counted);
         out.push(b'\n');
     }
@@ -570,51 +698,85 @@ impl Pretty<'_> {
         } else {
             ("file", "files")
         };
-        let mut totals = Vec::with_capacity(3);
+        let figure = |text: &str| {
+            let mut painted = Vec::new();
+            self.figure(&mut painted, text);
+            (columns(text), painted)
+        };
+        let painted = |ink: Ink, text: &str| {
+            let mut painted = Vec::new();
+            self.paint(&mut painted, ink, text);
+            (columns(text), painted)
+        };
+        let mut totals = Vec::with_capacity(5);
         if matches > 0 {
-            totals.push(plural(matches, "match", "matches"));
+            totals.push(figure(&plural(matches, "match", "matches")));
         }
         if !structured && lines > 0 && lines != matches {
-            totals.push(plural(lines, "line", "lines"));
+            totals.push(figure(&plural(lines, "line", "lines")));
         }
-        totals.push(format!("{matched} of {}", plural(files, one, many)));
-        if totals.len() == 1 {
-            self.paint(out, colored(AMBER).bold(), "no matches");
-            self.paint(out, FAINT, SEPARATOR);
+        if totals.is_empty() {
+            totals.push(painted(colored(AMBER).bold(), "no matches"));
         }
         // Errors go before the file total, which is short of the files that failed.
-        let (file_total, counts) = totals
-            .split_last()
-            .expect("the file total is always pushed");
-        for total in counts {
-            self.figure(out, total);
-            self.paint(out, FAINT, SEPARATOR);
-        }
         if errors > 0 {
-            self.paint(out, colored(RED).bold(), &plural(errors, "error", "errors"));
-            self.paint(out, FAINT, SEPARATOR);
+            totals.push(painted(
+                colored(RED).bold(),
+                &plural(errors, "error", "errors"),
+            ));
         }
-        self.figure(out, file_total);
-        self.paint(out, FAINT, SEPARATOR);
-        self.figure(out, &byte_size(tally.bytes.load(Ordering::Relaxed)));
-        self.paint(out, FAINT, " in ");
-        self.figure(out, &elapsed(took));
-        out.push(b'\n');
+        totals.push(figure(&format!(
+            "{matched} of {}",
+            plural(files, one, many)
+        )));
+        let (size, time) = (
+            byte_size(tally.bytes.load(Ordering::Relaxed)),
+            elapsed(took),
+        );
+        let mut cost = Vec::new();
+        self.figure(&mut cost, &size);
+        self.paint(&mut cost, FAINT, " in ");
+        self.figure(&mut cost, &time);
+        totals.push((columns(&size) + columns(&time) + 4, cost));
+        self.flow(out, totals, SEPARATOR);
         // A legend of zeros, as after `-v`, says nothing that "no matches" does not.
         if patterns.len() > 1 && matches > 0 {
-            for (index, pattern) in patterns.iter().enumerate() {
+            let legend = patterns.iter().enumerate().map(|(index, pattern)| {
                 let color = colored(self.pattern_color(index));
-                self.paint(out, color, GUTTER);
-                out.push(b' ');
-                self.paint(out, color.bold(), pattern);
                 let count = tally.per_pattern.get(index).map_or(0, load);
-                self.paint(out, FAINT, &format!(" {count}"));
-                if index + 1 < patterns.len() {
-                    out.extend_from_slice(b"   ");
-                }
-            }
-            out.push(b'\n');
+                let count = format!(" {count}");
+                let room =
+                    (self.width).map(|width| width.saturating_sub(2 + count.len()).max(MIN_LABEL));
+                let pattern = cut_end(pattern, room);
+                let mut item = Vec::new();
+                self.paint(&mut item, color, GUTTER);
+                item.push(b' ');
+                self.paint(&mut item, color.bold(), &pattern);
+                self.paint(&mut item, FAINT, &count);
+                (2 + columns(&pattern) + count.len(), item)
+            });
+            self.flow(out, legend.collect(), "   ");
         }
+    }
+
+    /// Writes `parts`, each its columns and its text, with `separator` between them, on as
+    /// many lines as they need.
+    fn flow(&self, out: &mut Vec<u8>, parts: Vec<(usize, Vec<u8>)>, separator: &str) {
+        let mut used = 0;
+        for (index, (len, part)) in parts.into_iter().enumerate() {
+            let with_separator = used + columns(separator) + len;
+            if index == 0 {
+                used = len;
+            } else if self.width.is_some_and(|width| with_separator > width) {
+                out.push(b'\n');
+                used = len;
+            } else {
+                self.paint(out, FAINT, separator);
+                used = with_separator;
+            }
+            out.extend_from_slice(&part);
+        }
+        out.push(b'\n');
     }
 }
 
@@ -626,6 +788,9 @@ mod tests {
         depth: Depth::None,
         width: None,
         patterns: 2,
+        numbers: true,
+        columns: false,
+        headings: true,
         values: None,
     };
 
@@ -669,6 +834,83 @@ mod tests {
         let output = render(|out| UNCOLORED.only_matches(out, b"f", &[(3, "hit hit", &found)]));
 
         assert_eq!(output, "f  2 matches\n3 \u{258e} hit\n  \u{258e} hit\n");
+    }
+
+    #[test]
+    fn rows_show_only_the_parts_asked_for() {
+        let found = [span(2, 5, 0), span(6, 9, 1)];
+        let rows = [Row::Context(9, "a"), Row::Selected(10, "b hit hit", &found)];
+        let bare = Pretty {
+            numbers: false,
+            headings: false,
+            ..UNCOLORED
+        };
+        let columns = Pretty {
+            columns: true,
+            ..UNCOLORED
+        };
+
+        assert_eq!(
+            render(|out| bare.lines(out, b"f", &rows)),
+            "  a\n\u{258e} b hit hit\n"
+        );
+        assert_eq!(
+            render(|out| columns.lines(out, b"f", &rows)),
+            "f  1 line \u{b7} 2 matches\n   9   a\n10:3 \u{258e} b hit hit\n"
+        );
+        assert_eq!(
+            render(|out| columns.only_matches(out, b"f", &[(10, "b hit hit", &found)])),
+            "f  2 matches\n10:3 \u{258e} hit\n10:7 \u{258e} hit\n"
+        );
+    }
+
+    #[test]
+    fn narrow_terminals_get_cut_paths_and_wrapped_totals() {
+        let narrow = Pretty {
+            width: Some(32),
+            ..UNCOLORED
+        };
+        let tally = Tally::new(2);
+        tally.searched(10);
+        tally.found(2, [0, 1, 1].into_iter());
+        let patterns = [
+            "a pattern that takes more than its line has".to_owned(),
+            "y".to_owned(),
+        ];
+
+        let heading = render(|out| {
+            narrow.lines(
+                out,
+                b"some/long/path/to/file.rs",
+                &[Row::Selected(1, "x", &[])],
+            );
+        });
+        let summary = render(|out| {
+            narrow.summary(out, &tally, &patterns, Duration::from_micros(1500), false);
+        });
+
+        assert!(
+            heading.starts_with("\u{2026}me/long/path/to/file.rs  1 line\n"),
+            "{heading}"
+        );
+        for line in summary.lines() {
+            assert!(columns(line) <= 32, "{line}");
+        }
+        assert_eq!(summary.lines().count(), 4, "{summary}");
+    }
+
+    #[test]
+    fn few_colors_still_tell_patterns_apart() {
+        let pretty = Pretty {
+            depth: Depth::EightBit,
+            patterns: 8,
+            ..UNCOLORED
+        };
+
+        let mut colors: Vec<u32> = (0..8).map(|index| pretty.pattern_color(index)).collect();
+        colors.dedup();
+
+        assert_eq!(colors.len(), 8);
     }
 
     #[test]

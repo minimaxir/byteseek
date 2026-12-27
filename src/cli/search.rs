@@ -476,7 +476,10 @@ impl<'o, 'e> Assembly<'o, 'e> {
             (None, _) | (_, Binary::Search) => files.finish(name, &self.progress, self.out),
             (Some(nul_offset), Binary::Quit) if files.prints_lines() => {
                 if selected {
-                    files.printer.binary_stopped(self.out, name, nul_offset);
+                    match files.pretty {
+                        Some(pretty) => pretty.binary(self.out, None, nul_offset),
+                        None => files.printer.binary_stopped(self.out, name, nul_offset),
+                    }
                 }
                 selected
             }
@@ -492,7 +495,11 @@ impl<'o, 'e> Assembly<'o, 'e> {
                     files.printer.context_break(self.out);
                 }
                 if selected || counted {
-                    files.printer.binary_match(self.out, name, nul_offset);
+                    let heads = (!selected).then_some(name);
+                    match files.pretty {
+                        Some(pretty) => pretty.binary(self.out, heads, nul_offset),
+                        None => files.printer.binary_match(self.out, name, nul_offset),
+                    }
                 }
                 selected || counted
             }
@@ -981,10 +988,15 @@ impl FileSearcher<'_> {
         }
         let whole = Piece::new(bytes, (0, 0), 0, nuls.first());
         // A file whose search stops before its first line is not searched.
+        let searched = if binary == Binary::Quit {
+            whole.bytes.len()
+        } else {
+            bytes.len()
+        };
         if let Some(tally) = self.tally
-            && (whole.nul.is_none() || !whole.bytes.is_empty())
+            && (whole.nul.is_none() || searched > 0)
         {
-            tally.searched(whole.bytes.len());
+            tally.searched(searched);
         }
         if self.structured {
             return self.search_document(path, bytes, whole.nul, out);
@@ -994,7 +1006,17 @@ impl FileSearcher<'_> {
         self.scan_piece(&whole, true, |scan| assembly.add(self, path, place, scan))?;
         // Only lines were written before the notice or warning that finishing may write.
         let headed = assembly.out.len() > assembly.start;
-        Ok((assembly.finish(self, path)?, headed))
+        let selected = assembly.progress.selected > 0;
+        let matched = assembly.finish(self, path)?;
+        // What a notice stands for counts as a match.
+        if let Some(tally) = self.tally
+            && whole.nul.is_some()
+            && matched
+            && !selected
+        {
+            tally.found(1, std::iter::once(0).filter(|_| self.prints_lines()));
+        }
+        Ok((matched, headed))
     }
 
     /// Searches a structured document, which a NUL byte at `nul` stops before it parses or,
@@ -1026,7 +1048,10 @@ impl FileSearcher<'_> {
         }
         let matched = self.search_structured(searcher, path, &lossy_text(text), &mut Vec::new())?;
         if matched {
-            self.printer.binary_match(out, path, nul_offset);
+            match self.pretty {
+                Some(pretty) => pretty.binary(out, Some(path), nul_offset),
+                None => self.printer.binary_match(out, path, nul_offset),
+            }
         }
         Ok((matched, false))
     }
@@ -1321,9 +1346,13 @@ impl FileSearcher<'_> {
     fn selects_a_line(&self, name: &[u8], bytes: &[u8]) -> bool {
         let mut progress = Progress::default();
         let piece = Piece::new(bytes, (0, 0), 0, None);
+        let uncounted = FileSearcher {
+            tally: None,
+            ..*self
+        };
         self.scan_piece(&piece, true, |scan| {
             if let Some(scan) = scan {
-                self.apply(name, scan, &mut progress, &mut Vec::new());
+                uncounted.apply(name, scan, &mut progress, &mut Vec::new());
             }
         });
         progress.selected > 0
@@ -2211,6 +2240,9 @@ mod tests {
                 depth: crate::cli::style::Depth::None,
                 width: None,
                 patterns: 1,
+                numbers: true,
+                columns: false,
+                headings: true,
                 values: None,
             }),
             tally: Some(&tally),

@@ -340,3 +340,19 @@ fn strict_predicates_work_with_inferred_formats_and_need_structured_patterns() {
     assert_eq!(plain.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&plain.stderr).contains("--strict needs structured patterns"));
 }
+
+#[test]
+fn pretty_output_heads_and_counts_binary_files() {
+    let root = fixture();
+
+    let output = stdout(&byteseek(root.path(), &["-p", "ERROR", "blob.bin"]));
+
+    assert!(
+        output.starts_with("blob.bin  binary file matches\n"),
+        "{output}"
+    );
+    assert!(
+        output.contains("1 match \u{b7} 1 of 1 file \u{b7} 13 B"),
+        "{output}"
+    );
+}

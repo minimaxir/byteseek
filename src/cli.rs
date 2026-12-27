@@ -69,7 +69,8 @@ where
     let _ = tracing_subscriber::fmt()
         .with_writer(io::stderr)
         .event_format(Diagnostics {
-            color: style::detect(false, false, io::stderr().is_terminal()) != style::Depth::None,
+            color: style::detect(ColorChoice::Auto, io::stderr().is_terminal())
+                != style::Depth::None,
         })
         .try_init();
     let args = match Args::try_parse_from(args) {
@@ -169,22 +170,21 @@ fn search(args: &Args) -> Result<u8> {
         .then(|| Searcher::new(&inputs.patterns, builder.structured_mode(None).build()).ok())
         .flatten();
     let pretty = args.pretty().then(|| Pretty {
-        depth: style::detect(
-            matches!(args.color(), ColorChoice::Always | ColorChoice::Ansi),
-            args.color() == ColorChoice::Never,
-            io::stdout().is_terminal(),
-        ),
+        depth: style::detect(args.color(), io::stdout().is_terminal()),
         width: io::stdout()
             .is_terminal()
             .then(terminal_size::terminal_size)
             .flatten()
             .map(|(width, _)| usize::from(width.0)),
         patterns: inputs.patterns.len(),
+        numbers: printing.line_number || args.numbers_pretty_lines(),
+        columns: printing.column,
+        headings: printing.with_filename != Some(false),
         values: values.as_ref(),
     });
-    if pretty.is_some() {
-        printing.with_filename = Some(true);
-        printing.heading = true;
+    if let Some(pretty) = &pretty {
+        printing.with_filename = Some(pretty.headings);
+        printing.heading = pretty.headings;
     }
     let tally = Tally::new(inputs.patterns.len());
     let searches_several = inputs.inputs.len() > 1

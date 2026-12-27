@@ -625,6 +625,11 @@ impl Args {
         }
     }
 
+    /// Whether the `--pretty` layout, which numbers lines even when piped, does so here.
+    pub fn numbers_pretty_lines(&self) -> bool {
+        self.pretty && !self.no_line_number
+    }
+
     /// Whether output uses the `--pretty` layout.
     pub fn pretty(&self) -> bool {
         self.pretty

@@ -250,7 +250,8 @@ impl<'a> Walker<'a> {
     /// Whether `--pretty` headings head each file's lines or matches, and show when the file
     /// last changed.
     fn dates_headings(&self) -> bool {
-        self.files.pretty.is_some() && matches!(self.files.mode, Mode::Lines | Mode::OnlyMatching)
+        self.files.pretty.is_some_and(|pretty| pretty.headings)
+            && matches!(self.files.mode, Mode::Lines | Mode::OnlyMatching)
     }
 
     /// Whether `--quiet` has found what it needs.
@@ -615,6 +616,9 @@ mod tests {
             depth: Depth::None,
             width: None,
             patterns: 1,
+            numbers: true,
+            columns: false,
+            headings: true,
             values: None,
         };
         let change = LastChange::Committed(Timestamp::UNIX_EPOCH);
