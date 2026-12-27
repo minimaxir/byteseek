@@ -40,7 +40,7 @@ impl Searcher {
     pub(super) fn should_parallelize(&self, haystack_len: usize) -> bool {
         let threshold = match &self.engine {
             Engine::Single(_) => profiles::PARALLEL_SINGLE_THRESHOLD,
-            Engine::Multi(_) => profiles::PARALLEL_MULTI_THRESHOLD,
+            Engine::Multi(_) | Engine::Regex(_) => profiles::PARALLEL_MULTI_THRESHOLD,
             Engine::Approximate(_) | Engine::Boolean(_) | Engine::Structured(_) => usize::MAX,
         };
         haystack_len >= threshold && profiles::has_parallel_workers()
@@ -50,7 +50,7 @@ impl Searcher {
     /// fewer chunks.
     pub(super) fn exact_chunk_count(&self, haystack_len: usize) -> usize {
         let chunks_per_thread = match &self.engine {
-            Engine::Single(_) | Engine::Multi(_) | Engine::Boolean(_) => 4,
+            Engine::Single(_) | Engine::Multi(_) | Engine::Boolean(_) | Engine::Regex(_) => 4,
             Engine::Approximate(_) | Engine::Structured(_) => 1,
         };
         (chunks_per_thread * rayon::current_num_threads())
@@ -116,7 +116,10 @@ impl Searcher {
                 Some(engine.count_planned(chunk, self.config, limit, planned))
             }
             Engine::Multi(engine) => engine.count_planned(chunk, self.config, limit, planned),
-            Engine::Approximate(_) | Engine::Boolean(_) | Engine::Structured(_) => None,
+            Engine::Approximate(_)
+            | Engine::Boolean(_)
+            | Engine::Regex(_)
+            | Engine::Structured(_) => None,
         };
         if !matches!(self.engine, Engine::Single(_) | Engine::Multi(_)) {
             return None;
@@ -172,9 +175,10 @@ impl Searcher {
                         Engine::Multi(engine) => {
                             engine.boundary_is_safe(haystack, candidate, self.max_pattern_len)
                         }
-                        Engine::Approximate(_) | Engine::Boolean(_) | Engine::Structured(_) => {
-                            false
-                        }
+                        Engine::Approximate(_)
+                        | Engine::Boolean(_)
+                        | Engine::Regex(_)
+                        | Engine::Structured(_) => false,
                     };
                     if is_safe {
                         safe_split = Some(candidate);

@@ -64,8 +64,8 @@ pub(crate) struct MatchedLine<'m> {
 }
 
 /// The line of `bytes` that matches, given in start order, start on: lines split at line
-/// feeds, numbered when `COUNT`. A match starting on a line feed or past the last line, or
-/// running past its line's end, lies on no line.
+/// feeds, numbered when `COUNT`. A match running past its line's end lies on no line, while an
+/// empty one may lie at the end.
 struct LineCursor<'b, const COUNT: bool> {
     bytes: &'b [u8],
     /// The current line's start and end, as in [`MatchedLine`].
@@ -130,7 +130,7 @@ impl<'b, const COUNT: bool> LineCursor<'b, COUNT> {
     /// Whether offset `at` lies past the current line.
     #[inline]
     fn passed(&self, at: usize) -> bool {
-        at >= self.end
+        at > self.end
     }
 
     /// Moves to the line holding offset `at`, which lies past the current line.
@@ -149,7 +149,7 @@ impl<'b, const COUNT: bool> LineCursor<'b, COUNT> {
             }
             self.end = last_newline;
         }
-        while at >= self.end && self.end < self.bytes.len() {
+        while at > self.end && self.end < self.bytes.len() {
             self.start = self.end + 1;
             self.end = line_end_from(self.bytes, self.start);
             self.index += usize::from(COUNT);
@@ -166,7 +166,7 @@ impl<'b, const COUNT: bool> LineCursor<'b, COUNT> {
         if self.passed(found.start) {
             self.advance_to(found.start);
         }
-        found.start >= self.start && found.start < self.end && found.end <= self.end
+        found.start >= self.start && found.end <= self.end
     }
 
     /// The match `found`, on the current line, by offset from its start.
@@ -375,6 +375,7 @@ impl Searcher {
                 engine.visit_matching_lines(haystack, self.config, &self.pattern_lengths, on_line)
             }
             Engine::Boolean(engine) => engine.count_matching_lines(haystack, self.config),
+            Engine::Regex(engine) => engine.visit_matching_lines(haystack, on_line),
             // Counts what `find_lines` reports: a window spanning lines matches none of them
             // but must not hide matches within them.
             Engine::Approximate(engine) => engine.count_searched_lines(haystack, self.config),
@@ -409,9 +410,12 @@ impl Searcher {
         if matches!(self.engine, Engine::Structured(_)) {
             return self.find_lines_global(haystack);
         }
-        if matches!(self.engine, Engine::Boolean(_)) {
-            // Queries hold on single lines, since no literal of theirs may hold a line feed,
-            // so line-aligned chunks search apart. A match limit counts over the whole input.
+        if matches!(self.engine, Engine::Regex(_)) && self.config.max_matches().is_some() {
+            return self.find_lines_sequential(haystack);
+        }
+        if matches!(self.engine, Engine::Boolean(_) | Engine::Regex(_)) {
+            // Both match within single lines, so line-aligned chunks search apart. A query's
+            // match limit counts over the whole input.
             if self.config.max_matches().is_none() && parallel_lines_pay_off(haystack.len()) {
                 return self.find_lines_chunk_parallel(haystack);
             }
@@ -446,7 +450,7 @@ impl Searcher {
     pub fn find_lines_parallel<'a>(&self, haystack: &'a str) -> Vec<LineMatch<'a>> {
         if matches!(
             self.engine,
-            Engine::Approximate(_) | Engine::Structured(_) | Engine::Boolean(_)
+            Engine::Approximate(_) | Engine::Structured(_) | Engine::Boolean(_) | Engine::Regex(_)
         ) || !profiles::use_lines_fast_path(
             self.config,
             self.has_newline_patterns,
@@ -576,7 +580,11 @@ impl Searcher {
                 });
             }
             // A chunk already runs on its own thread, so it must not split again.
-            Engine::Single(_) | Engine::Multi(_) | Engine::Boolean(_) | Engine::Structured(_) => {
+            Engine::Single(_)
+            | Engine::Multi(_)
+            | Engine::Boolean(_)
+            | Engine::Regex(_)
+            | Engine::Structured(_) => {
                 let matches = match scope {
                     LineScope::Input(text) => self.find_with_limit(text, None),
                     LineScope::Chunk => self.find_sequential(bytes, usize::MAX),
@@ -607,7 +615,8 @@ impl Searcher {
                 .iter()
                 .any(|pattern| pattern.contains(char::REPLACEMENT_CHARACTER))
             && match &self.engine {
-                Engine::Single(_) => true,
+                // Expressions match bytes themselves, as ripgrep's do.
+                Engine::Single(_) | Engine::Regex(_) => true,
                 // Unless they overlap, multi-pattern matches come in start order.
                 Engine::Multi(_) => !self.config.overlapping(),
                 Engine::Approximate(_) | Engine::Boolean(_) | Engine::Structured(_) => false,
@@ -722,7 +731,7 @@ impl Searcher {
                 Engine::Approximate(engine) => {
                     self.has_newline_patterns || !engine.supports_line_local_search()
                 }
-                Engine::Boolean(_) => false,
+                Engine::Boolean(_) | Engine::Regex(_) => false,
                 Engine::Single(_) | Engine::Multi(_) | Engine::Structured(_) => {
                     self.has_newline_patterns
                 }
@@ -772,7 +781,7 @@ impl<'s> PlannedLineCounter<'s> {
                 .map_or(EnginePlan::Unplanned, |plan| {
                     EnginePlan::Approximate(engine, plan)
                 }),
-            Engine::Single(_) | Engine::Structured(_) => EnginePlan::Unplanned,
+            Engine::Single(_) | Engine::Regex(_) | Engine::Structured(_) => EnginePlan::Unplanned,
         };
         Self {
             searcher,

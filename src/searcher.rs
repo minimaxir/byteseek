@@ -12,12 +12,13 @@ pub(crate) use paths::ScannedTextFile;
 use crate::approx::ApproximateEngine;
 use crate::boolean_query::BooleanQueryEngine;
 use crate::exact::{BlockPlan, MultiPatternEngine, PairScanner, SinglePatternEngine};
+use crate::regex::{Reach, RegexEngine};
 use crate::structured::StructuredEngine;
 use crate::{
     CaseMode, Match, SearchConfig, SearchError, StructuredMatch, effective_limit, normalize_pattern,
 };
 
-/// High-performance literal matcher for one or many patterns.
+/// High-performance matcher for one or many patterns, literal unless configured otherwise.
 ///
 /// The matcher operates on bytes, so offsets are byte-based rather than char-indexed.
 pub struct Searcher {
@@ -47,6 +48,7 @@ enum Engine {
     Multi(Box<MultiPatternEngine>),
     Approximate(ApproximateEngine),
     Boolean(Box<BooleanQueryEngine>),
+    Regex(RegexEngine),
     Structured(Box<StructuredEngine>),
 }
 
@@ -55,7 +57,7 @@ impl Searcher {
     ///
     /// # Arguments
     ///
-    /// * `patterns` - Literal patterns to search for.
+    /// * `patterns` - Patterns to search for: literal text unless `config` says otherwise.
     /// * `config` - Matching behavior and result limits.
     ///
     /// # Returns
@@ -73,6 +75,9 @@ impl Searcher {
     /// Returns [`SearchError::BooleanApproximateUnsupported`] or
     /// [`SearchError::StructuredApproximateUnsupported`] when an edit distance is combined
     /// with boolean queries or a structured mode.
+    /// Returns [`SearchError::InvalidRegex`] when a regular expression does not compile, and
+    /// [`SearchError::RegexUnsupported`] when `config` combines regular expressions with an
+    /// option they can't be combined with.
     /// Returns [`SearchError::InvalidBooleanPattern`] when a boolean query does not parse, and
     /// [`SearchError::InvalidStructuredPattern`] when a structured predicate does not.
     pub fn new<I, P>(patterns: I, config: SearchConfig) -> Result<Self, SearchError>
@@ -85,7 +90,8 @@ impl Searcher {
 
         for (index, pattern) in patterns.into_iter().enumerate() {
             let pattern = pattern.as_ref();
-            if pattern.is_empty() {
+            // An empty expression matches on every line; empty text has nothing to find.
+            if pattern.is_empty() && !config.regex() {
                 return Err(SearchError::EmptyPattern { index });
             }
 
@@ -103,7 +109,18 @@ impl Searcher {
         let pattern_lengths = raw_patterns.iter().map(Vec::len).collect::<Vec<_>>();
         let max_pattern_len = pattern_lengths.iter().copied().max().unwrap_or(1);
 
-        let engine = if config.structured_mode().is_some() {
+        let engine = if config.regex() {
+            let conflicts = [
+                (config.structured_mode().is_some(), "a structured mode"),
+                (config.boolean_queries(), "boolean queries"),
+                (config.max_edit_distance().is_some(), "an edit distance"),
+                (config.overlapping(), "overlapping matches"),
+            ];
+            if let Some(&(_, option)) = conflicts.iter().find(|(set, _)| *set) {
+                return Err(SearchError::RegexUnsupported { option });
+            }
+            Engine::Regex(RegexEngine::new(&raw_patterns, config, Reach::Line)?)
+        } else if config.structured_mode().is_some() {
             if config.max_edit_distance().is_some() {
                 return Err(SearchError::StructuredApproximateUnsupported);
             }
@@ -138,6 +155,7 @@ impl Searcher {
             | Engine::Multi(_)
             | Engine::Approximate(_)
             | Engine::Boolean(_)
+            | Engine::Regex(_)
             | Engine::Structured(_) => None,
         };
 
@@ -243,9 +261,11 @@ impl Searcher {
             Engine::Structured(_) => self
                 .try_find_with_limit(haystack, Some(1))
                 .map(|matches| matches.into_iter().next()),
-            Engine::Single(_) | Engine::Multi(_) | Engine::Approximate(_) | Engine::Boolean(_) => {
-                Ok(self.find_first_in_bytes(haystack.as_bytes()))
-            }
+            Engine::Single(_)
+            | Engine::Multi(_)
+            | Engine::Approximate(_)
+            | Engine::Boolean(_)
+            | Engine::Regex(_) => Ok(self.find_first_in_bytes(haystack.as_bytes())),
         }
     }
 
@@ -261,6 +281,7 @@ impl Searcher {
             }
             Engine::Approximate(engine) => engine.find_first(haystack, self.config),
             Engine::Boolean(engine) => engine.find_first(haystack, self.config),
+            Engine::Regex(engine) => engine.search(haystack, 1).into_iter().next(),
             Engine::Structured(_) => {
                 // `debug_assert!` is checked in debug builds only.
                 debug_assert!(false, "structured searches dispatch on text");
@@ -275,6 +296,7 @@ impl Searcher {
         match &self.engine {
             Engine::Single(engine) => engine.contains(haystack, self.config),
             Engine::Multi(engine) => engine.contains(haystack, self.config, &self.pattern_lengths),
+            Engine::Regex(engine) => engine.contains(haystack),
             Engine::Approximate(_) | Engine::Boolean(_) | Engine::Structured(_) => {
                 self.find_first_in_bytes(haystack).is_some()
             }
@@ -327,9 +349,11 @@ impl Searcher {
         }
         match &self.engine {
             Engine::Structured(_) => self.try_find_first(haystack).map(|found| found.is_some()),
-            Engine::Single(_) | Engine::Multi(_) | Engine::Approximate(_) | Engine::Boolean(_) => {
-                Ok(self.contains_in_bytes(haystack.as_bytes()))
-            }
+            Engine::Single(_)
+            | Engine::Multi(_)
+            | Engine::Approximate(_)
+            | Engine::Boolean(_)
+            | Engine::Regex(_) => Ok(self.contains_in_bytes(haystack.as_bytes())),
         }
     }
 
@@ -396,9 +420,11 @@ impl Searcher {
                 self.config,
                 effective_limit(self.config.max_matches(), None),
             ),
-            Engine::Single(_) | Engine::Multi(_) | Engine::Approximate(_) | Engine::Boolean(_) => {
-                Err(SearchError::StructuredModeDisabled)
-            }
+            Engine::Single(_)
+            | Engine::Multi(_)
+            | Engine::Approximate(_)
+            | Engine::Boolean(_)
+            | Engine::Regex(_) => Err(SearchError::StructuredModeDisabled),
         }
     }
 
@@ -425,11 +451,19 @@ impl Searcher {
     fn find_bytes_with_limit(&self, haystack: &[u8], limit_override: Option<usize>) -> Vec<Match> {
         let limit = effective_limit(self.config.max_matches(), limit_override);
 
+        if matches!(self.engine, Engine::Regex(_)) && self.should_parallelize(haystack.len()) {
+            // Matches lie within lines, so chunks of whole lines search apart.
+            let splits =
+                parallel::line_split_points(haystack, self.exact_chunk_count(haystack.len()));
+            return parallel::search_disjoint_chunks(haystack, &splits, limit, |chunk| {
+                self.find_sequential(chunk, limit)
+            });
+        }
         // Approximate engines split their own work, since each piece needs context from the
         // text before it.
         if !self.should_parallelize(haystack.len())
             || self.config.whole_word()
-            || matches!(self.engine, Engine::Approximate(_))
+            || matches!(self.engine, Engine::Approximate(_) | Engine::Regex(_))
         {
             return self.find_sequential(haystack, limit);
         }
@@ -452,7 +486,10 @@ impl Searcher {
         match &self.engine {
             Engine::Single(engine) => engine.block_plan(haystack, self.config),
             Engine::Multi(engine) => engine.block_plan(haystack, self.config),
-            Engine::Approximate(_) | Engine::Boolean(_) | Engine::Structured(_) => None,
+            Engine::Approximate(_)
+            | Engine::Boolean(_)
+            | Engine::Regex(_)
+            | Engine::Structured(_) => None,
         }
     }
 
@@ -467,6 +504,7 @@ impl Searcher {
             Engine::Multi(_)
             | Engine::Approximate(_)
             | Engine::Boolean(_)
+            | Engine::Regex(_)
             | Engine::Structured(_) => self.find_sequential(piece, limit),
         }
     }
@@ -480,6 +518,7 @@ impl Searcher {
             }
             Engine::Approximate(engine) => engine.search(haystack, self.config, limit),
             Engine::Boolean(engine) => engine.search(haystack, self.config, limit),
+            Engine::Regex(engine) => engine.search(haystack, limit),
             // Structured searches dispatch on `&str` earlier; this arm only guards that.
             Engine::Structured(engine) => std::str::from_utf8(haystack)
                 .ok()

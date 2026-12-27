@@ -172,6 +172,20 @@ pub enum SearchError {
     /// Approximate matching is not available for boolean-query mode.
     #[error("approximate matching is not supported when boolean query mode is enabled")]
     BooleanApproximateUnsupported,
+    /// A regular expression could not be parsed, or can match no line.
+    #[error("invalid regular expression at index {index}: {message}")]
+    InvalidRegex {
+        /// Position of the invalid pattern in the original pattern list.
+        index: usize,
+        /// Validation detail for the rejected pattern.
+        message: String,
+    },
+    /// Regular expressions are not available together with another way of matching.
+    #[error("regular expressions can't be combined with {option}")]
+    RegexUnsupported {
+        /// The configuration option that rules them out.
+        option: &'static str,
+    },
     /// Walking a directory tree failed during file search.
     #[error("failed to traverse files under {path}: {message}")]
     FileTraversal {

@@ -44,6 +44,7 @@ mod occurrences;
 mod profiles;
 #[cfg(feature = "python")]
 mod python_bindings;
+mod regex;
 mod reporting;
 mod searcher;
 mod structured;

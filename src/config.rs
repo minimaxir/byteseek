@@ -125,6 +125,23 @@ search_config! {
     ]
     boolean_queries: bool;
     [
+        /// Returns true when patterns are regular expressions.
+    ]
+    [
+        /// Reads patterns as regular expressions, in the
+        /// [syntax](https://docs.rs/regex/latest/regex/#syntax) of the `regex` crate.
+        ///
+        /// Matches lie within single lines, whose ends `^` and `$` match. Case folding and word
+        /// boundaries cover all of Unicode, and of matches that start together, the one of the
+        /// earliest pattern wins. Regular expressions can't be combined with boolean queries,
+        /// edit distances, structured modes, or overlapping matches.
+        ///
+        /// # Arguments
+        ///
+        /// * `regex` - If true, patterns are regular expressions instead of literal text.
+    ]
+    regex: bool;
+    [
         /// Returns true when matches must satisfy ASCII word boundaries.
     ]
     [
