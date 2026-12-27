@@ -32,6 +32,7 @@ cli = [
     "dep:clap",
     "dep:gethostname",
     "dep:jiff",
+    "dep:serde",
     "dep:simdutf8",
     "dep:terminal_size",
     "dep:tracing",
@@ -39,7 +40,7 @@ cli = [
     "dep:unicode-width",
 ]
 # The Python package ships the command line as its `byteseek` console script.
-python = ["cli", "dep:pyo3", "dep:serde"]
+python = ["cli", "dep:pyo3"]
 
 [dependencies]
 aho-corasick = "1.1.5"
@@ -75,7 +76,8 @@ rayon = "1.12.0"
 # are plain literals, like `foo\.bar`; `grep-regex` already builds both.
 regex-automata = "0.4.19"
 regex-syntax = "0.8.12"
-# Reads JSON values into Python objects in one pass, for `StructuredMatch.value()`.
+# Reads JSON values into Python objects in one pass, for `StructuredMatch.value()`, and tells
+# which lines of JSON Lines parse.
 serde = { version = "1.0.229", optional = true }
 serde_json = "1.0.154"
 # Checks searched text is UTF-8 with SIMD, many times faster than `std` on ASCII.

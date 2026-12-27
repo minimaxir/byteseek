@@ -134,11 +134,13 @@ fn exit_status_follows_ripgrep() {
     let missing = byteseek(root.path(), &["nothing-matches-this"]);
     let error = byteseek(root.path(), &["ERROR", "no-such-file"]);
     let regex = byteseek(root.path(), &["ERR.R"]);
+    let invalid = byteseek(root.path(), &["ERR(R"]);
 
     assert_eq!(missing.status.code(), Some(1));
     assert!(missing.stdout.is_empty());
     assert_eq!(error.status.code(), Some(2));
-    assert_eq!(regex.status.code(), Some(2));
+    assert_eq!(regex.status.code(), Some(0));
+    assert_eq!(invalid.status.code(), Some(2));
     assert_eq!(
         byteseek(root.path(), &["-F", "ERR.R"]).status.code(),
         Some(1)
@@ -339,6 +341,151 @@ fn strict_predicates_work_with_inferred_formats_and_need_structured_patterns() {
     assert!(String::from_utf8_lossy(&strict.stderr).contains("numeric"));
     assert_eq!(plain.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&plain.stderr).contains("--strict needs structured patterns"));
+}
+
+#[test]
+fn regexes_and_their_options_follow_ripgrep() {
+    let root = fixture();
+    let found = |arguments: &[&str]| {
+        let output = byteseek(root.path(), arguments);
+        assert_eq!(output.status.code(), Some(0), "{arguments:?}");
+        stdout(&output)
+    };
+
+    assert_eq!(
+        found(&["-n", r"^\w+ [fr]", "app.log"]),
+        "1:INFO ready\n2:ERROR failed\n"
+    );
+    assert_eq!(found(&["-o", "ERR|low", "app.log"]), "ERR\nlow\n");
+    assert_eq!(found(&["-F", "-c", "R", "app.log"]), "1\n");
+    assert_eq!(
+        found(&[r"(\w+) (\w+)", "-r", "$2 $1", "-m1", "app.log"]),
+        "ready INFO\n"
+    );
+    assert_eq!(
+        found(&["--vimgrep", "ERROR", "app.log"]),
+        "app.log:2:1:ERROR failed\n"
+    );
+    assert_eq!(found(&["-U", "-c", r"ready\nERROR", "app.log"]), "1\n");
+    assert_eq!(found(&["-b", "-o", "failed", "app.log"]), "17:failed\n");
+    assert!(found(&["--stats", "ERROR", "app.log"]).contains("1 matched lines\n"));
+    let json = found(&["--json", "ERROR", "app.log"]);
+    assert!(json.contains(r#""submatches":[{"match":{"text":"ERROR"},"start":0,"end":5}]"#));
+}
+
+#[test]
+fn files_and_types_list_without_a_pattern() {
+    let root = fixture();
+
+    let files = byteseek(root.path(), &["--files", "--sort", "path"]);
+    let rust = byteseek(root.path(), &["--files", "-t", "rust"]);
+    let types = byteseek(root.path(), &["--type-list"]);
+
+    assert_eq!(stdout(&files), "app.log\nblob.bin\nsrc/lib.rs\n");
+    assert_eq!(stdout(&rust), "src/lib.rs\n");
+    assert!(stdout(&types).contains("\nrust: *.rs\n"));
+}
+
+#[test]
+fn structured_wildcards_and_alternatives_select_values() {
+    let root = structured_fixture();
+    fs::write(
+        root.path().join("jobs.json"),
+        "{\"jobs\": [\n  {\"id\": 1, \"tag\": \"a\"},\n  {\"id\": 2, \"tag\": \"b\"}\n]}\n",
+    )
+    .expect("fixture file should be written");
+    let found = |arguments: &[&str]| stdout(&byteseek(root.path(), arguments));
+
+    assert_eq!(
+        found(&["$.jobs[*].id", "jobs.json"]),
+        "$.jobs[0].id:1\n$.jobs[1].id:2\n"
+    );
+    assert_eq!(found(&["$..tag=b", "jobs.json"]), "$.jobs[1].tag:\"b\"\n");
+    assert_eq!(
+        found(&["$.id > 1 OR $.tag =~ ^a", "jobs.json"]),
+        "$.jobs[0].tag:\"a\"\n$.jobs[1].id:2\n"
+    );
+    // A value that spans lines prints on one.
+    assert_eq!(
+        found(&["-n", "$.jobs", "jobs.json"]),
+        "1:$.jobs:[ {\"id\": 1, \"tag\": \"a\"}, {\"id\": 2, \"tag\": \"b\"} ]\n"
+    );
+}
+
+#[test]
+fn structured_mistakes_are_explained() {
+    let root = structured_fixture();
+    fs::write(
+        root.path().join("cut.jsonl"),
+        "{\"a\": 1}\n{oops\n{\"a\": 3}\n",
+    )
+    .expect("fixture file should be written");
+
+    for (arguments, expected) in [
+        (&["$.a >", "api.json"][..], "a value is missing"),
+        (&["$.a[1:2]", "api.json"], "invalid pattern `$.a[1:2]`"),
+        (&["-v", "$.a", "api.json"], "compare with != or !~"),
+        (&["-C1", "$.a", "api.json"], "select values, not lines"),
+    ] {
+        let output = byteseek(root.path(), arguments);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}");
+        assert!(stderr.contains(expected), "{arguments:?}: {stderr}");
+    }
+    let salvaged = byteseek(root.path(), &["$.a > 0", "cut.jsonl"]);
+    assert_eq!(salvaged.status.code(), Some(2));
+    assert_eq!(stdout(&salvaged), "$.a:1\n$.a:3\n");
+    assert!(String::from_utf8_lossy(&salvaged.stderr).contains("line 2 is not valid JSON"));
+}
+
+#[test]
+fn json_reports_binary_files_and_yields_to_later_modes() {
+    let root = fixture();
+    let found = |arguments: &[&str]| stdout(&byteseek(root.path(), arguments));
+
+    let json = found(&["--json", "ERROR", "blob.bin"]);
+
+    assert!(
+        json.contains(r#""lines":{"text":"ERROR\n"},"line_number":1"#),
+        "{json}"
+    );
+    assert!(json.contains(r#""binary_offset":5"#), "{json}");
+    assert_eq!(found(&["--json", "-c", "ERROR", "app.log"]), "1\n");
+    assert!(found(&["-c", "--json", "ERROR", "app.log"]).starts_with("{\"type\":\"begin\""));
+    assert_eq!(
+        found(&["-F", "--no-fixed-strings", "-c", "ERR.R", "app.log"]),
+        "1\n"
+    );
+}
+
+#[test]
+fn json_without_a_telling_name_is_recognized() {
+    let root = structured_fixture();
+    fs::write(root.path().join("app.log"), "{\"ms\": 5}\n{\"ms\": 9}\n")
+        .expect("fixture file should be written");
+
+    let output = byteseek(root.path(), &["$.ms > 5", "app.log"]);
+
+    assert_eq!(stdout(&output), "$.ms:9\n");
+}
+
+#[test]
+fn flags_that_are_missing_or_conflict_say_so() {
+    let root = fixture();
+
+    for (arguments, expected) in [
+        (&["--pre", "cat", "x"][..], "--pre is not supported"),
+        (&["--null-data", "x"], "--null-data is not supported"),
+        (&["-P", "x"], "PCRE2"),
+        (&["--report", "--stats", "x"], "cannot be used with"),
+        (&["--query", "ERROR AND"], "invalid query `ERROR AND`"),
+        (&["-f", "-", "-"], "stdin can't be both"),
+    ] {
+        let output = byteseek(root.path(), arguments);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}");
+        assert!(stderr.contains(expected), "{arguments:?}: {stderr}");
+    }
 }
 
 #[test]

@@ -11,20 +11,21 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow};
 use bstr::ByteSlice;
 use memchr::memchr;
 use smallvec::SmallVec;
 
 use crate::cli::args::{Mode, Selection};
+use crate::cli::detail::Detail;
 pub use crate::cli::pieces::Binary;
 use crate::cli::pieces::{CONCURRENT_PIECE_LEN, Nuls, Piece, Pieces, read_piece_at};
-use crate::cli::pretty::{Pretty, Row, Tally};
+use crate::cli::pretty::{LineStarts, Pretty, Row, Tally};
 use crate::cli::printer::{CONTEXT_SEPARATOR, MATCH_SEPARATOR, Printer};
 use crate::matcher::terminated_line_content_end;
 use crate::{
-    LineMatch, LineVisit, Match, MatchedLine, SearchError, Searcher, StructuredMode, Watch,
-    Watched, count_lines, line_end_from,
+    LineMatch, LineVisit, Match, MatchedLine, SearchError, Searcher, StructuredMatch,
+    StructuredMode, Watch, Watched, count_lines, line_end_from,
 };
 
 /// A selected line: zero-based index, searched text, and matches. Inverted selections have
@@ -153,33 +154,6 @@ impl Layout {
     }
 }
 
-/// The file name patterns of each structured format, which also name it by extension.
-const FORMAT_GLOBS: [(StructuredMode, &[&str]); 3] = [
-    (StructuredMode::Json, &["*.json", "*.jsonl", "*.ndjson"]),
-    (StructuredMode::Yaml, &["*.yaml", "*.yml"]),
-    (StructuredMode::Toml, &["*.toml"]),
-];
-
-/// The file name patterns of `mode`, such as `*.yml` for YAML.
-pub fn format_globs(mode: StructuredMode) -> &'static [&'static str] {
-    FORMAT_GLOBS
-        .iter()
-        .find(|(format, _)| *format == mode)
-        .map_or(&[], |(_, globs)| globs)
-}
-
-/// The structured format the extension of `path` names, case-insensitively.
-fn format_of(path: &[u8]) -> Option<StructuredMode> {
-    let name = path.rsplit(|&byte| matches!(byte, b'/' | b'\\')).next()?;
-    let extension = &name[name.iter().rposition(|&byte| byte == b'.')? + 1..];
-    FORMAT_GLOBS.iter().find_map(|(format, globs)| {
-        globs
-            .iter()
-            .any(|glob| glob.as_bytes()[2..].eq_ignore_ascii_case(extension))
-            .then_some(*format)
-    })
-}
-
 /// A searcher per structured format, for structured patterns given without `--parse`: each
 /// file is parsed in the format its extension names.
 #[derive(Debug)]
@@ -211,7 +185,7 @@ impl FormatSearchers {
 
     /// The searcher for the format the extension of `path` names.
     fn for_path(&self, path: &[u8]) -> Option<&Searcher> {
-        Some(match format_of(path)? {
+        Some(match StructuredMode::of_path(path)? {
             StructuredMode::Json => &self.json,
             StructuredMode::Yaml => &self.yaml,
             StructuredMode::Toml => &self.toml,
@@ -246,6 +220,8 @@ pub struct Source<'a, R> {
     /// A regular file's pieces may be read and searched on every thread of the pool, as
     /// when the file is searched alone.
     pub parallel: bool,
+    /// The input may pause between lines, as a pipe does.
+    pub live: bool,
 }
 
 impl<R> Source<'_, R> {
@@ -473,7 +449,9 @@ impl<'o, 'e> Assembly<'o, 'e> {
     fn finish(mut self, files: &FileSearcher, name: &[u8]) -> Result<bool, WriteError> {
         let selected = self.progress.selected > 0;
         let matched = match (self.nul, self.binary) {
-            (None, _) | (_, Binary::Search) => files.finish(name, &self.progress, self.out),
+            (None, _) | (_, Binary::Search | Binary::Convert) => {
+                files.finish(name, &self.progress, self.out)
+            }
             (Some(nul_offset), Binary::Quit) if files.prints_lines() => {
                 if selected {
                     match files.pretty {
@@ -869,6 +847,8 @@ pub struct FileSearcher<'a> {
     pub structured: bool,
     /// Searchers chosen by extension, when files are parsed without `--parse`.
     pub formats: Option<&'a FormatSearchers>,
+    /// Searches files for detailed output, which replaces the printer's lines.
+    pub detail: Option<&'a Detail<'a>>,
     /// No match spans lines, so a file's matches and presence add up over its lines. Fuzzy
     /// matches and patterns with line feeds can span lines.
     pub line_local: bool,
@@ -893,6 +873,7 @@ impl FileSearcher<'_> {
         ) && self.searches_whole_text()
             && !self.structured
             && self.line_local
+            && !self.searcher.config().regex()
             && !self.searcher.config().whole_word()
             && self.searcher.matches_bytes_as_text()
     }
@@ -1019,6 +1000,36 @@ impl FileSearcher<'_> {
         Ok((matched, headed))
     }
 
+    /// The searcher for the format of the file at `path`, which holds `text`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if structured patterns need a format that neither tells.
+    fn searcher_for(&self, path: &[u8], text: &str) -> Result<&Searcher> {
+        let Some(formats) = self.formats else {
+            return Ok(self.searcher);
+        };
+        let json = || starts_like_json(text).then_some(&formats.json);
+        formats.for_path(path).or_else(json).context(
+            "can't tell the format of this text; pass --parse json, yaml, or toml to search it by \
+             path, or -F to search for the pattern as text",
+        )
+    }
+
+    /// Finds the matches in the structured document `text` of the file at `path`, with what
+    /// kept some of it from being searched.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the format of the document isn't known.
+    pub fn find_structured<'t>(
+        &self,
+        path: &[u8],
+        text: &'t str,
+    ) -> Result<(Vec<StructuredMatch<'t>>, Option<anyhow::Error>)> {
+        Ok(find_in_documents(self.searcher_for(path, text)?, text))
+    }
+
     /// Searches a structured document, which a NUL byte at `nul` stops before it parses or,
     /// with a notice, replaces the output of. Returns as [`Self::search`] does.
     fn search_document(
@@ -1028,25 +1039,15 @@ impl FileSearcher<'_> {
         nul: Option<usize>,
         out: &mut Vec<u8>,
     ) -> Result<(bool, bool)> {
-        let searcher = match self.formats {
-            None => self.searcher,
-            Some(formats) => match formats.for_path(path) {
-                Some(searcher) => searcher,
-                None => bail!(
-                    "can't tell the format from the file name; pass --parse json, yaml, or \
-                     toml for structured patterns"
-                ),
-            },
-        };
         let Some(nul_offset) = nul else {
             let len = out.len();
-            let matched = self.search_structured(searcher, path, &lossy_text(text), out)?;
+            let matched = self.search_structured(path, &lossy_text(text), out)?;
             return Ok((matched, out.len() > len));
         };
         if !self.prints_lines() {
             return Ok((false, false));
         }
-        let matched = self.search_structured(searcher, path, &lossy_text(text), &mut Vec::new())?;
+        let matched = self.search_structured(path, &lossy_text(text), &mut Vec::new())?;
         if matched {
             match self.pretty {
                 Some(pretty) => pretty.binary(out, Some(path), nul_offset),
@@ -1089,11 +1090,14 @@ impl FileSearcher<'_> {
             len,
             binary,
             piece_len,
+            live,
             ..
         } = source;
         // A search that formats bytes finds their NUL bytes in its own pass over them.
         let defers_nuls = binary != Binary::Search && self.formats_bytes();
-        let mut pieces = Pieces::new(reader, len, piece_len, binary).deferring_nuls(defers_nuls);
+        let mut pieces = Pieces::new(reader, len, piece_len, binary)
+            .deferring_nuls(defers_nuls)
+            .live(live);
         let mut assembly = Assembly::new(binary, out, emit);
         let keep = self.kept_lines();
         let mut formatted = Vec::new();
@@ -1382,9 +1386,11 @@ impl FileSearcher<'_> {
 
     /// Whether a piece of `bytes` prints as it would from its text. Matches in bytes are the
     /// text's, but where they sit in a line with replaced bytes, which highlights and columns
-    /// show, can differ.
+    /// show, can differ. Regular expressions match the bytes themselves either way.
     fn prints_bytes_as_text(&self, bytes: &[u8]) -> bool {
-        !(self.printer.color || self.printer.column) || simdutf8::basic::from_utf8(bytes).is_ok()
+        !(self.printer.color || self.printer.column)
+            || self.searcher.config().regex()
+            || simdutf8::basic::from_utf8(bytes).is_ok()
     }
 
     /// Formats the lines that `bytes`, whole lines of a file from its line `first_line` on,
@@ -1889,38 +1895,50 @@ impl FileSearcher<'_> {
         }
     }
 
-    /// Searches a structured document; each match prints as `path:JQ_PATH:text`.
-    fn search_structured(
-        &self,
-        searcher: &Searcher,
-        path: &[u8],
-        text: &str,
-        out: &mut Vec<u8>,
-    ) -> Result<bool> {
-        let mut found = searcher.find_structured(text)?;
+    /// Searches a structured document; each match prints as `path:JQ_PATH:text`. Lines of JSON
+    /// that don't parse keep none of the others from printing.
+    fn search_structured(&self, path: &[u8], text: &str, out: &mut Vec<u8>) -> Result<bool> {
+        let (mut found, error) = self.find_structured(path, text)?;
         if let Some(max_count) = self.selection.max_count {
             found.truncate(max_count);
         }
+        let matched = self.write_structured(path, text, &found, out);
+        error.map_or(Ok(matched), Err)
+    }
+
+    /// Writes the matches `found` in a structured document, and returns whether the file
+    /// counts as a success.
+    fn write_structured(
+        &self,
+        path: &[u8],
+        text: &str,
+        found: &[StructuredMatch],
+        out: &mut Vec<u8>,
+    ) -> bool {
         if let Some(tally) = self.tally {
             tally.found(found.len(), found.iter().map(|item| item.pattern_index));
         }
         match self.mode {
             Mode::Quiet | Mode::FilesWithMatches | Mode::FilesWithoutMatch => {
-                Ok(self.write_presence(path, !found.is_empty(), out))
+                self.write_presence(path, !found.is_empty(), out)
             }
-            Mode::Count | Mode::CountMatches => Ok(self.write_count(path, found.len(), out)),
-            Mode::Lines | Mode::OnlyMatching if found.is_empty() => Ok(false),
+            Mode::Count | Mode::CountMatches => self.write_count(path, found.len(), out),
+            Mode::Lines | Mode::OnlyMatching if found.is_empty() => false,
             Mode::Lines | Mode::OnlyMatching => {
                 if let Some(pretty) = self.pretty {
-                    pretty.structured(out, path, text, &found);
-                    return Ok(true);
+                    pretty.structured(out, path, text, found);
+                    return true;
                 }
                 self.printer.heading(out, path);
-                for item in &found {
+                let places = (self.printer.line_number || self.printer.column)
+                    .then(|| LineStarts::new(text));
+                for item in found {
+                    let place = (places.as_ref()).map_or((0, 0), |lines| lines.place(item.start));
+                    let value = single_line(item.node_text);
                     self.printer
-                        .structured(out, path, &item.path, item.node_text);
+                        .structured(out, path, place, &item.path, &value);
                 }
-                Ok(!found.is_empty())
+                true
             }
         }
     }
@@ -1933,7 +1951,7 @@ impl FileSearcher<'_> {
     }
 
     /// Writes a count; zero counts print only with `--include-zero`, as in ripgrep.
-    fn write_count(&self, path: &[u8], count: usize, out: &mut Vec<u8>) -> bool {
+    pub fn write_count(&self, path: &[u8], count: usize, out: &mut Vec<u8>) -> bool {
         if count > 0 || self.include_zero {
             match self.pretty {
                 // Structured counts are always of matches, as documents have no lines.
@@ -1950,7 +1968,7 @@ impl FileSearcher<'_> {
     }
 
     /// Writes the path for `-l` or `--files-without-match` and returns the file's success.
-    fn write_presence(&self, path: &[u8], found: bool, out: &mut Vec<u8>) -> bool {
+    pub fn write_presence(&self, path: &[u8], found: bool, out: &mut Vec<u8>) -> bool {
         let success = match self.mode {
             Mode::FilesWithoutMatch => !found,
             Mode::Lines
@@ -1970,9 +1988,101 @@ impl FileSearcher<'_> {
     }
 }
 
+/// Whether `text` starts like JSON documents: with an object, or an array that a TOML table's
+/// header isn't.
+fn starts_like_json(text: &str) -> bool {
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    match text.strip_prefix('[') {
+        Some(items) => {
+            items.trim_start().starts_with(['{', '[', '"', ']', '-']) || {
+                let item = items.trim_start();
+                item.starts_with(|first: char| first.is_ascii_digit())
+            }
+        }
+        None => text.starts_with('{'),
+    }
+}
+
+/// Finds the matches in `text`, and in JSON Lines with lines that don't parse, those of the
+/// other lines.
+///
+/// # Returns
+///
+/// The matches, then what kept some of the text from being searched.
+fn find_in_documents<'t>(
+    searcher: &Searcher,
+    text: &'t str,
+) -> (Vec<StructuredMatch<'t>>, Option<anyhow::Error>) {
+    let error = match searcher.find_structured(text) {
+        Ok(found) => return (found, None),
+        Err(error) => error,
+    };
+    let parses = |line: &str| serde_json::from_str::<serde::de::IgnoredAny>(line).map(|_| ());
+    let mut lines = (LineStarts::new(text).spans(text))
+        .filter(|(_, span)| !text[span.clone()].trim().is_empty())
+        .peekable();
+    let is_json_lines = matches!(&error, SearchError::StructuredParse { mode, .. }
+            if *mode == StructuredMode::Json)
+        && lines.peek().is_some_and(|(_, span)| {
+            let first = text[span.clone()].trim();
+            first.starts_with(['{', '[']) && parses(first).is_ok()
+        });
+    if !is_json_lines {
+        return (Vec::new(), Some(error.into()));
+    }
+    let mut found = Vec::new();
+    let mut unread = 0;
+    let mut first_error = None;
+    for (number, span) in lines {
+        let line = &text[span.clone()];
+        if let Err(error) = parses(line) {
+            unread += 1;
+            first_error.get_or_insert((number, error));
+            continue;
+        }
+        match searcher.find_structured(line) {
+            Ok(matches) => found.extend(matches.into_iter().map(|item| StructuredMatch {
+                start: item.start + span.start,
+                end: item.end + span.start,
+                ..item
+            })),
+            Err(error) => return (found, Some(anyhow!("line {number}: {error}"))),
+        }
+    }
+    let error = match first_error {
+        None => error.into(),
+        Some((number, error)) => {
+            let error = error.to_string();
+            let reason = error.split(" at line ").next().unwrap_or_default();
+            let others = match unread - 1 {
+                0 => String::new(),
+                1 => "; 1 more line isn't either".to_owned(),
+                more => format!("; {more} more lines aren't either"),
+            };
+            anyhow!("line {number} is not valid JSON: {reason}{others}")
+        }
+    };
+    (found, Some(error))
+}
+
+/// `text` on one line: line breaks in `{...}` and `[...]` with the indentation after them
+/// become spaces, and other line breaks are written as `\n`.
+fn single_line(text: &str) -> Cow<'_, str> {
+    if !text.contains('\n') {
+        return Cow::Borrowed(text);
+    }
+    let encloses = |open, close| text.starts_with(open) && text.ends_with(close);
+    let lines = text.lines();
+    Cow::Owned(if encloses('{', '}') || encloses('[', ']') {
+        lines.map(str::trim).collect::<Vec<_>>().join(" ")
+    } else {
+        lines.collect::<Vec<_>>().join("\\n")
+    })
+}
+
 /// `bytes` as text, with bytes that are not UTF-8 replaced. Validating with SIMD first keeps
 /// text that is already UTF-8, nearly all of it, from the slower lossy decoder.
-fn lossy_text(bytes: &[u8]) -> Cow<'_, str> {
+pub fn lossy_text(bytes: &[u8]) -> Cow<'_, str> {
     match simdutf8::basic::from_utf8(bytes) {
         Ok(text) => Cow::Borrowed(text),
         Err(_) => String::from_utf8_lossy(bytes),
@@ -1980,14 +2090,14 @@ fn lossy_text(bytes: &[u8]) -> Cow<'_, str> {
 }
 
 /// Whether `found` spans all `len` bytes of its line's text, as `--line-regexp` selects.
-fn spans_line(found: &Match, len: usize) -> bool {
+pub fn spans_line(found: &Match, len: usize) -> bool {
     found.start == 0 && found.end == len
 }
 
 /// `matches`, offsets into `searched`, moved onto `raw`: the same line before invalid UTF-8
 /// was replaced. A match keeps its highlight where all text before or all text after it is
 /// unchanged.
-fn aligned_matches<'m>(searched: &[u8], raw: &[u8], matches: &'m [Match]) -> Cow<'m, [Match]> {
+pub fn aligned_matches<'m>(searched: &[u8], raw: &[u8], matches: &'m [Match]) -> Cow<'m, [Match]> {
     if raw.starts_with(searched) {
         return Cow::Borrowed(matches);
     }
@@ -2061,6 +2171,7 @@ mod tests {
             tally: None,
             structured: false,
             formats: None,
+            detail: None,
             line_local: true,
         }
     }
@@ -2217,6 +2328,7 @@ mod tests {
             tally: None,
             structured: false,
             formats: None,
+            detail: None,
             line_local: true,
         };
         let (out, _) = search_whole(&files, b"caf\xe9 ERROR\r\nok\n", Binary::Search);
@@ -2248,6 +2360,7 @@ mod tests {
             tally: Some(&tally),
             structured: false,
             formats: None,
+            detail: None,
             line_local: true,
         };
         let (out, _) = search_whole(&files, b"ok\r\nERROR one ERROR\r\n", Binary::Search);
@@ -2289,6 +2402,7 @@ mod tests {
             binary,
             piece_len,
             parallel: false,
+            live: false,
         };
         let mut out = Vec::new();
         let success = files
@@ -2314,6 +2428,7 @@ mod tests {
             binary,
             piece_len,
             parallel: true,
+            live: false,
         };
         let mut out = Vec::new();
         let success = on_threads(3, || {
@@ -2760,6 +2875,7 @@ mod tests {
             binary,
             piece_len: 64 * 1024,
             parallel: true,
+            live: false,
         };
         let (mut emitted, mut writes) = (Vec::new(), 0);
         let mut emit = |bytes: &[u8]| {

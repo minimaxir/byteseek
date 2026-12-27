@@ -32,6 +32,9 @@ pub enum Binary {
     /// NUL bytes are searched as line feeds, and lines print up to the line of the first; a
     /// notice then says that the file matched, if any line did.
     Notice,
+    /// NUL bytes are searched as line feeds without stopping at any, as JSON output reports
+    /// the first one's offset beside every match.
+    Convert,
     /// The search stops at the line of the first NUL byte, with a warning if a line before it
     /// was selected and without the count or path it would have printed.
     Quit,
@@ -44,8 +47,8 @@ impl Binary {
     }
 }
 
-/// Finds an input's first NUL byte as its bytes are read, if the search stops there, and turns
-/// NUL bytes into line feeds for [`Binary::Notice`].
+/// Finds an input's first NUL byte as its bytes are read, unless they are searched as they are,
+/// and turns NUL bytes into line feeds for [`Binary::Notice`] and [`Binary::Convert`].
 #[derive(Debug, Clone, Copy)]
 pub struct Nuls {
     binary: Binary,
@@ -64,8 +67,8 @@ impl Nuls {
     /// Looks at `bytes`, at `offset` in the input. Bytes read again, from before the first NUL
     /// byte found, are looked at again.
     pub fn scan(&mut self, bytes: &mut [u8], offset: usize) {
-        let finds = self.binary.stops() && self.first.is_none_or(|first| offset < first);
-        let converts = self.binary == Binary::Notice;
+        let finds = self.binary != Binary::Search && self.first.is_none_or(|first| offset < first);
+        let converts = matches!(self.binary, Binary::Notice | Binary::Convert);
         if !finds && !converts {
             return;
         }
@@ -110,6 +113,8 @@ pub struct Pieces<R> {
     offset: usize,
     eof: bool,
     nuls: Nuls,
+    /// The input may pause between lines, which are then not held back for more.
+    live: bool,
     /// NUL bytes are left for the search of each piece to look for.
     deferred: bool,
     /// Lines kept at the front of the piece last returned, and where its new bytes start.
@@ -195,6 +200,7 @@ impl<R: Read> Pieces<R> {
             offset: 0,
             eof: false,
             nuls: Nuls::new(binary),
+            live: false,
             deferred: false,
             kept: (0, 0),
         }
@@ -206,6 +212,14 @@ impl<R: Read> Pieces<R> {
     #[must_use]
     pub fn deferring_nuls(mut self, deferred: bool) -> Self {
         self.deferred = deferred;
+        self
+    }
+
+    /// Has pieces end at the last line read when `live` and the input pauses, as a pipe from
+    /// `tail -f` does, instead of waiting for a whole piece.
+    #[must_use]
+    pub fn live(mut self, live: bool) -> Self {
+        self.live = live;
         self
     }
 
@@ -224,8 +238,11 @@ impl<R: Read> Pieces<R> {
         loop {
             if !self.eof && self.buffer.len() < self.target {
                 let (from, wanted) = (self.buffer.len(), self.target - self.buffer.len());
-                let read = append(&mut self.reader, wanted as u64, &mut self.buffer)?;
-                self.eof = read < wanted;
+                self.eof = if self.live {
+                    append_live(&mut self.reader, wanted, &mut self.buffer)?
+                } else {
+                    append(&mut self.reader, wanted as u64, &mut self.buffer)? < wanted
+                };
                 if !self.deferred {
                     (self.nuls).scan(&mut self.buffer[from..], self.offset + from);
                 }
@@ -422,9 +439,49 @@ fn append(reader: impl Read, len: u64, buffer: &mut Vec<u8>) -> io::Result<usize
     reader.take(len).read_to_end(buffer)
 }
 
+/// Appends up to `len` bytes to `buffer`, fewer when a line has ended and a short read shows
+/// that the input has no more to give for now. Returns whether the input ended.
+fn append_live(reader: &mut impl Read, len: usize, buffer: &mut Vec<u8>) -> io::Result<bool> {
+    /// A read shorter than any pipe's buffer.
+    const SHORT_READ: usize = 4 * 1024;
+
+    let from = buffer.len();
+    while buffer.len() < from + len {
+        let filled = buffer.len();
+        buffer.resize((filled + FIRST_READ_LEN).min(from + len), 0);
+        let read = reader.read(&mut buffer[filled..]);
+        buffer.truncate(filled + read.as_ref().map_or(0, |&read| read));
+        match read {
+            Ok(0) => return Ok(true),
+            Ok(read) if read < SHORT_READ && memchr(b'\n', &buffer[from..]).is_some() => break,
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_inputs_give_the_lines_of_each_short_read() {
+        let input = b"one\ntwo\nthree";
+        let reader = ShortReads {
+            remaining: input,
+            step: 5,
+        };
+        let mut pieces = Pieces::new(reader, None, PIECE_LEN, Binary::Quit).live(true);
+        let mut read = Vec::new();
+
+        while let Some(piece) = pieces.next(0).expect("reads succeed") {
+            read.push(piece.bytes.to_vec());
+        }
+
+        assert_eq!(read, [&b"one\n"[..], b"two\n", b"three"]);
+    }
 
     /// Returns at most `step` bytes per read, like a pipe.
     struct ShortReads<'a> {

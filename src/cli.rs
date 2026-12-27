@@ -3,6 +3,7 @@
 
 mod args;
 mod changed;
+mod detail;
 mod diagnostics;
 mod inputs;
 mod pieces;
@@ -13,21 +14,24 @@ mod search;
 mod style;
 mod walk;
 
+use std::env;
 use std::ffi::OsString;
+use std::fs;
 use std::io::{self, IsTerminal, Write};
+use std::path::PathBuf;
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
-use clap::Parser;
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::cli::args::{Args, ColorChoice, Mode};
+use crate::cli::detail::Detail;
 use crate::cli::diagnostics::Diagnostics;
 use crate::cli::inputs::{Input, Inputs};
 use crate::cli::pretty::{Pretty, Tally};
 use crate::cli::printer::Printer;
 use crate::cli::search::{FileSearcher, FormatSearchers};
 use crate::cli::walk::Walker;
-use crate::{CaseMode, SearchConfig, Searcher, StructuredPredicateHandling};
+use crate::{CaseMode, SearchConfig, SearchError, Searcher, StructuredPredicateHandling};
 
 /// Exit status when a line was selected, or for `--help` and `--version`.
 const SUCCESS: u8 = 0;
@@ -73,7 +77,7 @@ where
                 != style::Depth::None,
         })
         .try_init();
-    let args = match Args::try_parse_from(args) {
+    let args = match parse(args.into_iter().map(Into::into).collect()) {
         Ok(args) => args,
         Err(usage) => return usage_status(&usage),
     };
@@ -95,6 +99,36 @@ where
             }
         },
     }
+}
+
+/// Parses `command_line`, after the arguments in the configuration file that ripgrep reads: one
+/// per line of the file that `RIPGREP_CONFIG_PATH` names, but for comments that start with `#`.
+fn parse(command_line: Vec<OsString>) -> Result<Args, clap::Error> {
+    let config = env::var_os("RIPGREP_CONFIG_PATH").filter(|path| !path.is_empty());
+    let args = Args::from_line(&command_line);
+    let Some(config) = config.map(PathBuf::from) else {
+        return args;
+    };
+    if args.is_ok_and(|args| args.no_config()) {
+        return Args::from_line(command_line);
+    }
+    let settings = match fs::read_to_string(&config) {
+        Ok(settings) => settings,
+        Err(error) => {
+            tracing::warn!("{}: configuration not read: {error}", config.display());
+            return Args::from_line(command_line);
+        }
+    };
+    let settings = (settings.lines().map(str::trim))
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(OsString::from);
+    let mut command_line = command_line.into_iter();
+    let program = command_line.next();
+    Args::from_line(program.into_iter().chain(settings).chain(command_line)).inspect_err(|error| {
+        if error.use_stderr() {
+            tracing::warn!("{} adds arguments; --no-config skips it", config.display());
+        }
+    })
 }
 
 /// Prints a usage error, help, or version as `clap::Error::exit` does, without exiting.
@@ -124,20 +158,53 @@ fn search(args: &Args) -> Result<u8> {
             .context("failed to start worker threads")?;
     }
 
+    if args.wants_pcre2() {
+        bail!(
+            "PCRE2 (-P) is not included; patterns have the syntax of ripgrep's default engine, \
+             without lookaround and backreferences"
+        );
+    }
+    if args.filter().type_list {
+        walk::list_types(args)?;
+        return Ok(SUCCESS);
+    }
     let inputs = Inputs::from_args(args)?;
-    let case_mode = args.case_mode(&inputs.patterns);
-    if case_mode == CaseMode::AsciiInsensitive && inputs.patterns.iter().any(|p| !p.is_ascii()) {
-        tracing::warn!("case folding covers ASCII letters only");
+    if args.filter().files {
+        let (found, errored) = walk::list_files(args, &inputs)?;
+        return Ok(exit_status(found, errored, args.printing().mode));
+    }
+    if inputs.expressions.is_none()
+        && inputs.case_mode == CaseMode::AsciiInsensitive
+        && inputs.patterns.iter().any(|p| !p.is_ascii())
+    {
+        tracing::warn!("this kind of search only ignores the case of ASCII letters");
     }
     let builder = SearchConfig::builder()
-        .case_mode(case_mode)
+        .case_mode(inputs.case_mode)
+        .regex(inputs.expressions.is_some())
         .whole_word(args.word())
         .max_edit_distance(args.max_errors())
         .boolean_queries(args.query())
         .overlapping(args.overlapping())
         .structured_mode(args.structured_mode())
         .structured_predicate_handling(args.predicate_handling());
-    let searcher = Searcher::new(&inputs.patterns, builder.build()).context("invalid pattern")?;
+    let any_line = [String::new()];
+    let searched = match &inputs.expressions {
+        // Only detailed output has matches that span lines, and it finds them itself.
+        Some(_) if args.detail().is_some_and(|detail| detail.multiline) => &any_line[..],
+        Some(expressions) => expressions,
+        None => &inputs.patterns,
+    };
+    let invalid = |error| match error {
+        SearchError::InvalidStructuredPattern { index, message } => {
+            anyhow!("invalid pattern `{}`: {message}", inputs.patterns[index])
+        }
+        SearchError::InvalidBooleanPattern { index, message } => {
+            anyhow!("invalid query `{}`: {message}", inputs.patterns[index])
+        }
+        error => anyhow::Error::new(error).context("invalid pattern"),
+    };
+    let searcher = Searcher::new(searched, builder.build()).map_err(invalid)?;
     let formats = inputs
         .infers_format
         .then(|| {
@@ -149,7 +216,7 @@ fn search(args: &Args) -> Result<u8> {
             })
         })
         .transpose()
-        .context("invalid pattern")?;
+        .map_err(invalid)?;
     let structured = args.structured_mode().is_some() || formats.is_some();
     if !structured && args.predicate_handling() == StructuredPredicateHandling::Error {
         bail!("--strict needs structured patterns: start one with $. or $[, or pass --parse");
@@ -166,18 +233,36 @@ fn search(args: &Args) -> Result<u8> {
     }
 
     let mut printing = args.printing();
+    if let Some(flag) = args.line_flag().filter(|_| structured) {
+        let hint = if flag == "-v/--invert-match" {
+            "; compare with != or !~ instead"
+        } else {
+            ""
+        };
+        bail!("{flag} doesn't work with structured patterns, which select values, not lines{hint}");
+    }
+    let detail = (args.detail())
+        .map(|detail| {
+            // Only the searcher finds fuzzy matches and boolean queries.
+            let regex = args.max_errors().is_none() && !args.query();
+            let expressions = regex.then(|| inputs.as_expressions(args.selection().whole_line));
+            Detail::new(detail, expressions, searcher.config())
+        })
+        .transpose()?;
     let values = (args.pretty() && structured)
         .then(|| Searcher::new(&inputs.patterns, builder.structured_mode(None).build()).ok())
         .flatten();
+    let terminal = io::stdout().is_terminal();
+    let depth = style::detect(args.color(), terminal);
+    let width = terminal
+        .then(terminal_size::terminal_size)
+        .flatten()
+        .map(|(width, _)| usize::from(width.0));
     let pretty = args.pretty().then(|| Pretty {
-        depth: style::detect(args.color(), io::stdout().is_terminal()),
-        width: io::stdout()
-            .is_terminal()
-            .then(terminal_size::terminal_size)
-            .flatten()
-            .map(|(width, _)| usize::from(width.0)),
+        depth,
+        width,
         patterns: inputs.patterns.len(),
-        numbers: printing.line_number || args.numbers_pretty_lines(),
+        numbers: printing.line_number,
         columns: printing.column,
         headings: printing.with_filename != Some(false),
         values: values.as_ref(),
@@ -210,10 +295,14 @@ fn search(args: &Args) -> Result<u8> {
         tally: pretty.is_some().then_some(&tally),
         structured,
         formats: formats.as_ref(),
+        detail: detail.as_ref(),
         line_local: args.max_errors().is_none()
             && !inputs.patterns.iter().any(|pattern| pattern.contains('\n')),
     };
     let (matched, errored) = Walker::new(files, args, &inputs).run(&inputs.inputs)?;
+    if let Some(detail) = &detail {
+        detail.write_totals(&mut io::stdout().lock(), started)?;
+    }
     if let Some(pretty) = pretty.filter(|_| printing.mode != Mode::Quiet) {
         let mut summary = Vec::new();
         if matched {

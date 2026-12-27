@@ -3,6 +3,7 @@
 //! and metadata are faint, and a footer sums up the search.
 
 use std::borrow::Cow;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -220,6 +221,18 @@ impl LineStarts {
     pub fn new(text: &str) -> Self {
         let after_breaks = memchr_iter(b'\n', text.as_bytes()).map(|index| index + 1);
         Self(std::iter::once(0).chain(after_breaks).collect())
+    }
+
+    /// The number of each line of `text`, counted from 1, and its span without its line feed.
+    pub fn spans<'t>(self, text: &'t str) -> impl Iterator<Item = (usize, Range<usize>)> + 't {
+        let mut starts = self.0.into_iter().peekable();
+        let mut number = 0;
+        std::iter::from_fn(move || {
+            let start = starts.next()?;
+            number += 1;
+            let end = starts.peek().map_or(text.len(), |next| next - 1);
+            Some((number, start..end))
+        })
     }
 
     /// The line that holds the byte at `offset`, and the byte's column, both counted from 1.

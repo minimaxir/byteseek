@@ -48,7 +48,7 @@ Precompiled CLI binaries are also available for each platform [under their corre
 
 ## Usage
 
-Run `byteseek` with a pattern to search every file under the current directory, skipping hidden files, binary files, and anything matched by a `.gitignore`. Any `ripgrep` command that uses literal patterns works unchanged, including `-e` for multiple patterns, `-i/-S` for case, `-w/-x` for whole words and lines, `-A/-B/-C` for context, `-c/-l/-o` for counts, files, and matches, `-g/-t` for globs and file types, and `--column/-0` for editors and `xargs`. `--sort recent` orders plain output by the file's last Git commit/last modified and `--sort path` orders it by path, as in `rg`.
+Run `byteseek` with a pattern to search every file under the current directory, skipping hidden files, binary files, and anything matched by a `.gitignore`. Patterns are regular expressions, as in `ripgrep`, and `-F` searches for them literally. Most `ripgrep` commands work unchanged, including `-e/-f` for multiple patterns, `-i/-S` for case, `-w/-x` for whole words and lines, `-A/-B/-C` for context, `-c/-l/-o` for counts, files, and matches, `-g/-t` for globs and file types, `-U` for matches that span lines, `-r` for replacements, `--files` to list what would be searched, and `--column/--vimgrep/--json/-0` for editors and scripts. PCRE2 patterns (`-P`) and preprocessors (`--pre`) are not supported. `--sort recent` orders plain output by the file's last Git commit/last modified and `--sort path` orders it by path, as in `rg`.
 
 ```sh
 byteseek -e Claude src
@@ -58,11 +58,15 @@ byteseek -e Claude src
 byteseek -i -e Claude -e GPT src
 ```
 
+```sh
+byteseek -n "fn \w+_path" src
+```
+
 The output is similar to `ripgrep/rg`'s.
 
 ## Structured Search
 
-A pattern starting with `$.` or `$[` parses each file as a document in the format its extension names: `.json`, `.jsonl`, or `.ndjson` for JSON, `.yaml` or `.yml` for YAML, and `.toml` for TOML. `--parse json`, `--parse yaml`, or `--parse toml` picks the format instead, such as for a file with another extension or for stdin.
+A pattern starting with `$.` or `$[` parses each file as a document in the format its extension names: `.json`, `.jsonl`, or `.ndjson` for JSON, `.yaml` or `.yml` for YAML, and `.toml` for TOML. `--parse json`, `--parse yaml`, or `--parse toml` picks the format instead. Stdin and files given by name need no `--parse` when they hold JSON, so `kubectl get pods -o json | byteseek '$.items[*].metadata.name'` works.
 
 ![](docs/json.png)
 
@@ -74,7 +78,7 @@ Every pattern then matches one of three ways:
 
 Predicates compare numbers, strings, booleans, dates, and RFC 3339 timestamps, and skip values that are null or of another type; `--strict` makes those an error instead. A quoted literal is always a string or a timestamp, so `== "2018"` matches the string `"2018"` and not the number `2018`.
 
-JSON Lines are searched like `jq` reads them: each value is its own document whose paths start at `$` so a log with one event per line can be filtered with `'$.level == "error" AND $.latency_ms > 1000'`. In YAML files with several documents, paths start at each document and are printed with its index, such as `$[1].kind`.
+JSON Lines are searched like `jq` reads them: each value is its own document whose paths start at `$` so a log with one event per line can be filtered with `'$.level == "error" AND $.latency_ms > 1000'`. Lines that aren't valid JSON are reported and the rest are still searched. In YAML files with several documents, paths start at each document and are printed with its index, such as `$[1].kind`.
 
 ## Pretty Output
 
