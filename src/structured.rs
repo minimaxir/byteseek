@@ -3,10 +3,12 @@ use json_spanned_value::spanned as json_spanned;
 use smallvec::SmallVec;
 
 use self::collector::MatchCollector;
+pub(crate) use self::loose::LoosePath;
 use self::path::format_path_from_segments;
 use crate::exact::{MultiPatternEngine, SinglePatternEngine};
 use crate::json_scanner::{
-    HitPath, JsonPathBatch, ParsedPathQuery, PathSegment, json_stream_extent, parse_path_pattern,
+    HitPath, JsonPathBatch, ParsedPathQuery, PathSegment, has_wildcard, is_whole_json,
+    json_stream_extent, parse_path_pattern,
 };
 use crate::occurrences::Needle;
 use crate::structured_predicate::{
@@ -21,6 +23,7 @@ use crate::{
 
 mod collector;
 mod fast;
+mod loose;
 mod objects;
 mod path;
 mod predicate;
@@ -38,8 +41,7 @@ struct PatternsByText {
 }
 
 impl PatternsByText {
-    /// Records that `pattern_index` names `text`. Patterns are recorded both as written and
-    /// in canonical form, which differ for needlessly quoted keys.
+    /// Records that `pattern_index` names `text`, whose keys are quoted as printed paths are.
     fn name(&mut self, text: Vec<u8>, pattern_index: usize) {
         if self.lengths.len() <= text.len() {
             self.lengths.resize(text.len() + 1, false);
@@ -80,10 +82,14 @@ pub(crate) struct StructuredEngine {
     nodes_by_path: PatternsByText,
     /// `path=value` patterns by exact node path and value.
     nodes_by_path_value: PatternsByText,
-    path_matcher: Option<PatternMatcher>,
+    /// Paths that several nodes can have, or whose values ignore case, which only parsed
+    /// documents are searched for.
+    loose_paths: Vec<LoosePath>,
     value_matcher: Option<PatternMatcher>,
-    path_value_matcher: Option<PatternMatcher>,
+    /// One entry per alternative of each predicate pattern, in pattern order.
     compiled_predicates: Vec<CompiledPredicatePattern>,
+    /// Whether some predicate pattern has alternatives, which may match the same node.
+    has_alternatives: bool,
     /// Whether some predicate clause's path suffix ends with the index byte; one lookup
     /// rejects most scalar paths.
     predicate_suffix_last_bytes: [bool; 256],
@@ -126,13 +132,14 @@ struct CompiledPredicateClause {
     operator: crate::structured_predicate::PredicateOperator,
 }
 
-/// A pattern sorted by kind. Path kinds carry their parsed query when the path parses;
-/// either way their exact text still names nodes.
+/// A pattern sorted by kind.
 enum StructuredPatternKind {
-    Path(Option<ParsedPathQuery>),
+    Path(ParsedPathQuery),
+    PathValue(ParsedPathQuery),
+    LoosePath(LoosePath),
     Value,
-    PathValue(Option<ParsedPathQuery>),
-    Predicate,
+    /// The alternatives of a predicate.
+    Predicate(Vec<PredicatePattern>),
 }
 
 fn compile_predicate_pattern(predicate: PredicatePattern) -> CompiledPredicatePattern {
@@ -180,23 +187,35 @@ fn predicate_item_needle(predicates: &[CompiledPredicatePattern]) -> Option<Need
         .clauses
         .iter()
         .filter_map(|clause| match &clause.operator {
-            PredicateOperator::Eq(PredicateLiteral::String(text)) => Some(text.as_bytes()),
+            PredicateOperator::Eq(PredicateLiteral::String(text)) => Some((text.as_str(), false)),
+            PredicateOperator::Eq(PredicateLiteral::CaselessString(text)) => {
+                Some((text.as_str(), true))
+            }
             PredicateOperator::Eq(
                 PredicateLiteral::Null
                 | PredicateLiteral::Bool(_)
                 | PredicateLiteral::Number(_)
-                | PredicateLiteral::Timestamp(_),
+                | PredicateLiteral::Timestamp(_)
+                | PredicateLiteral::Date(_),
             )
             | PredicateOperator::NotEq(_)
             | PredicateOperator::GreaterThan(_)
             | PredicateOperator::GreaterThanOrEqual(_)
             | PredicateOperator::LessThan(_)
             | PredicateOperator::LessThanOrEqual(_)
-            | PredicateOperator::Between { .. } => None,
+            | PredicateOperator::Between { .. }
+            | PredicateOperator::Matches { .. } => None,
         })
-        .filter(|text| text.len() >= 2 && !text.contains(&b'\n'))
-        .max_by_key(|text| text.len())
-        .map(|text| Needle::new(text, false))
+        // Documents may write these characters as escapes.
+        .filter(|(text, _)| text.len() >= 2 && !text.contains(['\n', '\t', '"', '\'', '\\']))
+        .max_by_key(|(text, _)| text.len())
+        .map(|(text, ignores_case)| {
+            if ignores_case {
+                Needle::new(text.to_ascii_lowercase().as_bytes(), true)
+            } else {
+                Needle::new(text.as_bytes(), false)
+            }
+        })
 }
 
 /// Stack kept free below each document search and each container visit. Scanners and
@@ -217,49 +236,38 @@ pub(crate) fn with_stack_room<R>(work: impl FnOnce() -> R) -> R {
 
 impl StructuredEngine {
     pub(crate) fn new(patterns: &[Vec<u8>], config: SearchConfig) -> Result<Self, SearchError> {
-        let mut path_patterns = Vec::new();
         let mut value_patterns = Vec::new();
-        let mut path_value_patterns = Vec::new();
         let mut compiled_predicates = Vec::new();
+        let mut has_alternatives = false;
+        let mut loose_paths = Vec::new();
         let mut parsed_path_queries = Vec::new();
         let mut parsed_path_value_queries = Vec::new();
         let mut nodes_by_path = PatternsByText::default();
         let mut nodes_by_path_value = PatternsByText::default();
 
         for (pattern_index, pattern) in patterns.iter().enumerate() {
-            match classify_structured_pattern(pattern, pattern_index) {
+            let kind = classify_structured_pattern(pattern, pattern_index, config.case_mode())?;
+            match kind {
                 StructuredPatternKind::Path(query) => {
-                    path_patterns.push((pattern_index, pattern.clone()));
-                    nodes_by_path.name(pattern.clone(), pattern_index);
-                    if let Some(query) = query {
-                        let path = format_path_from_segments(&query.segments);
-                        nodes_by_path.name(path.into_bytes(), pattern_index);
-                        parsed_path_queries.push(query);
-                    }
+                    let path = format_path_from_segments(&query.segments);
+                    nodes_by_path.name(path.into_bytes(), pattern_index);
+                    parsed_path_queries.push(query);
                 }
+                StructuredPatternKind::PathValue(query) => {
+                    let path = format_path_from_segments(&query.segments);
+                    let value = query.expected_value.as_deref().unwrap_or_default();
+                    let named = format!("{path}={value}").into_bytes();
+                    nodes_by_path_value.name(named, pattern_index);
+                    parsed_path_value_queries.push(query);
+                }
+                StructuredPatternKind::LoosePath(path) => loose_paths.push(path),
                 StructuredPatternKind::Value => {
                     value_patterns.push((pattern_index, pattern.clone()));
                 }
-                StructuredPatternKind::PathValue(query) => {
-                    path_value_patterns.push((pattern_index, pattern.clone()));
-                    nodes_by_path_value.name(pattern.clone(), pattern_index);
-                    if let Some(query) = query {
-                        let path = format_path_from_segments(&query.segments);
-                        let value = query.expected_value.as_deref().unwrap_or_default();
-                        let named = format!("{path}={value}").into_bytes();
-                        nodes_by_path_value.name(named, pattern_index);
-                        parsed_path_value_queries.push(query);
-                    }
-                }
-                StructuredPatternKind::Predicate => {
-                    let text = std::str::from_utf8(pattern).map_err(|error| {
-                        SearchError::InvalidStructuredPattern {
-                            index: pattern_index,
-                            message: error.to_string(),
-                        }
-                    })?;
-                    let predicate = parse_predicate_pattern(text, pattern_index)?;
-                    compiled_predicates.push(compile_predicate_pattern(predicate));
+                StructuredPatternKind::Predicate(alternatives) => {
+                    has_alternatives |= alternatives.len() > 1;
+                    let compiled = alternatives.into_iter().map(compile_predicate_pattern);
+                    compiled_predicates.extend(compiled);
                 }
             }
         }
@@ -270,7 +278,8 @@ impl StructuredEngine {
                 .is_none_or(|limit| limit >= parsed_path_queries.len())
             && config.structured_mode() == Some(StructuredMode::Json)
             && value_patterns.is_empty()
-            && path_value_patterns.is_empty()
+            && parsed_path_value_queries.is_empty()
+            && loose_paths.is_empty()
             && compiled_predicates.is_empty())
         .then(|| JsonPathBatch::new(&parsed_path_queries));
 
@@ -301,10 +310,10 @@ impl StructuredEngine {
             json_path_batch,
             predicate_item_needle: predicate_item_needle(&compiled_predicates),
             predicate_suffix_last_bytes,
-            path_matcher: PatternMatcher::new(path_patterns, config)?,
+            loose_paths,
             value_matcher: PatternMatcher::new(value_patterns, config)?,
-            path_value_matcher: PatternMatcher::new(path_value_patterns, config)?,
             compiled_predicates,
+            has_alternatives,
             parsed_path_queries,
             parsed_path_value_queries,
             toml_paths,
@@ -354,7 +363,7 @@ impl StructuredEngine {
         config: SearchConfig,
         limit: usize,
     ) -> Result<Vec<StructuredMatch<'a>>, SearchError> {
-        if limit == 0 || haystack.is_empty() {
+        if limit == 0 || haystack.trim_ascii_start().is_empty() {
             return Ok(Vec::new());
         }
         // The byte scanners and parsers recurse per nesting level.
@@ -386,24 +395,27 @@ impl StructuredEngine {
         limit: usize,
     ) -> Result<Vec<StructuredMatch<'a>>, SearchError> {
         let mode = config.structured_mode().unwrap_or(StructuredMode::Json);
-        if self.can_use_fast_predicates(config)
-            && let Some(matches) = self.fast_predicate_search::<P>(haystack, mode)
-        {
-            return Ok(truncate_structured_matches(matches, limit));
-        }
-
-        if self.compiled_predicates.is_empty()
-            && let Some(result) = self.fast_search::<P>(haystack, config, mode, limit)
-        {
+        let scan = || {
+            if self.can_use_fast_predicates(config) {
+                self.fast_predicate_search::<P>(haystack, mode).map(Ok)
+            } else if self.compiled_predicates.is_empty() {
+                self.fast_search::<P>(haystack, config, mode, limit)
+            } else {
+                None
+            }
+        };
+        // The scanners assume valid JSON; one cut short, say, is the parser's to report.
+        let scans = mode != StructuredMode::Json || is_whole_json(haystack.as_bytes());
+        let scanned = scans.then(scan).flatten();
+        if let Some(result) = scanned {
             return Ok(truncate_structured_matches(result?, limit));
         }
 
-        let collector_limit = if config.structured_predicate_handling()
-            == crate::StructuredPredicateHandling::Error
-        {
-            usize::MAX
-        } else {
+        // An object's predicates are evaluated before the nodes ahead of the match are read.
+        let collector_limit = if self.compiled_predicates.is_empty() {
             limit
+        } else {
+            usize::MAX
         };
         let mut collector = MatchCollector::new(self, haystack, config, collector_limit);
 
@@ -525,26 +537,54 @@ impl PatternMatcher {
     }
 }
 
-fn classify_structured_pattern(pattern: &[u8], pattern_index: usize) -> StructuredPatternKind {
-    let Ok(text) = std::str::from_utf8(pattern) else {
-        return StructuredPatternKind::Value;
+/// Sorts `pattern` by kind and parses it.
+///
+/// # Errors
+///
+/// Returns [`SearchError::InvalidStructuredPattern`] for a path or predicate that doesn't
+/// parse.
+fn classify_structured_pattern(
+    pattern: &[u8],
+    pattern_index: usize,
+    case_mode: CaseMode,
+) -> Result<StructuredPatternKind, SearchError> {
+    // Text such as `$100` is a value.
+    let path_text = std::str::from_utf8(pattern).ok().filter(|text| {
+        text.strip_prefix('$').is_some_and(|rest| {
+            rest.is_empty() || rest.starts_with(['.', '[', '=']) || rest.starts_with(' ')
+        })
+    });
+    let Some(text) = path_text else {
+        return Ok(StructuredPatternKind::Value);
     };
-
+    // Spaces that end a path are not part of a key; after `=`, they are part of the value.
+    let text = if text.contains('=') {
+        text
+    } else {
+        text.trim_end()
+    };
+    let ignores_case = case_mode == CaseMode::AsciiInsensitive;
     if is_predicate_pattern(text) {
-        return StructuredPatternKind::Predicate;
+        return parse_predicate_pattern(text, pattern_index, ignores_case)
+            .map(StructuredPatternKind::Predicate);
     }
-    if !text.starts_with('$') {
-        return StructuredPatternKind::Value;
+    let invalid = |message| SearchError::InvalidStructuredPattern {
+        index: pattern_index,
+        message,
+    };
+    if has_wildcard(text) {
+        return LoosePath::new(text, pattern_index, ignores_case)
+            .map(StructuredPatternKind::LoosePath)
+            .map_err(invalid);
     }
-    // The parser splits at the `=` outside quoted keys, so `$["a=b"]` stays a path.
-    match parse_path_pattern(pattern, pattern_index) {
-        Some(query) if query.expected_value.is_some() => {
-            StructuredPatternKind::PathValue(Some(query))
-        }
-        Some(query) => StructuredPatternKind::Path(Some(query)),
-        None if pattern.contains(&b'=') => StructuredPatternKind::PathValue(None),
-        None => StructuredPatternKind::Path(None),
-    }
+    let query = parse_path_pattern(text, pattern_index).map_err(invalid)?;
+    Ok(match query.expected_value {
+        None => StructuredPatternKind::Path(query),
+        Some(_) if ignores_case => LoosePath::new(text, pattern_index, true)
+            .map(StructuredPatternKind::LoosePath)
+            .map_err(invalid)?,
+        Some(_) => StructuredPatternKind::PathValue(query),
+    })
 }
 
 /// Moves the offsets of `matches`, found in a slice that starts `offset` bytes into a

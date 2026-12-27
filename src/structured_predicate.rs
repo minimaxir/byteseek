@@ -1,12 +1,18 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
-use time::OffsetDateTime;
+use regex_automata::meta::Regex;
+use regex_automata::util::syntax;
 use time::format_description::well_known::Rfc3339;
+use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
 
 use crate::SearchError;
-use crate::json_scanner::PathSegment;
+use crate::jq_path::unquote;
+use crate::json_scanner::{PathSegment, has_wildcard, parse_path_pattern};
 
-use self::lexer::{split_binary_clause, split_clauses, split_keyword_once};
+use self::lexer::{
+    Keyword, joins_paths, split_alternatives, split_clauses, split_keyword_once, split_operator,
+};
 
 mod lexer;
 
@@ -34,6 +40,11 @@ pub(crate) enum PredicateOperator {
         lower: PredicateLiteral,
         upper: PredicateLiteral,
     },
+    /// Whether a regular expression matches some of a string's text.
+    Matches {
+        regex: Regex,
+        negated: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -42,15 +53,20 @@ pub(crate) enum PredicateLiteral {
     Bool(bool),
     Number(Number),
     String(String),
+    /// A string that compares without regard to ASCII case.
+    CaselessString(String),
+    /// An instant, which only text with an offset names too.
     Timestamp(OffsetDateTime),
+    /// A date, or a time without an offset, in UTC. It orders text of either kind.
+    Date(OffsetDateTime),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum PredicateValue<'a> {
     Null,
     Bool(bool),
     Number(Number),
-    String(&'a str),
+    String(Cow<'a, str>),
 }
 
 /// A number in a predicate or a document. Integers stay exact, so IDs above 2^53 compare
@@ -111,45 +127,73 @@ pub(crate) enum PredicateTypeError {
     TypeMismatch,
 }
 
+/// Whether `text` compares paths to values. A lone `=` with no space around it is the exact
+/// `$.path=value` form instead, whose value is compared as written, unless AND or OR joins it
+/// to another path.
 pub(crate) fn is_predicate_pattern(text: &str) -> bool {
     if !text.starts_with('$') {
         return false;
     }
-
-    contains_keyword_outside_quotes(text, "AND")
-        || contains_keyword_outside_quotes(text, "BETWEEN")
-        || contains_operator_outside_quotes(text)
+    match split_operator(text) {
+        Some((path, "=", value)) => {
+            path.ends_with(char::is_whitespace)
+                || value.starts_with(char::is_whitespace)
+                || joins_paths(text)
+        }
+        Some(_) => true,
+        None => [Keyword::And, Keyword::Or, Keyword::Between]
+            .into_iter()
+            .any(|keyword| split_keyword_once(text, keyword).is_some()),
+    }
 }
 
+/// Parses a pattern of comparisons, which AND joins before OR does.
+///
+/// # Arguments
+///
+/// * `text` - The pattern
+/// * `pattern_index` - Its position among the patterns, for matches and errors
+/// * `ignores_case` - Whether strings compare without regard to case
+///
+/// # Returns
+///
+/// The alternatives that OR separates, each with the clauses an object must satisfy.
+///
+/// # Errors
+///
+/// Returns [`SearchError::InvalidStructuredPattern`] for a clause that does not parse.
 pub(crate) fn parse_predicate_pattern(
     text: &str,
     pattern_index: usize,
-) -> Result<PredicatePattern, SearchError> {
-    let mut clauses = Vec::new();
-    for clause_text in split_clauses(text) {
-        clauses.push(parse_clause(clause_text, pattern_index)?);
-    }
-
-    if clauses.is_empty() {
-        return Err(pattern_error(
+    ignores_case: bool,
+) -> Result<Vec<PredicatePattern>, SearchError> {
+    let parse_alternative = |alternative| {
+        let clauses = split_clauses(alternative)
+            .into_iter()
+            .map(|clause| parse_clause(clause, ignores_case))
+            .collect::<Result<_, _>>()?;
+        Ok(PredicatePattern {
+            clauses,
             pattern_index,
-            "predicate must contain at least one clause",
-        ));
-    }
-
-    Ok(PredicatePattern {
-        clauses,
-        pattern_index,
-    })
+        })
+    };
+    split_alternatives(text)
+        .into_iter()
+        .map(parse_alternative)
+        .collect::<Result<_, _>>()
+        .map_err(|message| SearchError::InvalidStructuredPattern {
+            index: pattern_index,
+            message,
+        })
 }
 
 pub(crate) fn evaluate_clause(
-    value: PredicateValue<'_>,
+    value: &PredicateValue<'_>,
     operator: &PredicateOperator,
 ) -> Result<bool, PredicateTypeError> {
     match operator {
-        PredicateOperator::Eq(literal) => compare_equality(value, literal, false),
-        PredicateOperator::NotEq(literal) => compare_equality(value, literal, true),
+        PredicateOperator::Eq(literal) => compare_equality(value, literal),
+        PredicateOperator::NotEq(literal) => compare_equality(value, literal).map(|equal| !equal),
         PredicateOperator::GreaterThan(literal) => {
             compare_ordering(value, literal, Ordering::is_gt)
         }
@@ -161,186 +205,190 @@ pub(crate) fn evaluate_clause(
             compare_ordering(value, literal, Ordering::is_le)
         }
         PredicateOperator::Between { lower, upper } => compare_between(value, lower, upper),
+        PredicateOperator::Matches { regex, negated } => match value {
+            PredicateValue::String(text) => Ok(regex.is_match(text.as_ref()) != *negated),
+            PredicateValue::Null => Err(PredicateTypeError::NullValue),
+            PredicateValue::Bool(_) | PredicateValue::Number(_) => {
+                Err(PredicateTypeError::TypeMismatch)
+            }
+        },
     }
 }
 
-fn parse_clause(text: &str, pattern_index: usize) -> Result<PredicateClause, SearchError> {
-    if let Some((path_text, rest)) = split_keyword_once(text, "BETWEEN") {
-        let (lower_text, upper_text) = split_keyword_once(rest, "AND").ok_or_else(|| {
-            pattern_error(
-                pattern_index,
-                "between predicate must contain an upper bound after `and`",
-            )
-        })?;
-        let segments = parse_predicate_path(path_text.trim(), pattern_index)?;
-        let lower = parse_literal(lower_text.trim(), pattern_index)?;
-        let upper = parse_literal(upper_text.trim(), pattern_index)?;
-        validate_between_bounds(&lower, &upper, pattern_index)?;
+/// Parses one comparison, or returns what is wrong with it.
+fn parse_clause(text: &str, ignores_case: bool) -> Result<PredicateClause, String> {
+    if text.is_empty() {
+        return Err("AND and OR each need a comparison on both sides".to_owned());
+    }
+    if let Some((path, bounds)) = split_keyword_once(text, Keyword::Between)
+        && split_operator(path).is_none()
+    {
+        let (lower, upper) = split_keyword_once(bounds, Keyword::And)
+            .ok_or("BETWEEN needs two bounds, as in `$.count BETWEEN 1 AND 5`")?;
+        let lower = ordered_literal(parse_literal(lower, ignores_case)?);
+        let upper = ordered_literal(parse_literal(upper, ignores_case)?);
+        validate_between_bounds(&lower, &upper)?;
         return Ok(PredicateClause {
-            segments,
+            segments: parse_predicate_path(path)?,
             operator: PredicateOperator::Between { lower, upper },
         });
     }
 
-    let (path_text, operator_text, literal_text) = split_binary_clause(text).ok_or_else(|| {
-        pattern_error(
-            pattern_index,
-            "predicate clause is missing a supported operator",
-        )
-    })?;
-    let segments = parse_predicate_path(path_text.trim(), pattern_index)?;
-    let literal = parse_literal(literal_text.trim(), pattern_index)?;
-    if matches!(operator_text, ">" | ">=" | "<" | "<=")
-        && !matches!(
-            literal,
-            PredicateLiteral::Number(_) | PredicateLiteral::Timestamp(_)
-        )
-    {
-        return Err(pattern_error(
-            pattern_index,
-            "ordering predicates require numeric or RFC 3339 timestamp literals",
+    let Some((path, operator, literal)) = split_operator(text) else {
+        return Err(format!(
+            "`{text}` compares nothing; expected a comparison such as `$.count > 5`, with \
+             quotes around text that holds AND or OR"
         ));
-    }
-    let operator = match operator_text {
-        "=" | "==" => PredicateOperator::Eq(literal),
-        "!=" => PredicateOperator::NotEq(literal),
-        ">" => PredicateOperator::GreaterThan(literal),
-        ">=" => PredicateOperator::GreaterThanOrEqual(literal),
-        "<" => PredicateOperator::LessThan(literal),
-        "<=" => PredicateOperator::LessThanOrEqual(literal),
-        _ => {
-            return Err(pattern_error(
-                pattern_index,
-                format!("unsupported predicate operator `{operator_text}`"),
-            ));
-        }
     };
-
+    let segments = parse_predicate_path(path.trim())?;
+    let literal = literal.trim();
+    if literal.is_empty() {
+        return Err(format!("a value is missing after `{operator}`"));
+    }
+    if let "=~" | "!~" = operator {
+        return Ok(PredicateClause {
+            segments,
+            operator: PredicateOperator::Matches {
+                regex: parse_regex(literal, ignores_case)?,
+                negated: operator == "!~",
+            },
+        });
+    }
+    let literal = parse_literal(literal, ignores_case)?;
+    let ordered = |literal| match ordered_literal(literal) {
+        literal @ (PredicateLiteral::Number(_)
+        | PredicateLiteral::Timestamp(_)
+        | PredicateLiteral::Date(_)) => Ok(literal),
+        PredicateLiteral::Null
+        | PredicateLiteral::Bool(_)
+        | PredicateLiteral::String(_)
+        | PredicateLiteral::CaselessString(_) => Err(format!(
+            "`{operator}` compares numbers, dates such as 2026-01-31, or RFC 3339 timestamps"
+        )),
+    };
+    let operator = match operator {
+        "!=" => PredicateOperator::NotEq(literal),
+        ">" => PredicateOperator::GreaterThan(ordered(literal)?),
+        ">=" => PredicateOperator::GreaterThanOrEqual(ordered(literal)?),
+        "<" => PredicateOperator::LessThan(ordered(literal)?),
+        "<=" => PredicateOperator::LessThanOrEqual(ordered(literal)?),
+        // Only `=` and `==` are left.
+        _ => PredicateOperator::Eq(literal),
+    };
     Ok(PredicateClause { segments, operator })
+}
+
+/// Compiles the regular expression after `=~`, which may be quoted.
+fn parse_regex(text: &str, ignores_case: bool) -> Result<Regex, String> {
+    let pattern = unquoted_literal(text)?.map_or(Cow::Borrowed(text), Cow::Owned);
+    Regex::builder()
+        .syntax(syntax::Config::new().case_insensitive(ignores_case))
+        .build(&pattern)
+        .map_err(|error| {
+            let reason = (error.syntax_error()).map_or_else(
+                || error.to_string(),
+                |syntax| {
+                    // The parser's own message spans lines to point into the pattern.
+                    let message = syntax.to_string();
+                    message.lines().last().unwrap_or_default().to_owned()
+                },
+            );
+            format!("`{pattern}` is not a regular expression: {reason}")
+        })
+}
+
+/// `literal`, with a date read as the timestamp it starts at, as orderings compare it.
+fn ordered_literal(literal: PredicateLiteral) -> PredicateLiteral {
+    match &literal {
+        PredicateLiteral::String(text) | PredicateLiteral::CaselessString(text) => {
+            local_time(text.as_bytes()).map_or(literal, PredicateLiteral::Date)
+        }
+        PredicateLiteral::Null
+        | PredicateLiteral::Bool(_)
+        | PredicateLiteral::Number(_)
+        | PredicateLiteral::Timestamp(_)
+        | PredicateLiteral::Date(_) => literal,
+    }
 }
 
 fn validate_between_bounds(
     lower: &PredicateLiteral,
     upper: &PredicateLiteral,
-    pattern_index: usize,
-) -> Result<(), SearchError> {
+) -> Result<(), String> {
     match (lower, upper) {
         (PredicateLiteral::Number(_), PredicateLiteral::Number(_))
-        | (PredicateLiteral::Timestamp(_), PredicateLiteral::Timestamp(_)) => Ok(()),
-        _ => Err(pattern_error(
-            pattern_index,
-            "between predicates require matching numeric or RFC 3339 timestamp bounds",
-        )),
+        | (
+            PredicateLiteral::Timestamp(_) | PredicateLiteral::Date(_),
+            PredicateLiteral::Timestamp(_) | PredicateLiteral::Date(_),
+        ) => Ok(()),
+        _ => Err("BETWEEN needs two numbers, two dates, or two RFC 3339 timestamps".to_owned()),
     }
 }
 
-fn pattern_error(pattern_index: usize, message: impl Into<String>) -> SearchError {
-    SearchError::InvalidStructuredPattern {
-        index: pattern_index,
-        message: message.into(),
-    }
-}
-
-fn parse_predicate_path(
-    path_text: &str,
-    pattern_index: usize,
-) -> Result<Vec<PathSegment>, SearchError> {
-    if !path_text.starts_with('$') {
-        return Err(pattern_error(
-            pattern_index,
-            "predicate path must start with `$`",
-        ));
-    }
-    let invalid_path = || {
-        pattern_error(
-            pattern_index,
-            format!("invalid predicate path `{path_text}`"),
-        )
-    };
-    let mut segments = Vec::new();
-    let mut pos = 1_usize;
-    let path_bytes = path_text.as_bytes();
-
-    while pos < path_bytes.len() {
-        match path_bytes[pos] {
-            b'.' => {
-                pos += 1;
-                let start = pos;
-                while pos < path_bytes.len() && path_bytes[pos] != b'.' && path_bytes[pos] != b'[' {
-                    pos += 1;
-                }
-                if pos == start {
-                    return Err(invalid_path());
-                }
-                segments.push(PathSegment::Key(path_text[start..pos].to_owned()));
-            }
-            b'[' => {
-                pos += 1;
-                if pos < path_bytes.len() && matches!(path_bytes[pos], b'"' | b'\'') {
-                    let quote = path_bytes[pos];
-                    pos += 1;
-                    let start = pos;
-                    while pos < path_bytes.len() {
-                        if path_bytes[pos] == b'\\' {
-                            pos += 2;
-                            continue;
-                        }
-                        if path_bytes[pos] == quote {
-                            break;
-                        }
-                        pos += 1;
-                    }
-                    if pos >= path_bytes.len() {
-                        return Err(pattern_error(
-                            pattern_index,
-                            format!("unterminated quoted predicate path `{path_text}`"),
-                        ));
-                    }
-                    let key = parse_quoted_text(&path_text[start - 1..=pos], pattern_index)?;
-                    segments.push(PathSegment::Key(key));
-                    pos += 1;
-                } else {
-                    let start = pos;
-                    while pos < path_bytes.len() && path_bytes[pos] != b']' {
-                        pos += 1;
-                    }
-                    let index = path_text[start..pos].parse().map_err(|_| {
-                        pattern_error(
-                            pattern_index,
-                            format!("invalid array index in predicate path `{path_text}`"),
-                        )
-                    })?;
-                    segments.push(PathSegment::Index(index));
-                }
-                if pos >= path_bytes.len() || path_bytes[pos] != b']' {
-                    return Err(invalid_path());
-                }
-                pos += 1;
-            }
-            _ => return Err(invalid_path()),
-        }
-    }
-
-    Ok(segments)
-}
-
-fn parse_literal(text: &str, pattern_index: usize) -> Result<PredicateLiteral, SearchError> {
+/// Parses the path of a comparison, which is matched at any depth.
+fn parse_predicate_path(text: &str) -> Result<Vec<PathSegment>, String> {
     if text.is_empty() {
-        return Err(pattern_error(
-            pattern_index,
-            "predicate literal cannot be empty",
+        return Err("a comparison starts with a path, such as `$.count`".to_owned());
+    }
+    if !text.starts_with('$') {
+        let hint = if text.starts_with('(') {
+            "; parentheses don't group comparisons, and AND binds before OR"
+        } else {
+            ""
+        };
+        return Err(format!(
+            "`{text}` is not a path, which starts with `$`{hint}"
         ));
     }
+    if text == "$" {
+        return Err("a comparison needs a key or an index after `$`".to_owned());
+    }
+    if has_wildcard(text) {
+        return Err(format!(
+            "`{text}` has a wildcard, which comparisons don't need: they match at any depth, so \
+             `$.name == \"x\"` compares every `name`"
+        ));
+    }
+    parse_path_pattern(text, 0).map(|query| query.segments)
+}
 
-    if let Some(unquoted) = parse_optional_quoted_text(text, pattern_index)? {
-        // Quotes make a string, as in `== "2018"`, or a timestamp, whose text needs no quotes.
-        return Ok(OffsetDateTime::parse(&unquoted, &Rfc3339).map_or(
+fn parse_literal(text: &str, ignores_case: bool) -> Result<PredicateLiteral, String> {
+    if text.is_empty() {
+        return Err("a value to compare with is missing".to_owned());
+    }
+    if text.starts_with('=') {
+        return Err("`===` is not an operator; use `==`".to_owned());
+    }
+    // Quotes make a string, as in `== "2018"`, or a timestamp, whose text needs no quotes.
+    let literal = match unquoted_literal(text)? {
+        Some(unquoted) => OffsetDateTime::parse(&unquoted, &Rfc3339).map_or(
             PredicateLiteral::String(unquoted),
             PredicateLiteral::Timestamp,
-        ));
-    }
+        ),
+        None => classify_literal(text),
+    };
+    Ok(match literal {
+        PredicateLiteral::String(text) if ignores_case => PredicateLiteral::CaselessString(text),
+        PredicateLiteral::Null
+        | PredicateLiteral::Bool(_)
+        | PredicateLiteral::Number(_)
+        | PredicateLiteral::String(_)
+        | PredicateLiteral::CaselessString(_)
+        | PredicateLiteral::Timestamp(_)
+        | PredicateLiteral::Date(_) => literal,
+    })
+}
 
-    Ok(classify_literal(text))
+/// The text between the quotes of `text`, or `None` if it doesn't start with one.
+fn unquoted_literal(text: &str) -> Result<Option<String>, String> {
+    if !text.starts_with(['"', '\'']) {
+        return Ok(None);
+    }
+    match unquote(text) {
+        Some((unquoted, "")) => Ok(Some(unquoted)),
+        Some((_, rest)) => Err(format!("`{}` follows a quoted value", rest.trim_start())),
+        None => Err(format!("the quote that starts `{text}` is never closed")),
+    }
 }
 
 fn classify_literal(text: &str) -> PredicateLiteral {
@@ -366,79 +414,99 @@ fn classify_literal(text: &str) -> PredicateLiteral {
 /// Parses an RFC 3339 timestamp. The common `YYYY-MM-DDTHH:MM:SSZ` form is decoded directly;
 /// other spellings go through the general parser.
 fn parse_timestamp(text: &str) -> Result<OffsetDateTime, PredicateTypeError> {
-    canonical_utc_timestamp(text.as_bytes())
+    text.strip_suffix('Z')
+        .filter(|local| local.as_bytes().get(10) == Some(&b'T'))
+        .and_then(|local| local_time(local.as_bytes()))
         .or_else(|| OffsetDateTime::parse(text, &Rfc3339).ok())
         .ok_or(PredicateTypeError::InvalidTimestamp)
 }
 
-fn canonical_utc_timestamp(bytes: &[u8]) -> Option<OffsetDateTime> {
-    let bytes: &[u8; 20] = bytes.try_into().ok()?;
-    let separators_match = bytes[4] == b'-'
-        && bytes[7] == b'-'
-        && bytes[10] == b'T'
-        && bytes[13] == b':'
-        && bytes[16] == b':'
-        && bytes[19] == b'Z';
+/// Orders the time that `text` names against `literal`, or returns `None` if that is not a
+/// time.
+fn compare_times(
+    text: &str,
+    literal: &PredicateLiteral,
+) -> Option<Result<Ordering, PredicateTypeError>> {
+    match literal {
+        PredicateLiteral::Timestamp(expected) => {
+            Some(parse_timestamp(text).map(|time| time.cmp(expected)))
+        }
+        PredicateLiteral::Date(expected) => {
+            let time = local_time(text.as_bytes()).map_or_else(|| parse_timestamp(text), Ok);
+            Some(time.map(|time| time.cmp(expected)))
+        }
+        PredicateLiteral::Null
+        | PredicateLiteral::Bool(_)
+        | PredicateLiteral::Number(_)
+        | PredicateLiteral::String(_)
+        | PredicateLiteral::CaselessString(_) => None,
+    }
+}
+
+/// Reads `YYYY-MM-DD`, alone or before `THH:MM:SS`, with `T` or a space, as a time in UTC.
+fn local_time(text: &[u8]) -> Option<OffsetDateTime> {
+    let (date, time) = text.split_at_checked(10)?;
+    let time = if time.is_empty() { b"T00:00:00" } else { time };
+    let separators_match = date[4] == b'-'
+        && date[7] == b'-'
+        && time.len() == 9
+        && matches!(time[0], b'T' | b' ')
+        && time[3] == b':'
+        && time[6] == b':';
     if !separators_match {
         return None;
     }
-    let number = |range: std::ops::Range<usize>| {
-        bytes[range].iter().try_fold(0_u16, |value, &byte| {
+    let number = |digits: &[u8]| {
+        digits.iter().try_fold(0_u16, |value, &byte| {
             byte.is_ascii_digit()
                 .then(|| value * 10 + u16::from(byte - b'0'))
         })
     };
-    let month = time::Month::try_from(u8::try_from(number(5..7)?).ok()?).ok()?;
-    let date = time::Date::from_calendar_date(
-        i32::from(number(0..4)?),
-        month,
-        u8::try_from(number(8..10)?).ok()?,
-    )
-    .ok()?;
+    let small = |digits: &[u8]| u8::try_from(number(digits)?).ok();
+    let month = Month::try_from(small(&date[5..7])?).ok()?;
+    let date =
+        Date::from_calendar_date(i32::from(number(&date[..4])?), month, small(&date[8..])?).ok()?;
     // `from_hms` rejects second 60, leaving leap seconds to the general parser.
-    let clock = time::Time::from_hms(
-        u8::try_from(number(11..13)?).ok()?,
-        u8::try_from(number(14..16)?).ok()?,
-        u8::try_from(number(17..19)?).ok()?,
-    )
-    .ok()?;
-    Some(time::PrimitiveDateTime::new(date, clock).assume_utc())
+    let clock =
+        Time::from_hms(small(&time[1..3])?, small(&time[4..6])?, small(&time[7..])?).ok()?;
+    Some(PrimitiveDateTime::new(date, clock).assume_utc())
 }
 
 fn compare_equality(
-    value: PredicateValue<'_>,
+    value: &PredicateValue<'_>,
     literal: &PredicateLiteral,
-    invert: bool,
 ) -> Result<bool, PredicateTypeError> {
-    let matches = match (value, literal) {
-        (PredicateValue::Null, PredicateLiteral::Null) => true,
+    Ok(match (value, literal) {
+        (value, PredicateLiteral::Null) => *value == PredicateValue::Null,
         (PredicateValue::Null, _) => return Err(PredicateTypeError::NullValue),
-        (PredicateValue::Bool(actual), PredicateLiteral::Bool(expected)) => actual == *expected,
-        (PredicateValue::Number(actual), PredicateLiteral::Number(expected)) => actual == *expected,
+        (PredicateValue::Bool(actual), PredicateLiteral::Bool(expected)) => actual == expected,
+        (PredicateValue::Number(actual), PredicateLiteral::Number(expected)) => actual == expected,
         (PredicateValue::String(actual), PredicateLiteral::String(expected)) => actual == expected,
+        (PredicateValue::String(actual), PredicateLiteral::CaselessString(expected)) => {
+            actual.eq_ignore_ascii_case(expected)
+        }
         (PredicateValue::String(actual), PredicateLiteral::Timestamp(expected)) => {
-            let parsed = parse_timestamp(actual)?;
-            parsed == *expected
+            parse_timestamp(actual)? == *expected
         }
         (PredicateValue::Bool(_) | PredicateValue::Number(_) | PredicateValue::String(_), _) => {
             return Err(PredicateTypeError::TypeMismatch);
         }
-    };
-
-    Ok(if invert { !matches } else { matches })
+    })
 }
 
 fn compare_ordering(
-    value: PredicateValue<'_>,
+    value: &PredicateValue<'_>,
     literal: &PredicateLiteral,
     compare: impl FnOnce(Ordering) -> bool,
 ) -> Result<bool, PredicateTypeError> {
     let ordering = match (value, literal) {
+        (PredicateValue::String(actual), literal)
+            if let Some(ordering) = compare_times(actual, literal) =>
+        {
+            Some(ordering?)
+        }
         (PredicateValue::Number(actual), PredicateLiteral::Number(expected)) => {
             actual.partial_cmp(expected)
-        }
-        (PredicateValue::String(actual), PredicateLiteral::Timestamp(expected)) => {
-            Some(parse_timestamp(actual)?.cmp(expected))
         }
         (PredicateValue::Null, _) => return Err(PredicateTypeError::NullValue),
         (PredicateValue::Bool(_), _) => return Err(PredicateTypeError::InvalidBoolean),
@@ -455,7 +523,7 @@ fn compare_ordering(
 }
 
 fn compare_between(
-    value: PredicateValue<'_>,
+    value: &PredicateValue<'_>,
     lower: &PredicateLiteral,
     upper: &PredicateLiteral,
 ) -> Result<bool, PredicateTypeError> {
@@ -464,14 +532,12 @@ fn compare_between(
             PredicateValue::Number(actual),
             PredicateLiteral::Number(lower),
             PredicateLiteral::Number(upper),
-        ) => Ok(*lower <= actual && actual <= *upper),
-        (
-            PredicateValue::String(actual),
-            PredicateLiteral::Timestamp(lower),
-            PredicateLiteral::Timestamp(upper),
-        ) => {
-            let parsed = parse_timestamp(actual)?;
-            Ok(*lower <= parsed && parsed <= *upper)
+        ) => Ok(lower <= actual && actual <= upper),
+        (PredicateValue::String(actual), lower, upper)
+            if let Some(from_lower) = compare_times(actual, lower)
+                && let Some(from_upper) = compare_times(actual, upper) =>
+        {
+            Ok(from_lower?.is_ge() && from_upper?.is_le())
         }
         (PredicateValue::Null, _, _) => Err(PredicateTypeError::NullValue),
         (PredicateValue::Bool(_), _, _) => Err(PredicateTypeError::InvalidBoolean),
@@ -480,64 +546,6 @@ fn compare_between(
         }
         _ => Err(PredicateTypeError::TypeMismatch),
     }
-}
-
-fn contains_keyword_outside_quotes(text: &str, keyword: &str) -> bool {
-    split_keyword_once(text, keyword).is_some()
-}
-
-/// Whether `text` is a comparison. A lone `=` with no space around it is the exact
-/// `$.path=value` form instead, whose value is compared as written.
-fn contains_operator_outside_quotes(text: &str) -> bool {
-    split_binary_clause(text).is_some_and(|(path, operator, literal)| match operator {
-        "=" => text.trim().len() > path.len() + operator.len() + literal.len(),
-        _ => true,
-    })
-}
-
-fn parse_optional_quoted_text(
-    text: &str,
-    pattern_index: usize,
-) -> Result<Option<String>, SearchError> {
-    if text.len() < 2 {
-        return Ok(None);
-    }
-    let bytes = text.as_bytes();
-    if !matches!(bytes[0], b'"' | b'\'') || bytes[0] != *bytes.last().unwrap_or(&0) {
-        return Ok(None);
-    }
-    Ok(Some(parse_quoted_text(text, pattern_index)?))
-}
-
-fn parse_quoted_text(text: &str, pattern_index: usize) -> Result<String, SearchError> {
-    let quote = text.as_bytes()[0];
-    let mut output = String::with_capacity(text.len().saturating_sub(2));
-    let mut chars = text[1..text.len() - 1].chars();
-
-    while let Some(character) = chars.next() {
-        if character != '\\' {
-            output.push(character);
-            continue;
-        }
-
-        let escaped = chars.next().ok_or_else(|| {
-            pattern_error(
-                pattern_index,
-                "predicate string literal ends with a trailing escape",
-            )
-        })?;
-        match escaped {
-            '\\' => output.push('\\'),
-            '"' if quote == b'"' => output.push('"'),
-            '\'' if quote == b'\'' => output.push('\''),
-            'n' => output.push('\n'),
-            'r' => output.push('\r'),
-            't' => output.push('\t'),
-            other => output.push(other),
-        }
-    }
-
-    Ok(output)
 }
 
 #[cfg(test)]
@@ -554,6 +562,11 @@ mod tests {
             "$.a= 1",
             "$.a != 1",
             "$.a > 1",
+            "$.a >",
+            "$.a =",
+            "$.a =~ x",
+            "$.a=1 OR $.b=2",
+            "$.a BETWEEN 1 AND 2",
         ] {
             assert!(is_predicate_pattern(predicate), "{predicate}");
         }
@@ -561,6 +574,9 @@ mod tests {
             "$.a=true",
             "$.a=\"x\"",
             "$.name=Zo\u{eb} \"Z\"",
+            "$.name=War AND Peace",
+            "$.home=~/bin AND more",
+            "$.a=",
             "$.a",
             "a = 1",
         ] {
@@ -577,22 +593,107 @@ mod tests {
             (r#"" padded ""#, " padded "),
         ] {
             assert!(
-                matches!(parse_literal(literal, 0), Ok(PredicateLiteral::String(text)) if text == expected),
+                matches!(parse_literal(literal, false), Ok(PredicateLiteral::String(text)) if text == expected),
                 "{literal}"
             );
         }
         assert!(matches!(
-            parse_literal(r#""2026-03-18T10:59:00Z""#, 0),
+            parse_literal(r#""2026-03-18T10:59:00Z""#, false),
             Ok(PredicateLiteral::Timestamp(_))
         ));
         assert!(matches!(
-            parse_literal("2018", 0),
+            parse_literal("2018", false),
             Ok(PredicateLiteral::Number(Number::Integer(2018)))
         ));
         assert!(matches!(
-            parse_literal("true", 0),
+            parse_literal("true", false),
             Ok(PredicateLiteral::Bool(true))
         ));
+    }
+
+    #[test]
+    fn comparisons_that_are_missing_a_part_say_which() {
+        for (pattern, expected) in [
+            ("$.a >", "a value is missing after `>`"),
+            ("$.a == 1 AND", "both sides"),
+            ("OR $.a == 1", "both sides"),
+            ("$.a == 1 OR 2", "`2` compares nothing"),
+            ("$.a > x", "`>` compares numbers"),
+            ("$.a == \"x", "never closed"),
+            ("$.a == \"x\" y", "`y` follows a quoted value"),
+            ("$.a == 1 AND ($.b == 2)", "parentheses"),
+            ("$.a[*].b == 1", "any depth"),
+            ("$.a.* == 1", "any depth"),
+            ("$.a === 1", "use `==`"),
+            ("$.a BETWEEN 1", "two bounds"),
+            ("$.a BETWEEN 1 AND 2026-01-01", "two numbers"),
+            ("$.a =~ \"(\"", "not a regular expression"),
+            ("$ == 1", "after `$`"),
+        ] {
+            let error = parse_predicate_pattern(pattern, 3, false).expect_err(pattern);
+            let message = error.to_string();
+            assert!(message.contains(expected), "{pattern}: {message}");
+        }
+    }
+
+    #[test]
+    fn or_separates_alternatives_that_and_joins_first() {
+        let pattern = "$.a == 1 AND $.b == 2 OR $.c =~ \"^x\\d\"";
+
+        let alternatives = parse_predicate_pattern(pattern, 0, false).expect("the pattern parses");
+
+        let clauses: Vec<_> = alternatives.iter().map(|one| one.clauses.len()).collect();
+        assert_eq!(clauses, [2, 1]);
+        let matches = |text: &'static str| {
+            evaluate_clause(
+                &PredicateValue::String(text.into()),
+                &alternatives[1].clauses[0].operator,
+            )
+        };
+        assert_eq!(matches("x1"), Ok(true));
+        assert_eq!(matches("xy"), Ok(false));
+    }
+
+    #[test]
+    fn everything_but_null_differs_from_null() {
+        for (value, equal) in [
+            (PredicateValue::Null, true),
+            (PredicateValue::Bool(false), false),
+            (PredicateValue::String("".into()), false),
+        ] {
+            assert_eq!(compare_equality(&value, &PredicateLiteral::Null), Ok(equal));
+        }
+    }
+
+    #[test]
+    fn dates_order_text_with_and_without_offsets() {
+        let after = |pattern: &str, text: &'static str| {
+            let alternatives = parse_predicate_pattern(pattern, 0, false).expect(pattern);
+            evaluate_clause(
+                &PredicateValue::String(text.into()),
+                &alternatives[0].clauses[0].operator,
+            )
+        };
+        let invalid = Err(PredicateTypeError::InvalidTimestamp);
+
+        for text in [
+            "2026-03-18",
+            "2026-03-18T00:00:00",
+            "2026-03-18 23:59:59",
+            "2026-03-18T10:59:00+02:00",
+        ] {
+            assert_eq!(after("$.a >= 2026-03-18", text), Ok(true), "{text}");
+            assert_eq!(after("$.a > 2026-03-19", text), Ok(false), "{text}");
+            assert_eq!(
+                after("$.a BETWEEN 2026-03-18 AND 2026-03-19", text),
+                Ok(true)
+            );
+        }
+        for text in ["2026-03", "2026-03-18Z", "2026-13-01", "soon"] {
+            assert_eq!(after("$.a > 2026-03-19", text), invalid, "{text}");
+        }
+        // Without an offset, text names no instant to compare with one.
+        assert_eq!(after("$.a > 2026-03-18T00:00:00Z", "2026-03-19"), invalid);
     }
 
     #[test]
@@ -604,7 +705,6 @@ mod tests {
             "9999-12-31T23:59:59Z",
         ] {
             let expected = OffsetDateTime::parse(text, &Rfc3339).expect("valid RFC 3339");
-            assert_eq!(canonical_utc_timestamp(text.as_bytes()), Some(expected));
             assert_eq!(parse_timestamp(text), Ok(expected));
         }
     }
@@ -616,9 +716,7 @@ mod tests {
             "2026-03-18T10:59:00.5Z",
             "2026-03-18t10:59:00z",
             "2016-12-31T23:59:60Z",
-            "2026-03-18 10:59:00Z",
         ] {
-            assert_eq!(canonical_utc_timestamp(text.as_bytes()), None);
             assert_eq!(
                 parse_timestamp(text).ok(),
                 OffsetDateTime::parse(text, &Rfc3339).ok()
@@ -631,7 +729,6 @@ mod tests {
             "2026-03-18T10:60:00Z",
             "2026-0a-18T10:59:00Z",
         ] {
-            assert_eq!(canonical_utc_timestamp(invalid.as_bytes()), None);
             assert_eq!(
                 parse_timestamp(invalid),
                 Err(PredicateTypeError::InvalidTimestamp)

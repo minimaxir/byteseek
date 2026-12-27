@@ -32,7 +32,6 @@ cli = [
     "dep:clap",
     "dep:gethostname",
     "dep:jiff",
-    "dep:regex-syntax",
     "dep:simdutf8",
     "dep:terminal_size",
     "dep:tracing",
@@ -72,8 +71,10 @@ memchr = "2.8.3"
 # The stable ABI lets one wheel per platform serve Python 3.11 and newer.
 pyo3 = { version = "0.29.3", optional = true, features = ["abi3-py311"] }
 rayon = "1.12.0"
-# Tells regular expressions that are plain literals, like `foo\.bar`, from the rest.
-regex-syntax = { version = "0.8.12", optional = true }
+# Matches regular expressions, telling which of several patterns matched, and finds those that
+# are plain literals, like `foo\.bar`; `grep-regex` already builds both.
+regex-automata = "0.4.19"
+regex-syntax = "0.8.12"
 # Reads JSON values into Python objects in one pass, for `StructuredMatch.value()`.
 serde = { version = "1.0.229", optional = true }
 serde_json = "1.0.154"

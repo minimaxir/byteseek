@@ -31,6 +31,17 @@ pub enum StructuredMode {
     Toml,
 }
 
+impl StructuredMode {
+    /// The format's name as text writes it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Json => "JSON",
+            Self::Yaml => "YAML",
+            Self::Toml => "TOML",
+        }
+    }
+}
+
 /// Controls how structured predicate evaluation handles nulls and type mismatches in data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum StructuredPredicateHandling {
@@ -163,6 +174,10 @@ search_config! {
     ]
     [
         /// Sets an optional upper bound on emitted matches.
+        ///
+        /// The bound applies to each text or file, not to all files of a directory together.
+        /// Line searches apply it to each line, except for boolean queries and structured
+        /// patterns, which stop after that many matches in the text.
         ///
         /// # Arguments
         ///

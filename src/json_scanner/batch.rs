@@ -162,9 +162,7 @@ mod tests {
         let queries = patterns
             .iter()
             .enumerate()
-            .map(|(index, pattern)| {
-                parse_path_pattern(pattern.as_bytes(), index).expect("valid test path")
-            })
+            .map(|(index, pattern)| parse_path_pattern(pattern, index).expect("valid test path"))
             .collect::<Vec<_>>();
         let batch = JsonPathBatch::new(&queries);
         for document in [
@@ -200,9 +198,7 @@ mod tests {
         let queries = ["$[99]", "$[3]", "$[42]", "$[0]", "$[100]"]
             .iter()
             .enumerate()
-            .map(|(index, pattern)| {
-                parse_path_pattern(pattern.as_bytes(), index).expect("valid test path")
-            })
+            .map(|(index, pattern)| parse_path_pattern(pattern, index).expect("valid test path"))
             .collect::<Vec<_>>();
         assert_eq!(
             JsonPathBatch::new(&queries).navigate(document.as_bytes()),

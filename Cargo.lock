@@ -149,6 +149,7 @@ dependencies = [
  "peakmem-alloc",
  "pyo3",
  "rayon",
+ "regex-automata",
  "regex-syntax",
  "serde",
  "serde_json",

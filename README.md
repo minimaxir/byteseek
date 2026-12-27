@@ -69,12 +69,12 @@ A pattern starting with `$.` or `$[` parses each file as a document in the forma
 Every pattern then matches one of three ways:
 
 - Plain text matches inside scalar values, such as `failed`.
-- A pattern starting with `$` matches a path exactly, such as `$.replicas`, or a path with the value written after an `=` without spaces, such as `$.service=payments`.
-- A predicate compares values with `==` (or `=` with spaces around it), `!=`, `>`, `>=`, `<`, `<=`, or `BETWEEN 100 AND 1000`, and clauses join with `AND`. A predicate's path matches at any depth and its clauses must hold within the same object, so `$.payload.latency_ms > 1000` checks every event's `payload`.
+- A pattern starting with `$` matches a path from the document's root, such as `$.replicas`, or a path with the value written after an `=` without spaces, such as `$.service=payments`. `[*]` stands for any index, `.*` for any key, and `..` for any depth, as in `$.items[*].name` or `$..image`.
+- A predicate compares values with `==` (or `=` with spaces around it), `!=`, `>`, `>=`, `<`, `<=`, `BETWEEN 100 AND 1000`, or the regular expression operators `=~` and `!~`, and clauses join with `AND` and `OR`, where `AND` binds first. A predicate's path matches at any depth and its clauses must hold within the same object, so `$.payload.latency_ms > 1000` checks every event's `payload`.
 
-Predicates compare numbers, strings, booleans, and RFC 3339 timestamps, and skip values that are null or of another type; `--strict` makes those an error instead. A quoted literal is always a string or a timestamp, so `== "2018"` matches the string `"2018"` and not the number `2018`.
+Predicates compare numbers, strings, booleans, dates, and RFC 3339 timestamps, and skip values that are null or of another type; `--strict` makes those an error instead. A quoted literal is always a string or a timestamp, so `== "2018"` matches the string `"2018"` and not the number `2018`.
 
-JSON Lines are searched like `jq` reads them: each value is its own document whose paths start at `$` so a log with one event per line can be filtered with `'$.level == "error" AND $.latency_ms > 1000'`.
+JSON Lines are searched like `jq` reads them: each value is its own document whose paths start at `$` so a log with one event per line can be filtered with `'$.level == "error" AND $.latency_ms > 1000'`. In YAML files with several documents, paths start at each document and are printed with its index, such as `$[1].kind`.
 
 ## Pretty Output
 

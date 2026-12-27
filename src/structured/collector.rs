@@ -104,7 +104,10 @@ pub(super) struct MatchCollector<'engine, 'haystack> {
     record_nodes: bool,
     matches: Vec<StructuredMatch<'haystack>>,
     path: Vec<u8>,
-    path_value: Vec<u8>,
+    /// Length of the path of the document being read: `$`, or `$[i]` in a stream.
+    document_path_len: usize,
+    /// Holds text that patterns name nodes by while it is looked up.
+    node_text: Vec<u8>,
     limit: usize,
     /// Path and scalar bytes handled so far, plus [`NODE_WORK`] per node.
     work: usize,
@@ -192,12 +195,14 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
             engine,
             haystack,
             config,
-            record_nodes: engine.path_matcher.is_some()
-                || engine.value_matcher.is_some()
-                || engine.path_value_matcher.is_some(),
+            record_nodes: engine.value_matcher.is_some()
+                || !engine.parsed_path_queries.is_empty()
+                || !engine.parsed_path_value_queries.is_empty()
+                || !engine.loose_paths.is_empty(),
             matches: Vec::with_capacity(limit.min(64)),
             path,
-            path_value: Vec::with_capacity(128),
+            document_path_len: 1,
+            node_text: Vec::with_capacity(128),
             limit,
             work: 0,
             work_budget: haystack
@@ -224,7 +229,15 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
         })
     }
 
+    /// The first `limit` matches in document order.
     pub(super) fn finish(mut self, limit: usize) -> Vec<StructuredMatch<'haystack>> {
+        if !self.engine.compiled_predicates.is_empty() {
+            self.matches
+                .sort_by_key(|matched| (matched.start, matched.pattern_index));
+            if self.engine.has_alternatives {
+                self.matches.dedup();
+            }
+        }
         self.matches.truncate(limit);
         self.matches
     }
@@ -247,63 +260,31 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
         let engine = self.engine;
         let haystack = self.haystack;
         let mut span = None;
-        for (matcher, kind) in [
-            (&engine.path_matcher, StructuredMatchKind::Path),
-            (&engine.value_matcher, StructuredMatchKind::Value),
-            (&engine.path_value_matcher, StructuredMatchKind::PathValue),
+        for kind in [
+            StructuredMatchKind::Path,
+            StructuredMatchKind::Value,
+            StructuredMatchKind::PathValue,
         ] {
             if self.is_full() {
                 break;
             }
-            let Some(matcher) = matcher else {
-                continue;
-            };
-            let record_bytes = match kind {
-                StructuredMatchKind::Path => self.path.as_slice(),
-                StructuredMatchKind::Value | StructuredMatchKind::PathValue => {
-                    let Some(value) = value_text.as_ref() else {
-                        continue;
-                    };
-                    if kind == StructuredMatchKind::Value {
-                        if self
-                            .value_occurrences
-                            .as_mut()
-                            .is_some_and(|found| !found.may_occur_in(haystack, value))
-                        {
-                            continue;
-                        }
-                        value.as_bytes()
-                    } else {
-                        let named_len = self.path.len() + 1 + value.len();
-                        if !engine.nodes_by_path_value.names_length(named_len) {
-                            continue;
-                        }
-                        self.path_value.clear();
-                        self.path_value.reserve(self.path.len() + 1 + value.len());
-                        self.path_value.extend_from_slice(&self.path);
-                        self.path_value.push(b'=');
-                        self.path_value.extend_from_slice(value.as_bytes());
-                        self.path_value.as_slice()
+            let mut matched_patterns = SmallVec::<[usize; 4]>::new();
+            match (kind, value_text.as_deref()) {
+                (StructuredMatchKind::Path, _) => self.patterns_naming(None, &mut matched_patterns),
+                (StructuredMatchKind::PathValue, Some(value)) => {
+                    self.patterns_naming(Some(value), &mut matched_patterns);
+                }
+                (StructuredMatchKind::Value, Some(value)) => {
+                    let may_occur = (self.value_occurrences.as_mut())
+                        .is_none_or(|found| found.may_occur_in(haystack, value));
+                    if let Some(matcher) = engine.value_matcher.as_ref().filter(|_| may_occur) {
+                        matcher.for_each_match(value.as_bytes(), self.config, |index| {
+                            matched_patterns.push(index);
+                        });
                     }
                 }
-                StructuredMatchKind::Predicate => continue,
-            };
-            let mut matched_patterns = SmallVec::<[usize; 4]>::new();
-            match kind {
-                // Path patterns must equal the node's whole path, not just occur in it.
-                StructuredMatchKind::Path | StructuredMatchKind::PathValue => {
-                    let nodes = if kind == StructuredMatchKind::Path {
-                        &engine.nodes_by_path
-                    } else {
-                        &engine.nodes_by_path_value
-                    };
-                    matched_patterns.extend(nodes.get(record_bytes).into_iter().flatten().copied());
-                }
-                StructuredMatchKind::Value | StructuredMatchKind::Predicate => {
-                    matcher.for_each_match(record_bytes, self.config, |index| {
-                        matched_patterns.push(index)
-                    });
-                }
+                (StructuredMatchKind::Value | StructuredMatchKind::PathValue, None)
+                | (StructuredMatchKind::Predicate, _) => {}
             }
             if matched_patterns.is_empty() {
                 continue;
@@ -311,6 +292,52 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
             let span = *span.get_or_insert_with(|| full_span(own, haystack));
             self.push_matches(span, kind, matched_patterns);
         }
+    }
+
+    /// Adds the patterns that name the current node by its path, or by its path and `value`,
+    /// in pattern order. In a stream, patterns name nodes by their path from the root of
+    /// their document as well.
+    fn patterns_naming(&mut self, value: Option<&str>, patterns: &mut SmallVec<[usize; 4]>) {
+        let engine = self.engine;
+        let nodes = match value {
+            None => &engine.nodes_by_path,
+            Some(_) => &engine.nodes_by_path_value,
+        };
+        let in_document = &self.path[self.document_path_len..];
+        // An index first is that of the document.
+        let starts_with_key = in_document.starts_with(b".") || in_document.starts_with(b"[\"");
+        let in_document = (self.document_path_len > 1 && starts_with_key).then_some(in_document);
+        for (keys, relative) in [(Some(&self.path[1..]), false), (in_document, true)] {
+            let Some(keys) = keys else {
+                continue;
+            };
+            let path_len = 1 + keys.len();
+            let named_len = path_len + value.map_or(0, |value| 1 + value.len());
+            let named = nodes.names_length(named_len);
+            if !named && engine.loose_paths.is_empty() {
+                continue;
+            }
+            self.node_text.clear();
+            self.node_text.push(b'$');
+            self.node_text.extend_from_slice(keys);
+            for loose in &engine.loose_paths {
+                if loose.has_value() == value.is_some()
+                    && (!relative || loose.starts_in_document)
+                    && loose.matches(&self.node_text, value)
+                {
+                    patterns.push(loose.pattern_index);
+                }
+            }
+            if named {
+                if let Some(value) = value {
+                    self.node_text.push(b'=');
+                    self.node_text.extend_from_slice(value.as_bytes());
+                }
+                patterns.extend(nodes.get(&self.node_text).into_iter().flatten().copied());
+            }
+        }
+        patterns.sort_unstable();
+        patterns.dedup();
     }
 
     fn push_matches(
@@ -459,7 +486,10 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
             if document.nodes.is_empty() {
                 break;
             }
-            self.with_array_index(index, |collector| collector.visit_yaml_document(&document))?;
+            self.with_array_index(index, |collector| {
+                collector.document_path_len = collector.path.len();
+                collector.visit_yaml_document(&document)
+            })?;
             if self.is_full() {
                 break;
             }

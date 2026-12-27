@@ -1,5 +1,8 @@
 use memchr::memchr;
 
+use crate::chunks::map_chunks;
+use crate::profiles;
+
 /// Skip whitespace bytes.
 #[inline(always)]
 pub(super) fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
@@ -228,6 +231,81 @@ fn prefix_xor(mut bits: u64) -> u64 {
     bits
 }
 
+/// How a run of bytes changes the nesting depth outside strings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Nesting {
+    /// The change if the run starts outside a string, and if it starts inside one.
+    changes: [i64; 2],
+    /// Whether the run holds an odd number of quotes, and so ends in the other state.
+    flips: bool,
+}
+
+impl Nesting {
+    /// Counts the brackets of `bytes`, whose first byte is `escaped` by one before them.
+    fn of(bytes: &[u8], mut escaped: bool) -> Self {
+        let mut nesting = Self::default();
+        let (blocks, rest) = bytes.as_chunks::<BLOCK_LEN>();
+        let mut last = [b' '; BLOCK_LEN];
+        last[..rest.len()].copy_from_slice(rest);
+        for block in blocks.iter().chain([&last]) {
+            let mut quote_flags = [0_u8; BLOCK_LEN];
+            let mut backslash_flags = [0_u8; BLOCK_LEN];
+            let mut open_flags = [0_u8; BLOCK_LEN];
+            let mut close_flags = [0_u8; BLOCK_LEN];
+            for (index, &byte) in block.iter().enumerate() {
+                quote_flags[index] = u8::from(byte == b'"');
+                backslash_flags[index] = u8::from(byte == b'\\');
+                // `[` and `{` differ in one bit, as `]` and `}` do.
+                open_flags[index] = u8::from(byte | 0x20 == b'{');
+                close_flags[index] = u8::from(byte | 0x20 == b'}');
+            }
+            let mut quotes = pack_flags(&quote_flags);
+            let backslashes = pack_flags(&backslash_flags);
+            if backslashes != 0 || escaped {
+                quotes &= !escaped_bytes(backslashes, &mut escaped);
+            }
+            let inside = prefix_xor(quotes) ^ if nesting.flips { u64::MAX } else { 0 };
+            let (opens, closes) = (pack_flags(&open_flags), pack_flags(&close_flags));
+            for (change, counted) in nesting.changes.iter_mut().zip([!inside, inside]) {
+                *change += i64::from((opens & counted).count_ones());
+                *change -= i64::from((closes & counted).count_ones());
+            }
+            nesting.flips ^= quotes.count_ones() % 2 == 1;
+        }
+        nesting
+    }
+}
+
+/// Whether as many brackets open as close outside the strings of `bytes`, which all end.
+/// Long inputs are read in parallel.
+pub(super) fn is_balanced(bytes: &[u8]) -> bool {
+    const CHUNK_LEN: usize = profiles::PARALLEL_PASS_CHUNK;
+
+    let nesting_from = |start: usize| {
+        let backslashes = bytes[..start]
+            .iter()
+            .rev()
+            .take_while(|&&byte| byte == b'\\');
+        let end = (start + CHUNK_LEN).min(bytes.len());
+        Nesting::of(&bytes[start..end], backslashes.count() % 2 == 1)
+    };
+    let chunk_count = bytes.len().div_ceil(CHUNK_LEN);
+    let chunks = if bytes.len() < profiles::PARALLEL_PASS_LEN || !profiles::has_parallel_workers() {
+        (0..chunk_count)
+            .map(|chunk| nesting_from(chunk * CHUNK_LEN))
+            .collect()
+    } else {
+        map_chunks(chunk_count, |chunk| nesting_from(chunk * CHUNK_LEN))
+    };
+    let (depth, in_string) = chunks.iter().fold((0, false), |(depth, in_string), chunk| {
+        (
+            depth + chunk.changes[usize::from(in_string)],
+            in_string ^ chunk.flips,
+        )
+    });
+    depth == 0 && !in_string
+}
+
 impl ContainerScan {
     /// Processes a block with bitmasks, assuming every backslash is inside a string. Blocks
     /// where that assumption fails return [`BlockOutcome::NeedsScalar`].
@@ -307,5 +385,29 @@ impl ContainerScan {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn balance_ignores_strings_however_long_the_input() {
+        for (padding, copies) in [(0, 1), (61, 1), (70, 40_000)] {
+            let item = format!(
+                r#"{{"a": ["]}}\\\"[", {{}}], "{}": 1}}"#,
+                "\\\\".repeat(padding / 2)
+            );
+            let whole = format!("[{}]", vec![item.as_str(); copies].join(","));
+
+            assert!(is_balanced(whole.as_bytes()), "{padding}");
+            assert!(
+                !is_balanced(&whole.as_bytes()[..whole.len() - 1]),
+                "{padding}"
+            );
+            assert!(!is_balanced(format!("{whole}}}").as_bytes()), "{padding}");
+            assert!(!is_balanced(format!("{whole}\"").as_bytes()), "{padding}");
+        }
     }
 }

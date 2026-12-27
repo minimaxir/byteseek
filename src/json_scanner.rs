@@ -1,7 +1,9 @@
 use std::borrow::Cow;
 
-use bytes::{container_end_within, skip_string, skip_value, skip_ws};
+use bytes::{container_end_within, is_balanced, skip_string, skip_value, skip_ws};
 use memchr::{memchr, memrchr};
+
+use crate::jq_path::unquote;
 
 mod batch;
 /// Shared JSON-compatible double-quoted string scanning.
@@ -104,6 +106,16 @@ fn value_end_within(bytes: &[u8], start: usize, limit: usize) -> Option<usize> {
     }
 }
 
+/// Whether `bytes` starts and ends like a JSON object or array, with only whitespace around it
+/// and every bracket and string in it closed.
+pub(crate) fn is_whole_json(bytes: &[u8]) -> bool {
+    let bytes = bytes.trim_ascii();
+    matches!(
+        (bytes.first(), bytes.last()),
+        (Some(b'{'), Some(b'}')) | (Some(b'['), Some(b']'))
+    ) && is_balanced(bytes)
+}
+
 /// Returns `(key_start, key_end, value_start)` for the object member at `position`.
 #[inline(always)]
 fn object_member(bytes: &[u8], position: usize) -> Option<(usize, usize, usize)> {
@@ -146,69 +158,119 @@ pub(crate) struct ParsedPathQuery {
 
 /// Parse a structured pattern like `$.events[777].payload.user.name` or
 /// `$.events[38].payload.status=failed` into path segments.
-pub(crate) fn parse_path_pattern(pattern: &[u8], pattern_index: usize) -> Option<ParsedPathQuery> {
-    let text = std::str::from_utf8(pattern).ok()?;
-    if !text.starts_with('$') {
-        return None;
-    }
-
-    let path_bytes = text.as_bytes();
+///
+/// # Errors
+///
+/// Returns what is wrong with the path.
+pub(crate) fn parse_path_pattern(
+    text: &str,
+    pattern_index: usize,
+) -> Result<ParsedPathQuery, String> {
+    let bytes = text.as_bytes();
     let mut segments = Vec::new();
-    let mut pos = 1;
+    let mut pos = usize::from(text.starts_with('$'));
     // The path ends at an `=` outside brackets, which starts the expected value.
-    while pos < path_bytes.len() && path_bytes[pos] != b'=' {
-        match path_bytes[pos] {
-            b'.' => {
-                pos += 1;
-                let start = pos;
-                while pos < path_bytes.len() && !matches!(path_bytes[pos], b'.' | b'[' | b'=') {
-                    pos += 1;
+    while pos < bytes.len() && bytes[pos] != b'=' {
+        let segment_start = pos;
+        pos += 1;
+        match (bytes[segment_start], bytes.get(pos)) {
+            (b'.', _) => {
+                let len = (bytes[pos..].iter())
+                    .position(|byte| matches!(byte, b'.' | b'[' | b'='))
+                    .unwrap_or(bytes.len() - pos);
+                if len == 0 {
+                    return Err(format!("a key is missing after `{}`", &text[..pos]));
                 }
-                if pos > start {
-                    segments.push(PathSegment::Key(text[start..pos].to_string()));
-                }
+                segments.push(PathSegment::Key(text[pos..pos + len].to_owned()));
+                pos += len;
             }
-            b'[' if path_bytes.get(pos + 1) == Some(&b'"') => {
-                let start = pos + 1;
-                pos = start + 1;
-                while pos < path_bytes.len() && path_bytes[pos] != b'"' {
-                    pos += 1 + usize::from(path_bytes[pos] == b'\\');
+            (b'[', Some(b'"' | b'\'')) => {
+                let (key, rest) = unquote(&text[pos..])
+                    .ok_or_else(|| format!("the quote in `{text}` is never closed"))?;
+                let quoted = &text[pos..text.len() - rest.len()];
+                // Paths print keys as JSON strings, which have more escapes.
+                let key = serde_json::from_str(quoted).unwrap_or(key);
+                if !rest.starts_with(']') {
+                    return Err(format!(
+                        "`]` is missing after `{}`",
+                        &text[..text.len() - rest.len()]
+                    ));
                 }
-                // An escape or the key itself ran into the end: the quote never closes.
-                if pos >= path_bytes.len() {
-                    return None;
-                }
-                pos += 1;
-                let quoted = &text[start..pos];
-                let key = if quoted.contains('\\') {
-                    serde_json::from_str(quoted).ok()?
-                } else {
-                    quoted[1..quoted.len() - 1].to_string()
-                };
                 segments.push(PathSegment::Key(key));
-                if path_bytes.get(pos) == Some(&b']') {
-                    pos += 1;
-                }
+                pos = text.len() - rest.len() + 1;
             }
-            b'[' => {
-                let start = pos + 1;
-                pos = start;
-                while pos < path_bytes.len() && path_bytes[pos] != b']' {
-                    pos += 1;
-                }
-                segments.push(PathSegment::Index(text[start..pos].parse().ok()?));
-                pos += 1;
+            (b'[', _) => {
+                let len = memchr(b']', &bytes[pos..])
+                    .ok_or_else(|| format!("`]` is missing in `{text}`"))?;
+                let index = &text[pos..pos + len];
+                segments.push(PathSegment::Index(index.parse().map_err(|_| {
+                    format!(
+                        "`[{index}]` is not an index; expected a number from 0, `[*]`, or a \
+                         quoted key"
+                    )
+                })?));
+                pos += len + 1;
             }
-            _ => return None,
+            _ => {
+                return Err(format!(
+                    "`{text}` is not a path; keys follow a `.`, as in `$.key`"
+                ));
+            }
         }
     }
-    let expected_value = text.get(pos + 1..).map(str::to_string);
-
-    Some(ParsedPathQuery {
+    Ok(ParsedPathQuery {
         segments,
-        expected_value,
+        expected_value: text.get(pos + 1..).map(str::to_owned),
         pattern_index,
     })
+}
+
+/// Whether the path that `text` starts with has a wildcard.
+pub(crate) fn has_wildcard(text: &str) -> bool {
+    next_wildcard(text).is_some()
+}
+
+/// A part of a path that stands for several.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wildcard {
+    /// `[*]`, `[]`, or `.*`: any one key or index.
+    Child,
+    /// `..`: any number of keys and indexes, before the key or index that follows.
+    Descendants,
+}
+
+/// Finds the first wildcard in the path that `text` starts with, outside quoted keys.
+///
+/// # Returns
+///
+/// The wildcard, the text before it, and the text after it.
+pub(crate) fn next_wildcard(text: &str) -> Option<(Wildcard, &str, &str)> {
+    let mut rest = text;
+    while let Some(at) = rest.find(['.', '[', '=']) {
+        let before = &text[..text.len() - rest.len() + at];
+        rest = &rest[at..];
+        let found = [
+            ("[*]", Wildcard::Child),
+            ("[]", Wildcard::Child),
+            (".*", Wildcard::Child),
+            ("..", Wildcard::Descendants),
+        ]
+        .into_iter()
+        .find_map(|(token, wildcard)| {
+            let after = rest.strip_prefix(token)?;
+            // `.*` is a wildcard alone, not the start of a key.
+            let ends = token != ".*" || after.is_empty() || after.starts_with(['.', '[', '=']);
+            ends.then_some((wildcard, before, after))
+        });
+        if found.is_some() || rest.starts_with('=') {
+            return found;
+        }
+        rest = &rest[1..];
+        if rest.starts_with(['"', '\'']) && text[..text.len() - rest.len()].ends_with('[') {
+            rest = unquote(rest)?.1;
+        }
+    }
+    None
 }
 
 /// Find a key in a JSON object. `pos` points to `{`.

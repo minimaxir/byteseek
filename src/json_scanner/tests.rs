@@ -572,7 +572,7 @@ fn a_fresh_prefiltered_state_collects_one_scan() {
 #[test]
 fn path_patterns_read_back_every_printed_key() {
     let keys = |pattern: &str| {
-        let query = parse_path_pattern(pattern.as_bytes(), 0).expect("valid path");
+        let query = parse_path_pattern(pattern, 0).expect("valid path");
         let segments = query
             .segments
             .iter()
@@ -605,8 +605,40 @@ fn path_patterns_read_back_every_printed_key() {
         keys(r#"$["a=b"].c=d=e"#),
         (vec!["a=b".into(), "c".into()], Some("d=e".into()))
     );
-    assert!(parse_path_pattern(br#"$["open"#, 0).is_none());
-    assert!(parse_path_pattern(b"$.flags[true]", 0).is_none());
+    assert_eq!(keys("$['it\\'s']"), (vec!["it's".into()], None));
+    for invalid in [
+        r#"$["open"#,
+        "$.flags[true]",
+        "$.a..b",
+        "$.",
+        "$.a[0",
+        "$[\"a\"b]",
+        "$x",
+    ] {
+        assert!(parse_path_pattern(invalid, 0).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn wildcards_are_found_outside_quoted_keys_and_values() {
+    use super::Wildcard::{Child, Descendants};
+
+    for (pattern, expected) in [
+        ("$.a[*].b", Some((Child, "$.a", ".b"))),
+        ("$.a[].b", Some((Child, "$.a", ".b"))),
+        ("$.a.*", Some((Child, "$.a", ""))),
+        ("$..name", Some((Descendants, "$", "name"))),
+        ("$.a.*b", None),
+        (r#"$["x..y"].z"#, None),
+        (
+            r#"$["x\"[*]"]..z"#,
+            Some((Descendants, r#"$["x\"[*]"]"#, "z")),
+        ),
+        ("$.a=x..y", None),
+        ("$.a", None),
+    ] {
+        assert_eq!(super::next_wildcard(pattern), expected, "{pattern}");
+    }
 }
 
 /// The spans of a JSON stream's values, read in order; `None` for a single document. A value
@@ -767,7 +799,7 @@ fn path_navigation_matches_keys_by_their_decoded_text() {
     ];
     let queries = cases
         .iter()
-        .map(|(pattern, _)| parse_path_pattern(pattern.as_bytes(), 0).expect("valid path"))
+        .map(|(pattern, _)| parse_path_pattern(pattern, 0).expect("valid path"))
         .collect::<Vec<_>>();
 
     let batched = JsonPathBatch::new(&queries).navigate(document);

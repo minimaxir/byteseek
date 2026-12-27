@@ -136,7 +136,7 @@ pub enum SearchError {
     #[error("structured mode is not enabled for this searcher")]
     StructuredModeDisabled,
     /// Parsing the structured haystack failed.
-    #[error("failed to parse structured input as {mode:?}: {message}")]
+    #[error("not valid {}: {message}", .mode.name())]
     StructuredParse {
         /// Structured parsing mode requested for the haystack.
         mode: crate::StructuredMode,

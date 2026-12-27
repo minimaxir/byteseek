@@ -18,14 +18,15 @@ use super::{
 use crate::chunks::{adopt_first_chunk, map_chunks, merge_chunks, release_unused_capacity};
 use crate::jq_path::{append_array_segment, append_key_segment};
 use crate::json_scanner::{
-    HitPath, JSON_PARALLEL_SCAN_LEN, JsonStream, ParsedPathQuery, PathSegment,
-    json_fold_small_document, json_fold_values_with_paths, json_line_value_start,
-    json_navigate_path, json_scalar_text_at, json_scan_values, json_scan_values_prefiltered,
-    json_short_stream_value, json_stream_value,
+    HitPath, JSON_PARALLEL_SCAN_LEN, JsonStream, is_whole_json, json_fold_small_document,
+    json_fold_values_with_paths, json_line_value_start, json_navigate_path, json_scalar_text_at,
+    json_scan_values, json_scan_values_prefiltered, json_short_stream_value, json_stream_value,
 };
 use crate::line_end_from;
 use crate::profiles::{self, StructuredValueStrategy, structured_value_profile};
-use crate::structured_predicate::{PredicateValue, evaluate_clause};
+use crate::structured_predicate::{
+    PredicateLiteral, PredicateOperator, PredicateValue, evaluate_clause,
+};
 use crate::toml_scanner::{
     toml_fold_values_with_paths, toml_navigate_path, toml_scan_values, toml_scan_values_prefiltered,
 };
@@ -352,9 +353,10 @@ pub(super) fn make_structured_match<'a>(
 impl StructuredEngine {
     pub(super) fn can_use_fast_predicates(&self, config: SearchConfig) -> bool {
         !self.compiled_predicates.is_empty()
-            && self.path_matcher.is_none()
             && self.value_matcher.is_none()
-            && self.path_value_matcher.is_none()
+            && self.parsed_path_queries.is_empty()
+            && self.parsed_path_value_queries.is_empty()
+            && self.loose_paths.is_empty()
             && config.structured_predicate_handling() == StructuredPredicateHandling::Ignore
     }
 
@@ -369,36 +371,13 @@ impl StructuredEngine {
     ) -> Option<Result<Vec<StructuredMatch<'a>>, SearchError>> {
         let bytes = haystack.as_bytes();
         let kind = self.fast_query_kind()?;
-        // Paths in a stream of several documents start with the document's `$[i]`, which
-        // only the parser assigns. A path starting with a key therefore never matches there,
-        // so its search needs the check only once it finds something; one starting with an
-        // index needs it first. Value queries check for markers themselves.
-        let yaml_paths = mode == StructuredMode::Yaml
-            && matches!(
-                kind,
-                StructuredMatchKind::Path | StructuredMatchKind::PathValue
-            );
-        let indexes_root = yaml_paths
-            && self
-                .parsed_path_queries
-                .iter()
-                .chain(&self.parsed_path_value_queries)
-                .any(|query| matches!(query.segments.first(), Some(PathSegment::Index(_))));
         match mode {
-            StructuredMode::Json => {
-                let first = bytes
-                    .iter()
-                    .find(|b| !matches!(**b, b' ' | b'\t' | b'\n' | b'\r'));
-                let last = bytes
-                    .iter()
-                    .rev()
-                    .find(|b| !matches!(**b, b' ' | b'\t' | b'\n' | b'\r'));
-                match (first, last) {
-                    (Some(b'{'), Some(b'}')) | (Some(b'['), Some(b']')) => {}
-                    _ => return None,
-                }
-            }
-            StructuredMode::Yaml if indexes_root && !is_single_yaml_document(bytes) => {
+            StructuredMode::Json => {}
+            // Only the parser tells the documents of a stream apart. Value queries check for
+            // their markers themselves.
+            StructuredMode::Yaml
+                if kind != StructuredMatchKind::Value && !is_single_yaml_document(bytes) =>
+            {
                 return None;
             }
             StructuredMode::Yaml => {}
@@ -416,14 +395,7 @@ impl StructuredEngine {
         }
         match kind {
             StructuredMatchKind::Path | StructuredMatchKind::PathValue => {
-                let found = self.fast_path_search::<P>(haystack, mode, limit, kind)?;
-                let unchecked_match = yaml_paths
-                    && !indexes_root
-                    && found.as_ref().is_ok_and(|matches| !matches.is_empty());
-                if unchecked_match && !is_single_yaml_document(bytes) {
-                    return None;
-                }
-                Some(found)
+                self.fast_path_search::<P>(haystack, mode, limit, kind)
             }
             StructuredMatchKind::Value if mode == StructuredMode::Yaml => {
                 self.fast_yaml_value_search::<P>(haystack, config, limit)
@@ -435,11 +407,27 @@ impl StructuredEngine {
         }
     }
 
+    /// Whether some comparison is with null.
+    fn compares_with_null(&self) -> bool {
+        let mut clauses =
+            (self.compiled_predicates.iter()).flat_map(|predicate| &predicate.clauses);
+        clauses.any(|clause| {
+            matches!(
+                clause.operator,
+                PredicateOperator::Eq(PredicateLiteral::Null)
+            )
+        })
+    }
+
     pub(super) fn fast_predicate_search<'a, P: HitPath>(
         &self,
         haystack: &'a str,
         mode: StructuredMode,
     ) -> Option<Vec<StructuredMatch<'a>>> {
+        // The YAML scanner passes over keys without values, which are null.
+        if mode == StructuredMode::Yaml && self.compares_with_null() {
+            return None;
+        }
         let bytes = haystack.as_bytes();
         // Expands one monomorphized fold per format, keeping dispatch out of the callback.
         macro_rules! fold {
@@ -693,6 +681,8 @@ impl StructuredEngine {
             let document = &stream[start..end];
             let matches_before = matches.len();
             let folded = folds
+                // Values before the last end where their brackets close.
+                && (following < bytes.len() || is_whole_json(document.as_bytes()))
                 && if lazy {
                     self.fold_stream_value::<true>(document, &mut path, &mut states)
                 } else {
@@ -793,7 +783,7 @@ impl StructuredEngine {
                 if LAZY && parsed_value.is_none() {
                     parsed_value = parse();
                 }
-                let Some(value) = parsed_value else {
+                let Some(value) = &parsed_value else {
                     return;
                 };
                 if matches!(evaluate_clause(value, &clause.operator), Ok(true)) {
@@ -836,6 +826,11 @@ impl StructuredEngine {
         // Merges the patterns' runs into document order; ties keep pattern order.
         if states.len() > 1 {
             matches[found..].sort_by_key(|matched| matched.start);
+        }
+        if self.has_alternatives {
+            let mut distinct = matches.split_off(found);
+            distinct.dedup_by_key(|matched| (matched.start, matched.end, matched.pattern_index));
+            matches.append(&mut distinct);
         }
     }
 
@@ -983,34 +978,22 @@ impl StructuredEngine {
     }
 
     /// The single pattern kind the scanners can answer for this pattern set, if any. Mixed
-    /// kinds, unparsed paths, and multiple value patterns need the full parser.
+    /// kinds, wildcards, and multiple value patterns need the full parser.
     fn fast_query_kind(&self) -> Option<StructuredMatchKind> {
-        let all_parsed = |matcher: &PatternMatcher, queries: &[ParsedPathQuery]| {
-            matcher.pattern_indexes.len() == queries.len()
-        };
+        if !self.loose_paths.is_empty() {
+            return None;
+        }
         match (
-            &self.path_matcher,
+            self.parsed_path_queries.is_empty(),
             &self.value_matcher,
-            &self.path_value_matcher,
+            self.parsed_path_value_queries.is_empty(),
         ) {
-            (Some(paths), None, None) if all_parsed(paths, &self.parsed_path_queries) => {
-                Some(StructuredMatchKind::Path)
-            }
-            (None, None, Some(path_values))
-                if all_parsed(path_values, &self.parsed_path_value_queries) =>
-            {
-                Some(StructuredMatchKind::PathValue)
-            }
-            (None, Some(values), None) if values.pattern_indexes.len() == 1 => {
+            (false, None, true) => Some(StructuredMatchKind::Path),
+            (true, None, false) => Some(StructuredMatchKind::PathValue),
+            (true, Some(values), true) if values.pattern_indexes.len() == 1 => {
                 Some(StructuredMatchKind::Value)
             }
-            (Some(_), None, None)
-            | (None, None, Some(_))
-            | (None, Some(_), None)
-            | (None, None, None)
-            | (Some(_), Some(_), _)
-            | (Some(_), None, Some(_))
-            | (None, Some(_), Some(_)) => None,
+            _ => None,
         }
     }
 
@@ -1500,15 +1483,16 @@ mod tests {
         let up_to_the_long_value = search(0..stream.len(), Some(JSON_PARALLEL_SCAN_LEN));
         let first_value = search(0..8, None);
         let up_to_the_cut_value = search(cut - 8..stream.len(), Some(JSON_PARALLEL_SCAN_LEN));
-        let every_value = search(0..stream.len(), None);
+        let every_value = search(0..cut, None);
         let whole_stream = engine.search(&stream, config, usize::MAX);
 
         assert_eq!(up_to_the_long_value, (vec![5, 13], long_start));
         assert_eq!(first_value, (vec![5], 8));
         assert_eq!(up_to_the_cut_value, (vec![cut - 3], cut));
         // The long value's numbers sit in an array, which the pattern's path does not name.
-        assert_eq!(every_value, (vec![5, 13, cut - 3], stream.len()));
-        assert_eq!(whole_stream.map(|found| found.len()), Ok(3));
+        assert_eq!(every_value, (vec![5, 13, cut - 3], cut));
+        // The parser reports what follows the last value.
+        assert!(whole_stream.is_err());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use byteseek::{
-    CaseMode, SearchConfig, SearchError, Searcher, StructuredMatchKind, StructuredMode,
-    StructuredPredicateHandling,
+    CaseMode, SearchConfig, SearchConfigBuilder, SearchError, Searcher, StructuredMatchKind,
+    StructuredMode, StructuredPredicateHandling,
 };
 
 fn build_structured_searcher(patterns: &[&str], config: SearchConfig) -> Searcher {
@@ -572,7 +572,10 @@ fn structured_yaml_paths_index_every_document_of_a_stream_on_the_scanner_too() {
             .map(|found| found.path)
             .collect::<Vec<_>>()
     };
-    assert!(found("$.a").is_empty());
+    // Paths also start at the root of each document.
+    assert_eq!(found("$.a"), ["$[0].a", "$[1].a"]);
+    assert_eq!(found("$..a"), ["$[0].a", "$[1].a"]);
+    assert_eq!(found("$.a=y"), ["$[1].a"]);
     assert_eq!(found("$[1].a=y"), ["$[1].a"]);
 }
 
@@ -1490,15 +1493,31 @@ fn yaml_predicates_skipping_items_match_the_parser() {
 }
 
 #[test]
-fn unterminated_quoted_path_keys_are_not_paths() {
+fn paths_that_do_not_parse_are_errors() {
     let json = "{\"key\": 1, \"a\": {\"b\": 2}}";
 
-    for pattern in ["$[\"", "$[\"\\", "$[\"key", "$.a[\"b\\"] {
-        // Not a path, so the pattern is plain text, which this document does not hold.
-        let searcher =
-            build_structured_searcher(&[pattern], structured_config(StructuredMode::Json));
-        assert_eq!(searcher.try_find(json), Ok(Vec::new()), "{pattern}");
+    for pattern in [
+        "$[\"",
+        "$[\"\\",
+        "$[\"key",
+        "$.a[\"b\\",
+        "$.a >",
+        "$.a[1:2]",
+        "$..",
+        "$.",
+    ] {
+        let searcher = Searcher::new([pattern], structured_config(StructuredMode::Json));
+        assert!(
+            matches!(
+                searcher,
+                Err(SearchError::InvalidStructuredPattern { index: 0, .. })
+            ),
+            "{pattern}"
+        );
     }
+    // Only a path starts with `$` and a key, so this is a value the document doesn't hold.
+    let searcher = build_structured_searcher(&["$100"], structured_config(StructuredMode::Json));
+    assert_eq!(searcher.try_find(json), Ok(Vec::new()));
 }
 
 #[test]
@@ -2194,8 +2213,8 @@ lint:
         hits("$.retry > 1"),
         [
             (r#"$[".defaults"].retry"#.into(), "2".into()),
-            (r#"$[".cache"].retry"#.into(), "5".into()),
             ("$.lint.retry".into(), "2".into()),
+            (r#"$[".cache"].retry"#.into(), "5".into()),
         ]
     );
     assert_eq!(
@@ -2455,5 +2474,112 @@ fn structured_search_past_parser_limits_fails_cleanly_on_small_thread_stacks() {
             matches!(result, Ok(_) | Err(SearchError::StructuredParse { .. }))
         };
         assert!(found.iter().all(clean), "{mode:?}: {found:?}");
+    }
+}
+
+#[test]
+fn wildcards_alternatives_and_escapes_agree_across_formats() {
+    let json = r#"{"jobs": [{"name": "say \"hi\"", "level": 3}, {"name": "Bob", "level": 9}],
+                   "none": null}"#;
+    let yaml = "jobs:\n  - name: \"say \\\"hi\\\"\"\n    level: 3\n  - name: Bob\n    level: 9\n\
+                none:\n";
+    let toml =
+        "[[jobs]]\nname = \"say \\\"hi\\\"\"\nlevel = 3\n[[jobs]]\nname = \"Bob\"\nlevel = 9\n";
+
+    for (mode, document) in [
+        (StructuredMode::Json, json),
+        (StructuredMode::Yaml, yaml),
+        (StructuredMode::Toml, toml),
+    ] {
+        let paths = |pattern: &str, config: SearchConfigBuilder| {
+            let config = config.structured_mode(Some(mode)).build();
+            Searcher::new([pattern], config)
+                .expect("the pattern is valid")
+                .find_structured(document)
+                .expect("the document parses")
+                .into_iter()
+                .map(|found| found.path)
+                .collect::<Vec<_>>()
+        };
+        let exact = |pattern| paths(pattern, SearchConfig::builder());
+        let strict = SearchConfig::builder()
+            .structured_predicate_handling(StructuredPredicateHandling::Error);
+        let caseless = SearchConfig::builder().case_mode(CaseMode::AsciiInsensitive);
+        let (first, second) = ("$.jobs[0].name", "$.jobs[1].name");
+
+        assert_eq!(exact("$.jobs[*].name"), [first, second], "{mode:?}");
+        assert_eq!(exact("$..name=Bob"), [second], "{mode:?}");
+        assert_eq!(exact(r#"$.name == "say \"hi\"""#), [first], "{mode:?}");
+        assert_eq!(
+            exact("$.level > 5 OR $.name =~ hi"),
+            [first, "$.jobs[1].level"],
+            "{mode:?}"
+        );
+        // One node that both alternatives select matches once.
+        assert_eq!(exact("$.level > 5 OR $.level == 9"), ["$.jobs[1].level"]);
+        assert_eq!(paths("$.name !~ ^B", strict), [first], "{mode:?}");
+        assert_eq!(paths("$.name == bob", caseless), [second], "{mode:?}");
+        assert_eq!(paths("$.jobs[1].name=BOB", caseless), [second], "{mode:?}");
+        if mode != StructuredMode::Toml {
+            assert_eq!(exact("$.none == null"), ["$.none"], "{mode:?}");
+            assert_eq!(paths("$.none == null", strict), ["$.none"], "{mode:?}");
+            assert_eq!(exact("$.none "), ["$.none"], "{mode:?}");
+        }
+    }
+}
+
+#[test]
+fn mixed_patterns_match_in_document_order() {
+    let config = structured_config(StructuredMode::Json);
+    let searcher = Searcher::new(["$.b > 1", "x"], config).expect("the patterns are valid");
+
+    let found = searcher
+        .find_structured(r#"{"a": "x", "b": 2, "c": "x"}"#)
+        .expect("the document parses");
+    let first = SearchConfig::builder()
+        .structured_mode(Some(StructuredMode::Json))
+        .max_matches(Some(1))
+        .build();
+    let limited = Searcher::new(["$.b > 1", "x"], first)
+        .expect("the patterns are valid")
+        .find_structured(r#"{"a": "x", "b": 2}"#)
+        .expect("the document parses")
+        .len();
+
+    let paths: Vec<_> = found.iter().map(|found| found.path.as_str()).collect();
+    assert_eq!(paths, ["$.a", "$.b", "$.c"]);
+    assert_eq!(limited, 1);
+}
+
+#[test]
+fn json_cut_short_is_an_error_for_every_kind_of_pattern() {
+    for pattern in ["$.a", "x", "$.a == 1", "$..a"] {
+        let searcher =
+            build_structured_searcher(&[pattern], structured_config(StructuredMode::Json));
+        for document in ["{oops", "{\"a\": 1", "[{\"a\": 1}", "{\"a\": {\"a\": 1}"] {
+            assert!(
+                searcher.find_structured(document).is_err(),
+                "{pattern} in {document}"
+            );
+        }
+    }
+}
+
+#[test]
+fn yaml_keys_without_values_are_null() {
+    let searcher =
+        build_structured_searcher(&["$.c == null"], structured_config(StructuredMode::Yaml));
+
+    for document in [
+        "c:\na: 1\n",
+        "a: 1\nc:\n",
+        "c: # note\n",
+        "c: ~\n",
+        "a: {c: , b: 1}\n",
+    ] {
+        let found = searcher
+            .find_structured(document)
+            .expect("the document parses");
+        assert_eq!(found.len(), 1, "{document}");
     }
 }

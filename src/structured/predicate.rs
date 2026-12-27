@@ -2,9 +2,10 @@ use std::borrow::Cow;
 
 use json_spanned_value::{Value as JsonValueInner, spanned as json_spanned};
 use libyaml_safer::{
-    Document as YamlDocument, Node as YamlNode, NodeData as YamlNodeData,
+    Document as YamlDocument, Node as YamlNode, NodeData as YamlNodeData, Parser as YamlParser,
     ScalarStyle as YamlScalarStyle,
 };
+use memchr::memchr;
 use toml_spanner::{Item as TomlItem, Value as TomlValue};
 
 use super::value::{
@@ -12,6 +13,7 @@ use super::value::{
     yaml_document_byte_range, yaml_document_key_text, yaml_mapping_entries, yaml_special_float,
 };
 use super::{CompiledPredicatePattern, PathSegment};
+use crate::json_scanner::json_scalar_text_at;
 use crate::structured_predicate::{Number, PredicateTypeError, PredicateValue, evaluate_clause};
 
 pub(super) struct ResolvedPredicateScalar<'value> {
@@ -41,7 +43,7 @@ pub(super) fn evaluate_compiled_predicate<'pattern>(
         let Some(resolved) = resolved else {
             return Ok(None);
         };
-        if !evaluate_clause(resolved.value, &clause.operator)
+        if !evaluate_clause(&resolved.value, &clause.operator)
             .map_err(|error| (clause.segments.as_slice(), error))?
         {
             return Ok(None);
@@ -135,8 +137,10 @@ macro_rules! impl_ast_predicate_node {
                     $($value_type::$null => PredicateValue::Null,)?
                     $value_type::$boolean(value) => PredicateValue::Bool(*value),
                     $number => PredicateValue::Number(parse_numeric_text(&$haystack[start..end])?),
-                    $value_type::String(value) => PredicateValue::String(value.as_ref()),
-                    $($written => PredicateValue::String(&$haystack[start..end]),)?
+                    $value_type::String(value) => {
+                        PredicateValue::String(Cow::Borrowed(value.as_ref()))
+                    }
+                    $($written => PredicateValue::String(Cow::Borrowed(&$haystack[start..end])),)?
                     $value_type::Array(_) | $value_type::$mapping(_) => {
                         return Err(PredicateTypeError::MissingScalar);
                     }
@@ -205,9 +209,13 @@ impl PredicateNode for YamlNode {
         let node_text = &haystack[start..end];
         let value = match classify_yaml_plain_scalar(node_text, *style) {
             PlainYamlScalarKind::Null => PredicateValue::Null,
+            // A key without a value has null.
+            PlainYamlScalarKind::String if *style == YamlScalarStyle::Plain && value.is_empty() => {
+                PredicateValue::Null
+            }
             PlainYamlScalarKind::Bool(value) => PredicateValue::Bool(value),
             PlainYamlScalarKind::Number => PredicateValue::Number(parse_numeric_text(node_text)?),
-            PlainYamlScalarKind::String => PredicateValue::String(value.as_str()),
+            PlainYamlScalarKind::String => PredicateValue::String(Cow::Borrowed(value.as_str())),
         };
         Ok(ResolvedPredicateScalar { start, end, value })
     }
@@ -288,10 +296,10 @@ pub(super) fn parse_json_predicate_value(
     match text.as_bytes()[start] {
         b'"' => {
             let inner = text.get(start + 1..end.saturating_sub(1))?;
-            if inner.contains('\\') {
-                return None;
-            }
-            Some(PredicateValue::String(inner))
+            let value = json_scalar_text_at(text.as_bytes(), start, end)
+                .filter(|_| memchr(b'\\', inner.as_bytes()).is_some())
+                .unwrap_or(Cow::Borrowed(inner));
+            Some(PredicateValue::String(value))
         }
         b'n' => Some(PredicateValue::Null),
         b't' => Some(PredicateValue::Bool(true)),
@@ -304,17 +312,35 @@ pub(super) fn parse_json_predicate_value(
 
 pub(super) fn parse_yaml_predicate_value(raw_text: &str) -> Option<PredicateValue<'_>> {
     let trimmed = raw_text.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
     if is_wrapped_quote(trimmed) {
-        return Some(PredicateValue::String(&trimmed[1..trimmed.len() - 1]));
+        let inner = &trimmed[1..trimmed.len() - 1];
+        return Some(PredicateValue::String(
+            if inner.contains(['\\', '\'', '\n']) {
+                Cow::Owned(yaml_quoted_text(trimmed)?)
+            } else {
+                Cow::Borrowed(inner)
+            },
+        ));
     }
     match classify_yaml_plain_scalar(trimmed, YamlScalarStyle::Plain) {
         PlainYamlScalarKind::Null => Some(PredicateValue::Null),
+        PlainYamlScalarKind::String if trimmed.is_empty() => Some(PredicateValue::Null),
         PlainYamlScalarKind::Bool(value) => Some(PredicateValue::Bool(value)),
         PlainYamlScalarKind::Number => parse_numeric_text(trimmed).ok().map(PredicateValue::Number),
-        PlainYamlScalarKind::String => Some(PredicateValue::String(trimmed)),
+        PlainYamlScalarKind::String => Some(PredicateValue::String(Cow::Borrowed(trimmed))),
+    }
+}
+
+/// Reads a quoted YAML scalar with escapes or line breaks in it.
+#[cold]
+fn yaml_quoted_text(quoted: &str) -> Option<String> {
+    let mut parser = YamlParser::new();
+    let mut bytes = quoted.as_bytes();
+    parser.set_input_string(&mut bytes);
+    let document = YamlDocument::load(&mut parser).ok()?;
+    match &document.nodes.first()?.data {
+        YamlNodeData::Scalar { value, .. } => Some(value.clone()),
+        YamlNodeData::Sequence { .. } | YamlNodeData::Mapping { .. } | YamlNodeData::NoNode => None,
     }
 }
 
@@ -324,7 +350,14 @@ pub(super) fn parse_toml_predicate_value(raw_text: &str) -> Option<PredicateValu
         return None;
     }
     if is_wrapped_quote(trimmed) {
-        return Some(PredicateValue::String(&trimmed[1..trimmed.len() - 1]));
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let as_written =
+            !inner.starts_with(['"', '\'']) && (trimmed.starts_with('\'') || !inner.contains('\\'));
+        return Some(PredicateValue::String(if as_written {
+            Cow::Borrowed(inner)
+        } else {
+            Cow::Owned(toml_quoted_text(trimmed)?)
+        }));
     }
     if trimmed.eq_ignore_ascii_case("true") {
         return Some(PredicateValue::Bool(true));
@@ -332,11 +365,27 @@ pub(super) fn parse_toml_predicate_value(raw_text: &str) -> Option<PredicateValu
     if trimmed.eq_ignore_ascii_case("false") {
         return Some(PredicateValue::Bool(false));
     }
-    Some(
-        parse_numeric_text(trimmed)
-            .ok()
-            .map_or(PredicateValue::String(trimmed), PredicateValue::Number),
-    )
+    Some(parse_numeric_text(trimmed).ok().map_or(
+        PredicateValue::String(Cow::Borrowed(trimmed)),
+        PredicateValue::Number,
+    ))
+}
+
+/// Reads a TOML string with escapes or three quotes around it.
+#[cold]
+fn toml_quoted_text(quoted: &str) -> Option<String> {
+    let arena = toml_spanner::Arena::new();
+    let assignment = format!("v = {quoted}");
+    let document = toml_spanner::parse(&assignment, &arena).ok()?;
+    match document.table().get("v")?.value() {
+        TomlValue::String(value) => Some((*value).to_owned()),
+        TomlValue::Integer(_)
+        | TomlValue::Float(_)
+        | TomlValue::Boolean(_)
+        | TomlValue::DateTime(_)
+        | TomlValue::Array(_)
+        | TomlValue::Table(_) => None,
+    }
 }
 
 fn is_wrapped_quote(text: &str) -> bool {

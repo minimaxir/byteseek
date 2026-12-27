@@ -104,6 +104,48 @@ impl NodeContext {
         }
     }
 
+    /// The first column of a YAML node, and the document of a TOML node with whether the node
+    /// starts its line, as [`Self::from_parts`] takes them.
+    pub(crate) fn parts(&self, py: Python<'_>) -> (Option<u32>, Option<(Py<PyString>, bool)>) {
+        match self {
+            Self::Standalone => (None, None),
+            Self::YamlColumn(column) => (Some(*column), None),
+            Self::Toml {
+                source,
+                starts_line,
+            } => {
+                let document = match source {
+                    TomlSource::Text(text) => text.clone_ref(py),
+                    TomlSource::File(contents) => PyString::new(py, contents).unbind(),
+                };
+                (None, Some((document, *starts_line)))
+            }
+        }
+    }
+
+    /// Like [`Self::parts`], with `document` as the `str` of a TOML node's document.
+    pub(crate) fn parts_in(
+        &self,
+        py: Python<'_>,
+        document: &Py<PyString>,
+    ) -> (Option<u32>, Option<(Py<PyString>, bool)>) {
+        match self {
+            Self::Toml { starts_line, .. } => (None, Some((document.clone_ref(py), *starts_line))),
+            Self::Standalone | Self::YamlColumn(_) => self.parts(py),
+        }
+    }
+
+    pub(crate) fn from_parts((column, toml): (Option<u32>, Option<(Py<PyString>, bool)>)) -> Self {
+        match (column, toml) {
+            (_, Some((document, starts_line))) => Self::Toml {
+                source: TomlSource::Text(document),
+                starts_line,
+            },
+            (Some(column), None) => Self::YamlColumn(column),
+            (None, None) => Self::Standalone,
+        }
+    }
+
     /// Copies the context for another match object, sharing its document.
     pub(crate) fn clone_ref(&self, py: Python<'_>) -> Self {
         match self {
@@ -154,13 +196,9 @@ pub(crate) fn node_value<'py>(
 }
 
 fn unreadable(mode: StructuredMode, reason: impl fmt::Display) -> PyErr {
-    let format = match mode {
-        StructuredMode::Json => "JSON",
-        StructuredMode::Yaml => "YAML",
-        StructuredMode::Toml => "TOML",
-    };
     PyValueError::new_err(format!(
-        "node_text does not read as a {format} value: {reason}"
+        "node_text does not read as a {} value: {reason}",
+        mode.name()
     ))
 }
 
@@ -392,8 +430,8 @@ fn toml_value<'py>(
     }
     let document = toml_spanner::parse(source.text(py)?, &arena)
         .map_err(|error| unreadable(StructuredMode::Toml, error))?;
-    let segments = parse_path_pattern(path.as_bytes(), 0)
-        .ok_or_else(|| unreadable(StructuredMode::Toml, "its path doesn't parse"))?
+    let segments = parse_path_pattern(path, 0)
+        .map_err(|error| unreadable(StructuredMode::Toml, error))?
         .segments;
     let item = segments
         .iter()
