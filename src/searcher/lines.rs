@@ -437,6 +437,28 @@ impl Searcher {
         self.find_lines_sequential(haystack)
     }
 
+    /// Like [`Self::find_lines`], or [`Self::find_lines_parallel`] with `parallel`, returning
+    /// structured parse errors.
+    #[cfg(feature = "python")]
+    pub(crate) fn try_find_lines<'a>(
+        &self,
+        haystack: &'a str,
+        parallel: bool,
+    ) -> Result<Vec<LineMatch<'a>>, crate::SearchError> {
+        if matches!(self.engine, Engine::Structured(_)) {
+            let mut collector = LineMatchCollector::new(haystack, 0);
+            for matched in self.try_find(haystack)? {
+                collector.record(matched);
+            }
+            return Ok(collector.finish_lines());
+        }
+        Ok(if parallel {
+            self.find_lines_parallel(haystack)
+        } else {
+            self.find_lines(haystack)
+        })
+    }
+
     /// Finds matches on each line in parallel using Rayon.
     ///
     /// # Arguments

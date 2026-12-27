@@ -194,7 +194,7 @@ macro_rules! python_result {
      }
      compare [$($compared:ident),+]
      $(matches($matches_self:ident, $matches_py:ident) $matches:expr;)?
-     $(methods { $($method:item)* })?) => {
+     methods { $($method:item)* }) => {
         #[doc = $doc]
         #[pyclass(frozen, name = $name, module = "byteseek")]
         #[derive(Debug)]
@@ -242,7 +242,16 @@ macro_rules! python_result {
                 }
             )?
 
-            $($($method)*)?
+            /// Pickles the result as what `_restore` rebuilds it from.
+            fn __reduce__<'py>(slf: &Bound<'py, Self>)
+                -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyTuple>)>
+            {
+                let py = slf.py();
+                let restore = slf.get_type().getattr(intern!(py, "_restore"))?;
+                Ok((restore, slf.get().state(py)?))
+            }
+
+            $($method)*
         }
     };
 }
@@ -293,6 +302,36 @@ python_result! {
         [get] pattern_index: Py<PyInt> = pattern_index(py, indexes, value.pattern_index);
     }
     compare [start, end, pattern_index]
+    methods {
+        #[staticmethod]
+        fn _restore(start: Py<PyInt>, end: Py<PyInt>, pattern_index: Py<PyInt>) -> Self {
+            Self { start, end, pattern_index }
+        }
+    }
+}
+
+impl PyMatch {
+    fn state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        (&self.start, &self.end, &self.pattern_index).into_pyobject(py)
+    }
+}
+
+/// The offsets and pattern index of a match, as pickles hold them.
+type MatchState = (usize, usize, usize);
+
+fn match_states(matches: &[Match]) -> Vec<MatchState> {
+    matches
+        .iter()
+        .map(|matched| (matched.start, matched.end, matched.pattern_index))
+        .collect()
+}
+
+fn restored_matches(states: Vec<MatchState>) -> impl Iterator<Item = Match> {
+    states.into_iter().map(|(start, end, pattern_index)| Match {
+        start,
+        end,
+        pattern_index,
+    })
 }
 
 python_result! {
@@ -308,6 +347,23 @@ python_result! {
     }
     compare [line_number, line, matches]
     matches(self, py) match_tuple(py, self.matches.iter().copied());
+    methods {
+        #[staticmethod]
+        fn _restore(
+            line_number: Py<PyInt>,
+            line: Py<PyString>,
+            matches: Vec<MatchState>,
+        ) -> Self {
+            let matches = restored_matches(matches).collect();
+            Self { line_number, line, matches }
+        }
+    }
+}
+
+impl PyLineMatch {
+    fn state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        (&self.line_number, &self.line, match_states(&self.matches)).into_pyobject(py)
+    }
 }
 
 python_result! {
@@ -321,6 +377,19 @@ python_result! {
     }
     compare [path, matches]
     matches(self, py) match_tuple(py, self.matches.iter().copied());
+    methods {
+        #[staticmethod]
+        fn _restore(path: Py<PyString>, matches: Vec<MatchState>) -> Self {
+            let matches = restored_matches(matches).collect();
+            Self { path, matches }
+        }
+    }
+}
+
+impl PyFileMatchResult {
+    fn state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        (&self.path, match_states(&self.matches)).into_pyobject(py)
+    }
 }
 
 /// The fields of a structured match that borrows its text or owns it, borrowed so that
@@ -408,6 +477,49 @@ python_result! {
                 &self.context,
             )
         }
+
+        #[staticmethod]
+        fn _restore(
+            offsets: (Py<PyInt>, Py<PyInt>, Py<PyInt>),
+            path: Py<PyString>,
+            node_text: Py<PyString>,
+            kinds: (StructuredMatchKind, StructuredMode),
+            context: ContextState,
+        ) -> Self {
+            let (start, end, pattern_index) = offsets;
+            let (match_kind, mode) = kinds;
+            let context = NodeContext::from_parts(context);
+            Self { start, end, pattern_index, path, node_text, match_kind, mode, context }
+        }
+    }
+}
+
+/// What a pickled match holds of its document.
+type ContextState = (Option<u32>, Option<(Py<PyString>, bool)>);
+
+impl PyStructuredMatch {
+    fn state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        (
+            (&self.start, &self.end, &self.pattern_index),
+            &self.path,
+            &self.node_text,
+            (self.match_kind, self.mode),
+            self.context.parts(py),
+        )
+            .into_pyobject(py)
+    }
+
+    /// Copies the match without Python objects, except for its document.
+    fn to_owned_match(&self, py: Python<'_>) -> PyResult<(NodeContext, OwnedStructuredMatch)> {
+        let matched = OwnedStructuredMatch {
+            start: self.start.extract(py)?,
+            end: self.end.extract(py)?,
+            pattern_index: self.pattern_index.extract(py)?,
+            path: self.path.extract(py)?,
+            node_text: self.node_text.extract(py)?,
+            match_kind: self.match_kind,
+        };
+        Ok((self.context.clone_ref(py), matched))
     }
 }
 
@@ -434,6 +546,39 @@ python_result! {
             PyStructuredMatch::from_rust(py, matched.into(), &[], self.mode, context.clone_ref(py))
         }),
     );
+    methods {
+        #[staticmethod]
+        fn _restore(
+            py: Python<'_>,
+            path: Py<PyString>,
+            matches: Vec<Py<PyStructuredMatch>>,
+            mode: StructuredMode,
+        ) -> PyResult<Self> {
+            let matches = matches.iter().map(|matched| matched.get().to_owned_match(py));
+            let matches = matches.collect::<PyResult<_>>()?;
+            Ok(Self { path, matches, mode })
+        }
+    }
+}
+
+impl PyStructuredFileMatchResult {
+    fn state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        // One `str` for the document, which the pickle then holds once.
+        let mut shared: Option<Py<PyString>> = None;
+        let matches = self.matches.iter().map(|(context, matched)| {
+            let (column, toml) = match &shared {
+                Some(document) => context.parts_in(py, document),
+                None => context.parts(py),
+            };
+            if let Some((document, _)) = &toml {
+                shared.get_or_insert_with(|| document.clone_ref(py));
+            }
+            let context = NodeContext::from_parts((column, toml));
+            PyStructuredMatch::from_rust(py, matched.into(), &[], self.mode, context)
+        });
+        let matches = matches.collect::<Vec<_>>();
+        (&self.path, matches, self.mode).into_pyobject(py)
+    }
 }
 
 /// Builds a tuple of `Match` objects without the searcher's shared pattern indexes.
@@ -519,12 +664,18 @@ macro_rules! python_config {
             /// Creates a search configuration.
             ///
             /// * `case_mode` - How letter case matches.
+            /// * `regex` - Read each pattern as a regular expression in the syntax of Rust's
+            ///   `regex` crate, which has no lookaround or backreferences. Matches stay
+            ///   within a line.
             /// * `boolean_queries` - Read each pattern as a query of terms joined with `AND`,
             ///   `OR`, and `NOT`, which selects whole lines.
             /// * `whole_word` - Match only where a pattern isn't joined to word characters.
             /// * `overlapping` - Report matches that overlap one another.
             /// * `ignore_gitignore` - Search files that `.gitignore` rules exclude.
-            /// * `max_matches` - Stop after this many matches.
+            /// * `hidden` - Search hidden files and directories too.
+            /// * `max_matches` - Stop after this many matches in each text or file.
+            ///   `find_lines` counts each line's matches apart, except for boolean queries
+            ///   and structured patterns.
             /// * `max_edit_distance` - Also match text within this many insertions, deletions,
             ///   or substitutions of a pattern.
             /// * `structured_mode` - Parse texts and files as this format for structured search.
@@ -534,7 +685,7 @@ macro_rules! python_config {
             /// Enum options also accept their values as strings, such as `"json"`. Raises
             /// `ValueError` for an unknown value or a negative limit.
             #[new]
-            // Keyword-only, since ten positional options would not read.
+            // Keyword-only, since twelve positional options would not read.
             #[pyo3(signature = (*, $($field = $default),*))]
             #[allow(clippy::too_many_arguments)]
             fn new($($field: $argument),*) -> PyResult<Self> {
@@ -584,6 +735,8 @@ macro_rules! python_config {
 python_config! {
     /// How letter case matches.
     case_mode: CaseMode = CaseMode::Sensitive => accept;
+    /// Whether each pattern is a regular expression.
+    regex: bool = false => accept;
     /// Whether each pattern is a boolean query that selects whole lines.
     boolean_queries: bool = false => accept;
     /// Whether matches must not be joined to word characters.
@@ -592,7 +745,9 @@ python_config! {
     overlapping: bool = false => accept;
     /// Whether directory searches include files that `.gitignore` rules exclude.
     ignore_gitignore: bool = false => accept;
-    /// The most matches a search returns, or `None` for no limit.
+    /// Whether directory searches include hidden files and directories.
+    hidden: bool = false => accept;
+    /// The most matches found in each text or file, or `None` for no limit.
     max_matches: Option<isize> = None => non_negative;
     /// The edit distance fuzzy matching allows, or `None` for exact matching.
     max_edit_distance: Option<isize> = None => non_negative;
@@ -690,6 +845,15 @@ impl PySearcher {
         })
     }
 
+    fn __eq__(&self, py: Python<'_>, other: &Self) -> PyResult<bool> {
+        Ok(self.inner.config() == other.inner.config()
+            && self.patterns.bind(py).eq(other.patterns.bind(py))?)
+    }
+
+    fn __hash__(&self, py: Python<'_>) -> PyResult<isize> {
+        self.patterns.bind(py).hash()
+    }
+
     /// Pickles the searcher as its patterns and options; unpickling compiles them again.
     fn __getnewargs__(&self, py: Python<'_>) -> (Py<PyTuple>, PySearchConfig) {
         (self.patterns(py), self.config())
@@ -730,21 +894,16 @@ impl PySearcher {
         text: &str,
         parallel: bool,
     ) -> PyResult<Bound<'py, PyList>> {
-        let lines = py.detach(|| {
-            if parallel {
-                self.inner.find_lines_parallel(text)
-            } else {
-                self.inner.find_lines(text)
-            }
-        });
+        let lines = search(py, || self.inner.try_find_lines(text, parallel))?;
         object_list(py, lines, |line| PyLineMatch::from_rust(py, line))
     }
 
     /// Searches a file, or every file under a directory, skipping hidden and binary files
     /// and files `.gitignore` excludes. Returns one result per file with a match.
     ///
-    /// Files under a directory that are not valid UTF-8 are passed over; a path naming such
-    /// a file raises `SearchError`. Raises `FileNotFoundError` when `path` doesn't exist.
+    /// Files under a directory that are not valid UTF-8 count as binary; a path naming such
+    /// a file raises `SearchError`, as does any file without read permission. Raises
+    /// `FileNotFoundError` when `path` doesn't exist.
     // `PathBuf` accepts `str` and `os.PathLike` arguments alike.
     fn find_path<'py>(&self, py: Python<'py>, path: PathBuf) -> PyResult<Bound<'py, PyList>> {
         let results = search(py, || self.inner.find_path(&path))?;
@@ -773,11 +932,12 @@ impl PySearcher {
         })
     }
 
-    /// Parses a file, or every file under a directory, in the configured structured format
-    /// and returns one result per file with a match.
+    /// Parses a file in the configured structured format, or every file under a directory
+    /// whose extension names that format, and returns one result per file with a match.
     ///
-    /// Files under a directory that are not valid UTF-8 are passed over; a path naming such
-    /// a file raises `SearchError`. Raises `FileNotFoundError` when `path` doesn't exist.
+    /// Under a directory, files are skipped as `find_path` skips them. Raises `SearchError`
+    /// for a file that doesn't parse or can't be read, and `FileNotFoundError` when `path`
+    /// doesn't exist.
     // `PathBuf` accepts `str` and `os.PathLike` arguments alike.
     fn find_structured_path<'py>(
         &self,

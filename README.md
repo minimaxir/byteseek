@@ -122,7 +122,7 @@ for result in searcher.find_path("src"):
     print(result.path, len(result.matches))
 ```
 
-`SearchConfig` also takes options such as `whole_word`, `max_matches`, `max_edit_distance` for fuzzy matching, and `boolean_queries`. Enum options also accept their string values, such as `structured_mode="json"`. For structured search, set `structured_mode`:
+`find_path` skips hidden, binary, and `.gitignore`d files. Patterns are literal text unless `SearchConfig` sets `regex=True`, and it also takes options such as `whole_word`, `max_matches`, `max_edit_distance` for fuzzy matching, and `boolean_queries`. Enum options also accept their string values, such as `structured_mode="json"`. For structured search, set `structured_mode`:
 
 ```py3
 from byteseek import StructuredMode

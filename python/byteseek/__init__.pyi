@@ -32,7 +32,7 @@ _PathOrder: TypeAlias = PathOrder | Literal["discovery", "path"]
 _StructuredMode: TypeAlias = StructuredMode | Literal["json", "yaml", "toml"]
 _StructuredPredicateHandling: TypeAlias = StructuredPredicateHandling | Literal["ignore", "error"]
 
-# Result objects are created by `Searcher` only. They are read-only, compare and hash by
+# Result objects are created by `Searcher` only. They are read-only, pickle, compare and hash by
 # their fields, and support `match` statements by those fields in order.
 
 @final
@@ -145,10 +145,12 @@ class SearchConfig:
         self,
         *,
         case_mode: _CaseMode = CaseMode.SENSITIVE,
+        regex: bool = False,
         boolean_queries: bool = False,
         whole_word: bool = False,
         overlapping: bool = False,
         ignore_gitignore: bool = False,
+        hidden: bool = False,
         max_matches: int | None = None,
         max_edit_distance: int | None = None,
         structured_mode: _StructuredMode | None = None,
@@ -160,12 +162,17 @@ class SearchConfig:
         """Creates a search configuration.
 
         * `case_mode` - How letter case matches.
+        * `regex` - Read each pattern as a regular expression in the syntax of Rust's `regex`
+          crate, which has no lookaround or backreferences. Matches stay within a line.
         * `boolean_queries` - Read each pattern as a query of terms joined with `AND`,
           `OR`, and `NOT`, which selects whole lines.
         * `whole_word` - Match only where a pattern isn't joined to word characters.
         * `overlapping` - Report matches that overlap one another.
         * `ignore_gitignore` - Search files that `.gitignore` rules exclude.
-        * `max_matches` - Stop after this many matches.
+        * `hidden` - Search hidden files and directories too.
+        * `max_matches` - Stop after this many matches in each text or file. `find_lines`
+          counts each line's matches apart, except for boolean queries and structured
+          patterns.
         * `max_edit_distance` - Also match text within this many insertions, deletions,
           or substitutions of a pattern.
         * `structured_mode` - Parse texts and files as this format for structured search.
@@ -176,6 +183,9 @@ class SearchConfig:
     @property
     def case_mode(self) -> CaseMode:
         """How letter case matches."""
+    @property
+    def regex(self) -> bool:
+        """Whether each pattern is a regular expression."""
     @property
     def boolean_queries(self) -> bool:
         """Whether each pattern is a boolean query that selects whole lines."""
@@ -189,8 +199,11 @@ class SearchConfig:
     def ignore_gitignore(self) -> bool:
         """Whether directory searches include files that `.gitignore` rules exclude."""
     @property
+    def hidden(self) -> bool:
+        """Whether directory searches include hidden files and directories."""
+    @property
     def max_matches(self) -> int | None:
-        """The most matches a search returns, or `None` for no limit."""
+        """The most matches found in each text or file, or `None` for no limit."""
     @property
     def max_edit_distance(self) -> int | None:
         """The edit distance fuzzy matching allows, or `None` for exact matching."""
@@ -213,6 +226,7 @@ class SearchError(ValueError):
 @final
 class Searcher:
     """Compiled search patterns, reused for every search of strings, files, or directories.
+    Searchers compare and hash by their patterns and options.
 
     Searches release the GIL, so threads can search at once. Search methods raise
     `SearchError` for structured input that doesn't parse."""
@@ -228,6 +242,7 @@ class Searcher:
     @property
     def config(self) -> SearchConfig:
         """The options the patterns were compiled with."""
+    def __hash__(self) -> int: ...
     def __getnewargs__(self) -> tuple[tuple[str, ...], SearchConfig]: ...
     def find(self, text: str) -> list[Match]:
         """Returns every match in `text`, in order."""
@@ -246,15 +261,17 @@ class Searcher:
         """Searches a file, or every file under a directory, skipping hidden and binary
         files and files `.gitignore` excludes. Returns one result per file with a match.
 
-        Files under a directory that are not valid UTF-8 are passed over; a path naming such
-        a file raises `SearchError`. Raises `FileNotFoundError` when `path` doesn't exist."""
+        Files under a directory that are not valid UTF-8 count as binary; a path naming such
+        a file raises `SearchError`, as does any file without read permission. Raises
+        `FileNotFoundError` when `path` doesn't exist."""
     def find_structured(self, text: str) -> list[StructuredMatch]:
         """Parses `text` in the configured structured format and returns every match.
 
         Raises `SearchError` when structured mode is off or `text` doesn't parse."""
     def find_structured_path(self, path: str | PathLike[str]) -> list[StructuredFileMatchResult]:
-        """Parses a file, or every file under a directory, in the configured structured
-        format and returns one result per file with a match.
+        """Parses a file in the configured structured format, or every file under a directory
+        whose extension names that format, and returns one result per file with a match.
 
-        Files under a directory that are not valid UTF-8 are passed over; a path naming such
-        a file raises `SearchError`. Raises `FileNotFoundError` when `path` doesn't exist."""
+        Under a directory, files are skipped as `find_path` skips them. Raises `SearchError`
+        for a file that doesn't parse or can't be read, and `FileNotFoundError` when `path`
+        doesn't exist."""

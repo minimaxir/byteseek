@@ -40,6 +40,27 @@ impl StructuredMode {
             Self::Toml => "TOML",
         }
     }
+
+    /// The file name patterns of the format, which also name it by extension.
+    pub(crate) fn globs(self) -> &'static [&'static str] {
+        match self {
+            Self::Json => &["*.json", "*.jsonl", "*.ndjson"],
+            Self::Yaml => &["*.yaml", "*.yml"],
+            Self::Toml => &["*.toml"],
+        }
+    }
+
+    /// The format the extension of `path` names, case-insensitively.
+    pub(crate) fn of_path(path: &[u8]) -> Option<Self> {
+        let name = path.rsplit(|&byte| matches!(byte, b'/' | b'\\')).next()?;
+        let extension = &name[name.iter().rposition(|&byte| byte == b'.')? + 1..];
+        [Self::Json, Self::Yaml, Self::Toml]
+            .into_iter()
+            .find(|format| {
+                let mut globs = format.globs().iter();
+                globs.any(|glob| glob.as_bytes()[2..].eq_ignore_ascii_case(extension))
+            })
+    }
 }
 
 /// Controls how structured predicate evaluation handles nulls and type mismatches in data.
@@ -175,6 +196,18 @@ search_config! {
         ///   `.gitignore` filtering.
     ]
     ignore_gitignore: bool;
+    [
+        /// Returns true when directory searches include hidden files and directories.
+    ]
+    [
+        /// Controls whether directory searches include files and directories whose names start
+        /// with a dot. A path given to a search is searched whatever its name.
+        ///
+        /// # Arguments
+        ///
+        /// * `hidden` - If true, hidden files and directories are searched too.
+    ]
+    hidden: bool;
     [
         /// Returns the configured ordering for collected path-search results.
     ]

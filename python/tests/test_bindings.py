@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import pickle
 import threading
 from collections.abc import Callable
@@ -34,6 +35,8 @@ def test_search_config_defaults() -> None:
     assert config.whole_word is False
     assert config.overlapping is False
     assert config.ignore_gitignore is False
+    assert config.regex is False
+    assert config.hidden is False
     assert config.path_order == PathOrder.DISCOVERY
     assert config.max_matches is None
     assert config.max_edit_distance is None
@@ -315,7 +318,7 @@ def test_python_result_objects_preserve_repr_and_immutability() -> None:
 
 def test_search_config_options_are_keyword_only() -> None:
     with pytest.raises(TypeError):
-        SearchConfig(CaseMode.ASCII_INSENSITIVE)  # type: ignore[misc]
+        SearchConfig(CaseMode.ASCII_INSENSITIVE)  # type: ignore[call-arg]
 
     config = SearchConfig(
         case_mode=CaseMode.ASCII_INSENSITIVE,
@@ -440,7 +443,7 @@ def test_structured_search_exposes_rich_matches(tmp_path: Path) -> None:
 
     malformed = '{"user":'
     for search in (searcher.find, searcher.find_first, searcher.contains, searcher.count):
-        with pytest.raises(SearchError, match="failed to parse structured input"):
+        with pytest.raises(SearchError, match="not valid JSON"):
             search(malformed)
 
 
@@ -784,3 +787,95 @@ def test_public_methods_have_docstrings() -> None:
     for method in ("find", "find_first", "contains", "count", "find_lines", "find_path",
                    "find_structured", "find_structured_path", "patterns", "config"):
         assert getattr(Searcher, method).__doc__, method
+
+
+def test_results_survive_pickling(tmp_path: Path) -> None:
+    (tmp_path / "a.toml").write_text('[a]\nb = 1\n[a.c]\nd = "x"\n', encoding="utf-8")
+    yaml = "list:\n  - a: 1\n    b: [2,\n      3]\n"
+    searcher = Searcher(["x", "b"])
+    toml = Searcher(["$.a", "$.a.b"], SearchConfig(structured_mode="toml"))
+    results: list[Any] = [
+        *searcher.find("a b x"),
+        *searcher.find_lines("one b\r\nand x\n"),
+        *searcher.find_path(tmp_path),
+        *Searcher("$.list[0]", SearchConfig(structured_mode="yaml")).find_structured(yaml),
+        *toml.find_structured("[a]\nb = 1\n"),
+        *toml.find_structured_path(tmp_path),
+    ]
+
+    restored = pickle.loads(pickle.dumps(results))
+
+    assert restored == results
+    assert [type(result) for result in restored] == [type(result) for result in results]
+    for before, after in zip(results, restored, strict=True):
+        if isinstance(before, StructuredMatch):
+            assert after.value() == before.value()
+        if isinstance(before, StructuredFileMatchResult):
+            values = [match.value() for match in before.matches]
+            assert values == [{"b": 1, "c": {"d": "x"}}, 1]
+            assert [match.value() for match in after.matches] == values
+    assert copy.deepcopy(results) == results
+
+
+def test_searchers_compare_and_hash_by_patterns_and_options() -> None:
+    searcher = Searcher(["a", "b"], SearchConfig(whole_word=True))
+
+    assert pickle.loads(pickle.dumps(searcher)) == searcher
+    assert len({searcher, Searcher(("a", "b"), SearchConfig(whole_word=True))}) == 1
+    assert searcher != Searcher(["a", "b"])
+    assert searcher != Searcher(["b", "a"], SearchConfig(whole_word=True))
+    assert searcher != "a"  # type: ignore[comparison-overlap]
+
+
+def test_regex_patterns_match_within_lines() -> None:
+    searcher = Searcher([r"^\w+ = \d+$", "o"], SearchConfig(regex=True))
+
+    lines = searcher.find_lines("x = 1\nfoo\ny = z\n")
+
+    assert [(line.line, len(line.matches)) for line in lines] == [("x = 1", 1), ("foo", 2)]
+    with pytest.raises(SearchError, match="a[(]"):
+        Searcher("a(", SearchConfig(regex=True))
+    with pytest.raises(SearchError):
+        Searcher("a", SearchConfig(regex=True, overlapping=True))
+
+
+def test_directory_searches_skip_hidden_and_binary_files(tmp_path: Path) -> None:
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text("needle\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("needle\n", encoding="utf-8")
+    (tmp_path / "data.bin").write_bytes(b"needle\x00")
+    (tmp_path / "seen.txt").write_text("needle\n", encoding="utf-8")
+
+    def names(config: SearchConfig) -> set[str]:
+        return {Path(result.path).name for result in Searcher("needle", config).find_path(tmp_path)}
+
+    assert names(SearchConfig()) == {"seen.txt"}
+    assert names(SearchConfig(hidden=True)) == {"seen.txt", ".env", "config"}
+    assert len(Searcher("needle").find_path(tmp_path / ".env")) == 1
+
+
+def test_structured_directory_searches_parse_files_of_their_format(tmp_path: Path) -> None:
+    (tmp_path / "a.JSON").write_text('{"a": 1}', encoding="utf-8")
+    (tmp_path / "b.jsonl").write_text('{"a": 2}\n{"a": 3}\n', encoding="utf-8")
+    (tmp_path / "README.md").write_text("# not JSON\n", encoding="utf-8")
+    (tmp_path / "data").write_text('{"a": 4}', encoding="utf-8")
+    searcher = Searcher("$.a", SearchConfig(structured_mode="json", path_order="path"))
+
+    results = searcher.find_structured_path(tmp_path)
+
+    assert [[match.value() for match in result.matches] for result in results] == [[1], [2, 3]]
+    assert len(searcher.find_structured_path(tmp_path / "data")) == 1
+    (tmp_path / "cut.json").write_text('{"a":', encoding="utf-8")
+    with pytest.raises(SearchError, match=r"not valid JSON: .*, in .*cut\.json"):
+        searcher.find_structured_path(tmp_path)
+
+
+def test_structured_line_searches_find_every_line_and_reject_bad_input() -> None:
+    searcher = Searcher(["failed", "$.latency > 1000"], SearchConfig(structured_mode="json"))
+
+    lines = searcher.find_lines('{\n  "status": "failed",\n  "latency": 3011\n}')
+
+    assert [line.line_number for line in lines] == [2, 3]
+    for search in (searcher.find_lines, searcher.find, searcher.count, searcher.contains):
+        with pytest.raises(SearchError, match="not valid JSON"):
+            search("{oops")
