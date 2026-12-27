@@ -225,7 +225,21 @@ pub struct Source<'a, R> {
     pub live: bool,
 }
 
-impl<R> Source<'_, R> {
+impl<'a, R> Source<'a, R> {
+    /// The same source, reading its input from `reader`.
+    pub fn reading<S>(self, reader: S) -> Source<'a, S> {
+        Source {
+            name: self.name,
+            reader,
+            len: self.len,
+            path: self.path,
+            binary: self.binary,
+            piece_len: self.piece_len,
+            parallel: self.parallel,
+            live: self.live,
+        }
+    }
+
     /// Whether the input is a regular file whose pieces are read and searched on many
     /// threads: one long enough to give each thread a piece.
     pub fn reads_in_parallel(&self) -> bool {

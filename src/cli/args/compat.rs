@@ -4,7 +4,7 @@
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
 /// Flags that undo an earlier one, with the argument they undo.
-const NEGATIONS: [(&str, &str); 34] = [
+const NEGATIONS: [(&str, &str); 36] = [
     ("ignore", "no_ignore"),
     ("ignore-dot", "no_ignore_dot"),
     ("ignore-exclude", "no_ignore_exclude"),
@@ -18,6 +18,7 @@ const NEGATIONS: [(&str, &str); 34] = [
     ("no-block-buffered", "block_buffered"),
     ("no-byte-offset", "byte_offset"),
     ("no-crlf", "crlf"),
+    ("no-encoding", "encoding"),
     ("no-fixed-strings", "fixed_strings"),
     ("no-follow", "follow"),
     ("no-glob-case-insensitive", "glob_case_insensitive"),
@@ -37,6 +38,7 @@ const NEGATIONS: [(&str, &str); 34] = [
     ("no-pcre2", "pcre2"),
     ("no-pretty", "pretty"),
     ("no-query", "query"),
+    ("no-search-zip", "search_zip"),
     ("no-sort-files", "sort_files"),
     ("no-stats", "stats"),
     ("no-text", "text"),

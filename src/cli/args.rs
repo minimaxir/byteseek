@@ -12,6 +12,7 @@ use clap::{ArgAction, CommandFactory, FromArgMatches, Parser, ValueEnum};
 
 pub use self::extra::DetailArgs;
 use self::extra::{AcceptedArgs, FilterArgs};
+use crate::cli::decode::Decoding;
 use crate::cli::style;
 use crate::{CaseMode, StructuredMode, StructuredPredicateHandling};
 
@@ -640,6 +641,15 @@ impl Args {
             return Err(command.error(ErrorKind::UnknownArgument, message));
         }
         Self::from_arg_matches(&matches)
+    }
+
+    /// How inputs are decoded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `--encoding` names no encoding.
+    pub fn decoding(&self) -> anyhow::Result<Decoding> {
+        Decoding::new(self.filter.encoding.as_deref(), self.filter.search_zip)
     }
 
     /// The first flag given that selects or shows lines, which structured documents don't

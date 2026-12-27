@@ -135,6 +135,7 @@ dependencies = [
  "bstr",
  "clap",
  "criterion",
+ "encoding_rs",
  "gethostname",
  "grep-matcher",
  "grep-regex",

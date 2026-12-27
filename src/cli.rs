@@ -3,6 +3,7 @@
 
 mod args;
 mod changed;
+mod decode;
 mod detail;
 mod diagnostics;
 mod inputs;
@@ -305,7 +306,7 @@ fn search(args: &Args) -> Result<u8> {
         line_local: args.max_errors().is_none()
             && !inputs.patterns.iter().any(|pattern| pattern.contains('\n')),
     };
-    let (matched, errored) = Walker::new(files, args, &inputs).run(&inputs.inputs)?;
+    let (matched, errored) = Walker::new(files, args, &inputs)?.run(&inputs.inputs)?;
     if let Some(report) = report {
         let mut out = io::BufWriter::new(io::stdout().lock());
         report.print(&mut out)?;

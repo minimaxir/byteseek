@@ -19,6 +19,7 @@ use memchr::memchr_iter;
 use crate::StructuredMode;
 use crate::cli::args::{Args, DetailArgs, Mode, SortBy};
 use crate::cli::changed::{LastChange, last_changes};
+use crate::cli::decode::Decoding;
 use crate::cli::inputs::{Input, Inputs};
 use crate::cli::pieces::{CONCURRENT_PIECE_LEN, PIECE_LEN};
 use crate::cli::pretty::Pretty;
@@ -43,6 +44,7 @@ pub struct Outcome {
 pub struct Walker<'a> {
     files: FileSearcher<'a>,
     args: &'a Args,
+    decoding: Decoding,
     implicit_dir: bool,
     outcome: Outcome,
 }
@@ -178,13 +180,18 @@ impl<W: Write> Sink<'_, W> {
 
 impl<'a> Walker<'a> {
     /// Creates a walker for the inputs `inputs` describes.
-    pub fn new(files: FileSearcher<'a>, args: &'a Args, inputs: &Inputs) -> Self {
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `args` names an encoding that doesn't exist.
+    pub fn new(files: FileSearcher<'a>, args: &'a Args, inputs: &Inputs) -> Result<Self> {
+        Ok(Self {
             files,
             args,
+            decoding: args.decoding()?,
             implicit_dir: inputs.implicit_dir,
             outcome: Outcome::default(),
-        }
+        })
     }
 
     /// Searches every input in order, printing as files finish.
@@ -298,7 +305,7 @@ impl<'a> Walker<'a> {
         let mut output = FileOutput::default();
         let source = Source {
             name: STDIN_NAME,
-            reader: io::stdin().lock(),
+            reader: self.decoding.reader(io::stdin().lock()),
             len: None,
             path: None,
             binary: self.explicit_binary(),
@@ -329,7 +336,8 @@ impl<'a> Walker<'a> {
         Ok(output)
     }
 
-    /// Searches `file`, which prints as `name`. NUL bytes do what `binary` says, and pieces are as [`Source`] describes them.
+    /// Searches `file`, which prints as `name`, decoding it if its bytes aren't UTF-8 text. NUL
+    /// bytes do what `binary` says, and pieces are as [`Source`] describes them.
     fn search_file(
         &self,
         (name, path): (&[u8], &Path),
@@ -341,7 +349,7 @@ impl<'a> Walker<'a> {
         let len = regular_len(&file);
         let source = Source {
             name,
-            reader: file,
+            reader: (),
             len,
             path: len.map(|_| path),
             binary,
@@ -349,7 +357,22 @@ impl<'a> Walker<'a> {
             parallel,
             live: len.is_none(),
         };
-        self.search_input(source, output, emit)
+        // Long files are read on several threads, which each see only a part.
+        let most_read = 2 * CONCURRENT_PIECE_LEN as u64;
+        let whole = len.is_some_and(|len| self.decoding.reads_whole(path, len, most_read));
+        let text = whole
+            .then(|| self.decoding.read_whole(path, most_read))
+            .transpose()?
+            .flatten();
+        let Some(text) = text else {
+            return self.search_input(source.reading(self.decoding.reader(file)), output, emit);
+        };
+        let decoded = Source {
+            len: Some(text.len() as u64),
+            path: None,
+            ..source.reading(&text[..])
+        };
+        self.search_input(decoded, output, emit)
     }
 
     /// What a NUL byte does to an input the user named, as in ripgrep: without `--text`, lines

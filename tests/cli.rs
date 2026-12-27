@@ -482,6 +482,27 @@ fn json_reports_binary_files_and_yields_to_later_modes() {
 }
 
 #[test]
+fn utf16_files_are_searched_as_text() {
+    let root = fixture();
+    let units = "\u{feff}one\r\nna\u{ef}ve ERROR\r\n".encode_utf16();
+    let bytes: Vec<u8> = units.flat_map(u16::to_le_bytes).collect();
+    fs::write(root.path().join("windows.log"), &bytes).expect("fixture file should be written");
+    fs::write(root.path().join("bare.log"), &bytes[2..]).expect("fixture file should be written");
+    let found = |arguments: &[&str]| stdout(&byteseek(root.path(), arguments));
+
+    assert_eq!(
+        found(&["-n", "ERROR$", "windows.log"]),
+        "2:na\u{ef}ve ERROR\r\n"
+    );
+    assert_eq!(
+        found(&["-l", "ve ERROR", "-g", "windows.log"]),
+        "windows.log\n"
+    );
+    assert_eq!(found(&["-c", "-E", "utf-16le", "ERROR", "bare.log"]), "1\n");
+    assert_eq!(found(&["-c", "-E", "none", "ve ERROR", "windows.log"]), "");
+}
+
+#[test]
 fn json_without_a_telling_name_is_recognized() {
     let root = structured_fixture();
     fs::write(root.path().join("app.log"), "{\"ms\": 5}\n{\"ms\": 9}\n")
@@ -502,6 +523,7 @@ fn flags_that_are_missing_or_conflict_say_so() {
         (&["-P", "x"], "PCRE2"),
         (&["--report", "--stats", "x"], "cannot be used with"),
         (&["--query", "ERROR AND"], "invalid query `ERROR AND`"),
+        (&["-E", "nope", "x"], "unknown encoding `nope`"),
         (&["-f", "-", "-"], "stdin can't be both"),
     ] {
         let output = byteseek(root.path(), arguments);

@@ -8,7 +8,7 @@ use clap::Args;
 
 use super::SUMMARIES;
 
-/// Flags that choose which files are searched.
+/// Flags that choose which files are searched, and how they are read.
 #[derive(Debug, Args)]
 pub struct FilterArgs {
     /// List the files that would be searched instead of searching them.
@@ -17,6 +17,20 @@ pub struct FilterArgs {
     /// List the file types -t and -T know, with their globs.
     #[arg(long, exclusive = false, help_heading = "Filter")]
     pub type_list: bool,
+    /// Search what compressed files hold (gzip, bzip2, xz, lz4, lzma, brotli, zstd), using the
+    /// installed tools for them.
+    #[arg(short = 'z', long, help_heading = "Filter")]
+    pub search_zip: bool,
+    /// The encoding of files without a byte order mark, such as utf-16le or latin1; "none"
+    /// searches bytes as they are [default: auto].
+    #[arg(
+        short = 'E',
+        long,
+        value_name = "ENCODING",
+        help_heading = "Filter",
+        hide_short_help = true
+    )]
+    pub encoding: Option<String>,
     /// Search the paths listed in a file, one per line; "-" reads the list from stdin.
     #[arg(
         long = "in",
