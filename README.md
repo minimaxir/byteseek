@@ -64,6 +64,12 @@ byteseek -n "fn \w+_path" src
 
 The output is similar to `ripgrep/rg`'s.
 
+`--report` prints summary tables instead of matches. It lists the top files and patterns by default, and `--report=dirs,compare,cooccur` chooses other tables:
+
+```sh
+byteseek --report -e ERROR -e WARN logs
+```
+
 ## Structured Search
 
 A pattern starting with `$.` or `$[` parses each file as a document in the format its extension names: `.json`, `.jsonl`, or `.ndjson` for JSON, `.yaml` or `.yml` for YAML, and `.toml` for TOML. `--parse json`, `--parse yaml`, or `--parse toml` picks the format instead. Stdin and files given by name need no `--parse` when they hold JSON, so `kubectl get pods -o json | byteseek '$.items[*].metadata.name'` works.

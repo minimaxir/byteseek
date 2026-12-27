@@ -385,6 +385,10 @@ impl<'a> Walker<'a> {
         output: &mut FileOutput,
         emit: Option<Emit<'_>>,
     ) -> Result<bool> {
+        if let Some(report) = self.files.report {
+            let mut bytes = read_whole(source.reader, source.len)?;
+            return (self.files).search_for_report(report, source.name, &mut bytes, source.binary);
+        }
         if let Some(detail) = self.files.detail {
             let mut bytes = read_whole(source.reader, source.len)?;
             return Ok(self.files.search_detailed(

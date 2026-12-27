@@ -264,9 +264,9 @@ pub struct Args {
     /// Print nothing, over any other output mode; exit 0 as soon as a line is selected.
     #[arg(short = 'q', long, help_heading = "Output modes")]
     quiet: bool,
-    /// Print summary tables instead of matches. Sections: files, dirs, patterns, compare,
-    /// cooccur, and with --parse paths and values=<JQ_PATH>. Files are chosen as by the
-    /// library: hidden files are searched and only .gitignore files apply.
+    /// Print summary tables instead of matches, as in --report=dirs,compare. Sections: files,
+    /// dirs, patterns, compare, cooccur, and with structured patterns paths and
+    /// values=JQ_PATH.
     #[arg(
         long,
         conflicts_with_all = [
@@ -480,7 +480,7 @@ impl FromStr for ReportSection {
                 _ => {
                     return Err(format!(
                         "unknown section `{section}`; expected files, dirs, patterns, compare, \
-                         cooccur, paths, or values=<JQ_PATH>"
+                         cooccur, paths, or values=JQ_PATH"
                     ));
                 }
             },
@@ -808,6 +808,15 @@ impl Args {
     /// The report sections requested, if `--report` was given.
     pub fn report(&self) -> Option<&[ReportSection]> {
         self.report.as_deref()
+    }
+
+    /// A search pattern that names sections of `--report`, which take an `=` before them.
+    pub fn section_like_pattern<'p>(&self, patterns: &'p [String]) -> Option<&'p str> {
+        let [pattern] = patterns else { return None };
+        let names_sections =
+            (pattern.split(',')).all(|section| section.parse::<ReportSection>().is_ok());
+        let defaulted = [ReportSection::Files, ReportSection::Patterns];
+        (names_sections && self.report() == Some(&defaulted)).then_some(pattern)
     }
 
     /// Rows per report table.

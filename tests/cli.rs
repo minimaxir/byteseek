@@ -426,6 +426,10 @@ fn structured_mistakes_are_explained() {
         (&["$.a[1:2]", "api.json"], "invalid pattern `$.a[1:2]`"),
         (&["-v", "$.a", "api.json"], "compare with != or !~"),
         (&["-C1", "$.a", "api.json"], "select values, not lines"),
+        (
+            &["--report=paths", "name", "api.json"],
+            "need structured patterns",
+        ),
     ] {
         let output = byteseek(root.path(), arguments);
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -436,6 +440,25 @@ fn structured_mistakes_are_explained() {
     assert_eq!(salvaged.status.code(), Some(2));
     assert_eq!(stdout(&salvaged), "$.a:1\n$.a:3\n");
     assert!(String::from_utf8_lossy(&salvaged.stderr).contains("line 2 is not valid JSON"));
+}
+
+#[test]
+fn reports_follow_the_filters_of_the_search() {
+    let root = fixture();
+
+    let report = byteseek(root.path(), &["--report", "-i", "err(or)"]);
+    let logs = byteseek(root.path(), &["--report=files", "-g", "!src", "ERROR"]);
+    let mistaken = byteseek(root.path(), &["--report", "dirs"]);
+
+    assert_eq!(
+        stdout(&report),
+        "3 matches \u{b7} 3 lines \u{b7} 2 of 2 files \u{b7} 64 B\n\n\
+         Files       matches  lines\napp.log           2      2\nsrc/lib.rs        1      1\n\n\
+         Patterns  matches  files\nerr(or)         3      2\n"
+    );
+    assert!(stdout(&logs).starts_with("1 match \u{b7} 1 line \u{b7} 1 of 1 file"));
+    assert_eq!(mistaken.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&mistaken.stderr).contains("pass --report=dirs"));
 }
 
 #[test]

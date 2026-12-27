@@ -29,6 +29,7 @@ use crate::cli::diagnostics::Diagnostics;
 use crate::cli::inputs::{Input, Inputs};
 use crate::cli::pretty::{Pretty, Tally};
 use crate::cli::printer::Printer;
+use crate::cli::report::Report;
 use crate::cli::search::{FileSearcher, FormatSearchers};
 use crate::cli::walk::Walker;
 use crate::{CaseMode, SearchConfig, SearchError, Searcher, StructuredPredicateHandling};
@@ -222,16 +223,6 @@ fn search(args: &Args) -> Result<u8> {
         bail!("--strict needs structured patterns: start one with $. or $[, or pass --parse");
     }
 
-    if let Some(sections) = args.report() {
-        if formats.is_some() {
-            bail!("--report needs --parse json, yaml, or toml for structured patterns");
-        }
-        let mut out = io::BufWriter::new(io::stdout().lock());
-        let matched = report::print(&mut out, &searcher, &inputs.inputs, sections, args.top())?;
-        out.flush()?;
-        return Ok(exit_status(matched, false, Mode::Lines));
-    }
-
     let mut printing = args.printing();
     if let Some(flag) = args.line_flag().filter(|_| structured) {
         let hint = if flag == "-v/--invert-match" {
@@ -258,7 +249,21 @@ fn search(args: &Args) -> Result<u8> {
         .then(terminal_size::terminal_size)
         .flatten()
         .map(|(width, _)| usize::from(width.0));
-    let pretty = args.pretty().then(|| Pretty {
+    if let Some(sections) = args.section_like_pattern(&inputs.patterns) {
+        tracing::warn!("searching for `{sections}`; to choose tables, pass --report={sections}");
+    }
+    let report = (args.report())
+        .map(|sections| {
+            Report::new(
+                sections,
+                args.top(),
+                &inputs.patterns,
+                structured,
+                (depth, width),
+            )
+        })
+        .transpose()?;
+    let pretty = (args.pretty() && report.is_none()).then(|| Pretty {
         depth,
         width,
         patterns: inputs.patterns.len(),
@@ -296,10 +301,16 @@ fn search(args: &Args) -> Result<u8> {
         structured,
         formats: formats.as_ref(),
         detail: detail.as_ref(),
+        report: report.as_ref(),
         line_local: args.max_errors().is_none()
             && !inputs.patterns.iter().any(|pattern| pattern.contains('\n')),
     };
     let (matched, errored) = Walker::new(files, args, &inputs).run(&inputs.inputs)?;
+    if let Some(report) = report {
+        let mut out = io::BufWriter::new(io::stdout().lock());
+        report.print(&mut out)?;
+        out.flush()?;
+    }
     if let Some(detail) = &detail {
         detail.write_totals(&mut io::stdout().lock(), started)?;
     }

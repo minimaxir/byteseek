@@ -22,6 +22,7 @@ pub use crate::cli::pieces::Binary;
 use crate::cli::pieces::{CONCURRENT_PIECE_LEN, Nuls, Piece, Pieces, read_piece_at};
 use crate::cli::pretty::{LineStarts, Pretty, Row, Tally};
 use crate::cli::printer::{CONTEXT_SEPARATOR, MATCH_SEPARATOR, Printer};
+use crate::cli::report::Report;
 use crate::matcher::terminated_line_content_end;
 use crate::{
     LineMatch, LineVisit, Match, MatchedLine, SearchError, Searcher, StructuredMatch,
@@ -849,6 +850,8 @@ pub struct FileSearcher<'a> {
     pub formats: Option<&'a FormatSearchers>,
     /// Searches files for detailed output, which replaces the printer's lines.
     pub detail: Option<&'a Detail<'a>>,
+    /// Collects matches for a report instead of printing them.
+    pub report: Option<&'a Report<'a>>,
     /// No match spans lines, so a file's matches and presence add up over its lines. Fuzzy
     /// matches and patterns with line feeds can span lines.
     pub line_local: bool,
@@ -2172,6 +2175,7 @@ mod tests {
             structured: false,
             formats: None,
             detail: None,
+            report: None,
             line_local: true,
         }
     }
@@ -2329,6 +2333,7 @@ mod tests {
             structured: false,
             formats: None,
             detail: None,
+            report: None,
             line_local: true,
         };
         let (out, _) = search_whole(&files, b"caf\xe9 ERROR\r\nok\n", Binary::Search);
@@ -2361,6 +2366,7 @@ mod tests {
             structured: false,
             formats: None,
             detail: None,
+            report: None,
             line_local: true,
         };
         let (out, _) = search_whole(&files, b"ok\r\nERROR one ERROR\r\n", Binary::Search);
