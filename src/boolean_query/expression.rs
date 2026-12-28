@@ -52,17 +52,56 @@ impl Formula {
             members
                 .iter_mut()
                 .for_each(|it| it.order_members(term_lengths));
-            // Few lines have a given term, and fewer a long one.
-            members.sort_by_key(|member| match member {
-                Self::Term { term, negated } => {
+            // Few lines have a given term, and fewer a long one. The groups in a group are of
+            // the other kind, so they hold more often than a term where all must, and less
+            // often where any must.
+            members.sort_by_key(|member| match (member, *all) {
+                (Self::Term { term, negated }, true) => {
                     (if *negated { 2 } else { 0 }, Reverse(term_lengths[*term]))
                 }
-                Self::Group { .. } => (1, Reverse(0)),
+                (Self::Group { .. }, true) => (1, Reverse(0)),
+                (Self::Term { negated: true, .. }, false) => (0, Reverse(0)),
+                (Self::Term { term, .. }, false) => (1, Reverse(usize::MAX - term_lengths[*term])),
+                (Self::Group { .. }, false) => (2, Reverse(0)),
             });
-            if !*all {
-                members.reverse();
-            }
         }
+    }
+
+    /// What is left to evaluate where `known` is present, in the order for a formula of its
+    /// own. A group without members is left if nothing is: it holds if all of them must.
+    pub(super) fn given(&self, known: usize, term_lengths: &[usize]) -> Self {
+        let mut left = match self {
+            Self::Term { term, negated } if *term == known => Self::Group {
+                all: !*negated,
+                members: Vec::new(),
+            },
+            Self::Term { .. } => self.clone(),
+            Self::Group { all, members } => {
+                let mut left = Vec::with_capacity(members.len());
+                for member in members {
+                    match member.given(known, term_lengths) {
+                        Self::Group {
+                            all: holds,
+                            members,
+                        } if members.is_empty() => {
+                            if holds != *all {
+                                return Self::Group {
+                                    all: holds,
+                                    members,
+                                };
+                            }
+                        }
+                        member => left.extend(member.into_members(*all)),
+                    }
+                }
+                match <[Self; 1]>::try_from(left) {
+                    Ok([only]) => only,
+                    Err(members) => Self::Group { all: *all, members },
+                }
+            }
+        };
+        left.order_members(term_lengths);
+        left
     }
 
     /// Evaluates the formula, asking `is_present` only for the terms that can still decide it.
@@ -145,6 +184,37 @@ mod tests {
                     .to_vec(),
             }
         );
+    }
+
+    #[test]
+    fn what_is_left_given_a_term_holds_where_the_formula_does() {
+        let lengths = [3; 5];
+        let queries = [
+            "a",
+            "NOT a",
+            "a AND b",
+            "a OR b",
+            "NOT a AND b",
+            "((a AND b) OR (c AND d)) AND e",
+            "((a AND b) OR (c AND NOT a)) AND NOT d",
+            "(a OR b) AND (c OR (a AND NOT d)) OR e",
+        ];
+        for query in queries {
+            let whole = formula(query);
+            for known in 0..5 {
+                let left = whole.given(known, &lengths);
+                for present in (0..32_u32).filter(|present| present >> known & 1 == 1) {
+                    let mut has = |term: usize| present >> term & 1 == 1;
+                    let expected = whole.holds(&mut has);
+                    let holds = left.holds(&mut |term| {
+                        assert_ne!(term, known, "{query}");
+                        has(term)
+                    });
+
+                    assert_eq!(holds, expected, "{query} given {known} of {present:b}");
+                }
+            }
+        }
     }
 
     #[test]

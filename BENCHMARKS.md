@@ -25,7 +25,7 @@ The charts, like the one in the README, were measured on an Apple M3 Pro with an
 | Python | 3.13.17; pyahocorasick 2.3.1, orjson 3.13.0, rtoml 0.14.0, PyYAML 6.0.5 |
 | Date | December 28, 2026 |
 
-**Before** is commit `a35eb76`, and **after** is the version that this file was committed with. "Speedup" is the time before by the time after: above 1x is faster. Speedups from 1.2x and slowdowns over 5% are in bold.
+**Before** is commit `a35eb76`, and **after** is the version that this file was committed with. The suites `search_bench`, `structured_bench` and `generalization_bench`, the large real files and the Python comparison were measured with that version. The others were measured with `e8ab98c`, the commit before it, which differs only in JSON and boolean searches. "Speedup" is the time before by the time after: above 1x is faster. Speedups from 1.2x and slowdowns over 5% are in bold.
 
 ## Large Real Files
 
@@ -33,68 +33,60 @@ Command-line searches from start to end, with files in the disk cache and output
 
 | Data | Search | Before | After | Speedup | ripgrep |
 |---|---|---:|---:|---:|---:|
-| GitHub events, JSON Lines, 101 MB | `$.type` | 29.2 ms | 12.3 ms | **2.38x** | - |
-| GitHub events, JSON Lines, 101 MB | `$.type == "ForkEvent"` | 25.1 ms | 11.5 ms | **2.18x** | - |
-| GitHub events, JSON Lines, 101 MB | `$..login` | 145.0 ms | 26.3 ms | **5.52x** | - |
-| GitHub events, JSON Lines, 101 MB | `--parse json bot` | 36.0 ms | 19.5 ms | **1.85x** | - |
-| City map, one JSON document, 190 MB | `$.type` | 37.9 ms | 38.4 ms | 0.99x | - |
-| OpenAPI description, YAML, 11 MB | `$..operationId` | 154.4 ms | 36.2 ms | **4.27x** | - |
-| OpenAPI description, YAML, 11 MB | `--parse yaml repository` | 124.6 ms | 37.0 ms | **3.37x** | - |
-| Android log, 192 MB | `-c ERROR` | 11.1 ms | 10.3 ms | 1.08x | 26.4 ms |
-| Android log, 192 MB | `-j1 -o '^\S+ \S+'` | 218.9 ms | 117.4 ms | **1.86x** | 210.0 ms |
-| Android log, 192 MB | `-k2 NullPointerException` | 1,160.7 ms | 11.1 ms | **105.0x** | - |
-| SSH log, 73 MB | `-k1 -c password` | 9.5 ms | 8.7 ms | 1.09x | - |
-| SSH log, 73 MB | `-k3 -n 'user root'` | 267.4 ms | 42.4 ms | **6.31x** | - |
-| HDFS log, 1,578 MB | `-i exception` | 71.8 ms | 57.7 ms | **1.24x** | 300.5 ms |
-| BGL log, 743 MB | `-n FATAL` | 83.2 ms | 67.5 ms | **1.23x** | 151.3 ms |
-| BGL log, 743 MB | `--json FATAL` | 777.0 ms | 170.9 ms | **4.55x** | 733.9 ms |
-| CPython source | `-n import` | 66.3 ms | 63.0 ms | 1.05x | 64.8 ms |
-| Linux source | `-n mutex_lock` | 948.5 ms | 915.5 ms | 1.04x | 937.1 ms |
-| Linux source | `-n mutex_lock` with `--index` | 948.5 ms | 226.4 ms | **4.19x** | 938.4 ms |
+| GitHub events, JSON Lines, 101 MB | `$.type` | 29.3 ms | 12.3 ms | **2.37x** | - |
+| GitHub events, JSON Lines, 101 MB | `$.type == "ForkEvent"` | 25.8 ms | 11.4 ms | **2.26x** | - |
+| GitHub events, JSON Lines, 101 MB | `$..login` | 141.5 ms | 26.3 ms | **5.38x** | - |
+| GitHub events, JSON Lines, 101 MB | `--parse json bot` | 35.8 ms | 18.1 ms | **1.97x** | - |
+| City map, one JSON document, 190 MB | `$.type` | 38.2 ms | 38.9 ms | 0.98x | - |
+| OpenAPI description, YAML, 11 MB | `$..operationId` | 154.3 ms | 36.4 ms | **4.24x** | - |
+| OpenAPI description, YAML, 11 MB | `--parse yaml repository` | 124.8 ms | 35.7 ms | **3.50x** | - |
+| Android log, 192 MB | `-c ERROR` | 11.1 ms | 10.8 ms | 1.02x | 27.3 ms |
+| Android log, 192 MB | `-j1 -o '^\S+ \S+'` | 224.2 ms | 120.8 ms | **1.86x** | 211.7 ms |
+| Android log, 192 MB | `-k2 NullPointerException` | 1,178.1 ms | 12.2 ms | **96.4x** | - |
+| SSH log, 73 MB | `-k1 -c password` | 9.2 ms | 8.6 ms | 1.07x | - |
+| SSH log, 73 MB | `-k3 -n 'user root'` | 264.8 ms | 39.8 ms | **6.65x** | - |
+| HDFS log, 1,578 MB | `-i exception` | 68.2 ms | 53.9 ms | **1.27x** | 294.2 ms |
+| BGL log, 743 MB | `-n FATAL` | 87.5 ms | 73.2 ms | 1.20x | 161.7 ms |
+| BGL log, 743 MB | `--json FATAL` | 817.1 ms | 177.4 ms | **4.61x** | 741.0 ms |
+| CPython source | `-n import` | 65.7 ms | 62.9 ms | 1.04x | 64.9 ms |
+| Linux source | `-n mutex_lock` | 966.7 ms | 937.6 ms | 1.03x | 953.1 ms |
+| Linux source | `-n mutex_lock` with `--index` | 966.6 ms | 233.3 ms | **4.14x** | 951.9 ms |
 
 The row with `--index` compares a search that uses an index with one before that couldn't. The first search with `--index` builds the index and takes two to three times as long as one without.
 
 ## Known Slowdowns
 
-33 of the 141 library benchmarks are more than 5% slower than before. Most of those search structured documents of up to 2 MB in memory. A search of JSON first checks that the document is complete, and that check got stricter to find torn records and several values in one file. On large files it hardly shows.
+23 of the 141 library benchmarks are more than 5% slower than before:
 
-Command-line searches of a few MB also take about 0.5 ms longer, as the [Sherlock Holmes](#sherlock-holmes) table shows.
+- **Boolean line counts:** the lines of this synthetic log often have the terms looked for. Finding the lines instead of counting them is several times faster than before.
+- **TOML values:** a search first looks for escapes in the whole file, which could hide a value.
+- **JSON:** a search checks that the document is one complete value, to find torn records and several values in one file. Values with escapes are also decoded to be matched as they read.
 
 | Benchmark | Before | After | Speedup |
 |---|---:|---:|---:|
-| `structured_path_limits/value_limit_1` | 46.9 µs | 265.1 µs | **0.18x** |
-| `structured_path_limits/path_limit_1` | 46.2 µs | 260.9 µs | **0.18x** |
-| `structured_json_find/path_value/10000` | 50.3 µs | 264.1 µs | **0.19x** |
-| `structured_path_limits/value_unlimited_baseline` | 273.6 µs | 452.9 µs | **0.60x** |
-| `structured_json_find/value/10000` | 274.7 µs | 450.6 µs | **0.61x** |
-| `structured_json_find/path/10000` | 175.2 µs | 281.6 µs | **0.62x** |
-| `boolean_queries/boolean_complex_line_count/120000` | 188.4 µs | 276.8 µs | **0.68x** |
-| `generalization/json_string_heavy/path_value_miss` | 147.0 µs | 209.1 µs | **0.70x** |
-| `structured_toml_find/value/10000` | 316.1 µs | 437.1 µs | **0.72x** |
-| `structured_json_find/path_value/1000` | 22.1 µs | 30.0 µs | **0.74x** |
-| `generalization/json_string_heavy/value` | 367.1 µs | 489.1 µs | **0.75x** |
-| `structured_path_limits/path_unlimited_baseline` | 287.9 µs | 359.7 µs | **0.80x** |
-| `structured_yaml_find/path_value/10000` | 38.4 µs | 45.8 µs | **0.84x** |
-| `generalization/json_string_heavy/predicate` | 309.2 µs | 364.9 µs | **0.85x** |
-| `structured_json_predicates/cross_field/10000` | 502.4 µs | 592.9 µs | **0.85x** |
-| `structured_json_find/path/1000` | 42.7 µs | 49.9 µs | **0.85x** |
+| `boolean_queries/boolean_complex_line_count/120000` | 175.3 µs | 285.1 µs | **0.61x** |
+| `structured_toml_find/value/10000` | 313.5 µs | 424.9 µs | **0.74x** |
+| `generalization/json_string_heavy/value` | 362.3 µs | 446.2 µs | **0.81x** |
+| `generalization/json_string_heavy/path_value_miss` | 147.0 µs | 178.2 µs | **0.82x** |
+| `boolean_queries/boolean_and_line_count/120000` | 60.3 µs | 70.5 µs | **0.86x** |
+| `structured_json_lines/find_lines/10000` | 53.1 µs | 61.9 µs | **0.86x** |
+| `generalization/yaml_sections/value` | 328.7 µs | 377.4 µs | **0.87x** |
+| `structured_json_lines/find_lines/1000` | 37.3 µs | 42.0 µs | **0.89x** |
 | `approximate_single_pattern/sensitive_logs/20000` | 72.9 µs | 81.9 µs | **0.89x** |
-| `generalization/yaml_sections/value` | 336.3 µs | 375.6 µs | **0.90x** |
-| `structured_json_predicates/numeric/10000` | 667.0 µs | 743.3 µs | **0.90x** |
-| `structured_json_predicates/datetime/10000` | 678.1 µs | 754.2 µs | **0.90x** |
-| `generalization/json_nested_keys/value` | 295.5 µs | 325.3 µs | **0.91x** |
-| `generalization/json_nested_keys/predicate` | 356.3 µs | 387.3 µs | **0.92x** |
-| `structured_toml_find/value/1000` | 149.0 µs | 161.7 µs | **0.92x** |
-| `boolean_queries/boolean_complex_line_count/20000` | 54.6 µs | 59.2 µs | **0.92x** |
+| `boolean_queries/boolean_complex_line_count/20000` | 53.7 µs | 59.4 µs | **0.90x** |
+| `structured_toml_find/value/1000` | 147.0 µs | 160.8 µs | **0.91x** |
+| `structured_json_find/path_value/1000` | 22.0 µs | 23.8 µs | **0.92x** |
+| `generalization/json_string_heavy/predicate` | 311.2 µs | 335.0 µs | **0.93x** |
 | `reporting_renderers/exact_pattern_table` | 73 ns | 79 ns | **0.93x** |
 | `approach_comparison_single_thread_in_memory/byteseek/multi_ascii_insensitive/20000` | 138.5 µs | 148.3 µs | **0.93x** |
 | `approach_comparison_single_thread_in_memory/byteseek/multi_sensitive/20000` | 106.8 µs | 114.1 µs | **0.94x** |
-| `structured_json_predicates/cross_field/1000` | 162.8 µs | 173.9 µs | **0.94x** |
 | `approach_comparison_single_thread_in_memory/byteseek/multi_sensitive/120000` | 620.8 µs | 662.8 µs | **0.94x** |
 | `approach_comparison_single_thread_in_memory/byteseek/multi_ascii_insensitive/120000` | 817.2 µs | 868.7 µs | **0.94x** |
-| `structured_json_predicates/datetime/1000` | 189.7 µs | 201.4 µs | **0.94x** |
-| `single_pattern/sensitive_logs/2000` | 5.16 µs | 5.47 µs | **0.94x** |
 | `approach_comparison_single_thread_in_memory/byteseek/single_ascii_insensitive/120000` | 307.9 µs | 326.0 µs | **0.94x** |
+| `approximate_single_pattern/ascii_insensitive_logs/20000` | 62.9 µs | 66.5 µs | **0.95x** |
+| `approach_comparison_single_thread_in_memory/byteseek/single_sensitive/120000` | 229.2 µs | 241.8 µs | **0.95x** |
+| `approach_comparison_single_thread_in_memory/byteseek/single_ascii_insensitive/20000` | 51.2 µs | 54.0 µs | **0.95x** |
+| `structured_json_find/path/1000` | 42.1 µs | 44.3 µs | **0.95x** |
 
 ## Library
 
@@ -103,46 +95,46 @@ All 141 [Criterion](https://github.com/bheisler/criterion.rs) benchmarks of the 
 | Suite | Benchmarks | Mean speedup | At least 1.2x faster | Over 5% slower |
 |---|---:|---:|---:|---:|
 | `search_bench` | 28 | 1.21x | 4 | 3 |
-| `approximate_bench` | 12 | 1.02x | 1 | 1 |
-| `structured_bench` | 46 | 0.90x | 6 | 17 |
-| `generalization_bench` | 7 | 0.86x | 0 | 6 |
+| `approximate_bench` | 12 | 1.02x | 1 | 2 |
+| `structured_bench` | 46 | 1.03x | 4 | 6 |
+| `generalization_bench` | 7 | 0.92x | 0 | 4 |
 | `reporting_bench` | 14 | 0.99x | 0 | 1 |
 | `file_traversal_bench` | 10 | 1.00x | 0 | 0 |
-| `approach_comparison` | 24 | 0.98x | 0 | 5 |
+| `approach_comparison` | 24 | 0.98x | 0 | 7 |
 
 <details>
 <summary><code>search_bench</code></summary>
 
 | Benchmark | Before | After | Speedup |
 |---|---:|---:|---:|
-| `boolean_queries/baseline_and_union_line_count/20000` | 44.4 µs | 43.6 µs | 1.02x |
-| `boolean_queries/baseline_and_union_line_count/120000` | 75.9 µs | 65.3 µs | 1.16x |
-| `boolean_queries/baseline_complex_union_line_count/20000` | 48.1 µs | 47.6 µs | 1.01x |
-| `boolean_queries/baseline_complex_union_line_count/120000` | 203.5 µs | 193.7 µs | 1.05x |
-| `boolean_queries/boolean_and_find_lines/20000` | 235.3 µs | 82.6 µs | **2.85x** |
-| `boolean_queries/boolean_and_find_lines/120000` | 1.31 ms | 102.1 µs | **12.8x** |
-| `boolean_queries/boolean_and_line_count/20000` | 39.8 µs | 41.3 µs | 0.96x |
-| `boolean_queries/boolean_and_line_count/120000` | 70.7 µs | 72.2 µs | 0.98x |
-| `boolean_queries/boolean_complex_find_lines/20000` | 622.3 µs | 307.5 µs | **2.02x** |
-| `boolean_queries/boolean_complex_find_lines/120000` | 3.19 ms | 821.2 µs | **3.88x** |
-| `boolean_queries/boolean_complex_line_count/20000` | 54.6 µs | 59.2 µs | **0.92x** |
-| `boolean_queries/boolean_complex_line_count/120000` | 188.4 µs | 276.8 µs | **0.68x** |
-| `count_without_materialization/multi_direct` | 11.1 µs | 11.2 µs | 1.00x |
-| `count_without_materialization/multi_materialized_baseline` | 13.1 µs | 13.1 µs | 1.00x |
-| `count_without_materialization/single_direct` | 4.52 µs | 4.54 µs | 0.99x |
-| `count_without_materialization/single_materialized_baseline` | 4.98 µs | 5.01 µs | 0.99x |
-| `dna_like/multi_pattern/250000` | 91.9 µs | 87.2 µs | 1.05x |
-| `dna_like/multi_pattern/1000000` | 106.4 µs | 102.5 µs | 1.04x |
+| `boolean_queries/baseline_and_union_line_count/20000` | 43.4 µs | 38.3 µs | 1.13x |
+| `boolean_queries/baseline_and_union_line_count/120000` | 75.5 µs | 68.7 µs | 1.10x |
+| `boolean_queries/baseline_complex_union_line_count/20000` | 48.7 µs | 47.7 µs | 1.02x |
+| `boolean_queries/baseline_complex_union_line_count/120000` | 197.9 µs | 190.4 µs | 1.04x |
+| `boolean_queries/boolean_and_find_lines/20000` | 236.0 µs | 83.7 µs | **2.82x** |
+| `boolean_queries/boolean_and_find_lines/120000` | 1.34 ms | 104.8 µs | **12.8x** |
+| `boolean_queries/boolean_and_line_count/20000` | 39.5 µs | 37.0 µs | 1.07x |
+| `boolean_queries/boolean_and_line_count/120000` | 60.3 µs | 70.5 µs | **0.86x** |
+| `boolean_queries/boolean_complex_find_lines/20000` | 605.5 µs | 306.1 µs | **1.98x** |
+| `boolean_queries/boolean_complex_find_lines/120000` | 3.15 ms | 868.3 µs | **3.63x** |
+| `boolean_queries/boolean_complex_line_count/20000` | 53.7 µs | 59.4 µs | **0.90x** |
+| `boolean_queries/boolean_complex_line_count/120000` | 175.3 µs | 285.1 µs | **0.61x** |
+| `count_without_materialization/multi_direct` | 11.2 µs | 11.2 µs | 1.01x |
+| `count_without_materialization/multi_materialized_baseline` | 13.2 µs | 13.1 µs | 1.01x |
+| `count_without_materialization/single_direct` | 4.54 µs | 4.55 µs | 1.00x |
+| `count_without_materialization/single_materialized_baseline` | 5.07 µs | 5.05 µs | 1.00x |
+| `dna_like/multi_pattern/250000` | 93.3 µs | 92.7 µs | 1.01x |
+| `dna_like/multi_pattern/1000000` | 99.5 µs | 102.2 µs | 0.97x |
 | `dna_like/single_pattern/250000` | 11.6 µs | 11.6 µs | 1.00x |
-| `dna_like/single_pattern/1000000` | 46.2 µs | 45.4 µs | 1.02x |
-| `multi_pattern/source_code_tokens` | 131.4 µs | 128.4 µs | 1.02x |
-| `overlap_and_lines/line_auto_dispatch` | 418.7 µs | 433.5 µs | 0.97x |
-| `overlap_and_lines/line_parallel` | 417.1 µs | 430.5 µs | 0.97x |
-| `overlap_and_lines/overlap_heavy` | 246.4 µs | 246.4 µs | 1.00x |
-| `single_pattern/ascii_insensitive_logs/2000` | 4.43 µs | 4.69 µs | 0.95x |
-| `single_pattern/ascii_insensitive_logs/20000` | 73.9 µs | 71.1 µs | 1.04x |
-| `single_pattern/sensitive_logs/2000` | 5.16 µs | 5.47 µs | **0.94x** |
-| `single_pattern/sensitive_logs/20000` | 71.4 µs | 68.2 µs | 1.05x |
+| `dna_like/single_pattern/1000000` | 49.6 µs | 45.6 µs | 1.09x |
+| `multi_pattern/source_code_tokens` | 126.1 µs | 121.6 µs | 1.04x |
+| `overlap_and_lines/line_auto_dispatch` | 422.3 µs | 421.4 µs | 1.00x |
+| `overlap_and_lines/line_parallel` | 420.4 µs | 421.0 µs | 1.00x |
+| `overlap_and_lines/overlap_heavy` | 248.6 µs | 246.8 µs | 1.01x |
+| `single_pattern/ascii_insensitive_logs/2000` | 4.67 µs | 4.67 µs | 1.00x |
+| `single_pattern/ascii_insensitive_logs/20000` | 74.2 µs | 70.6 µs | 1.05x |
+| `single_pattern/sensitive_logs/2000` | 5.44 µs | 5.46 µs | 1.00x |
+| `single_pattern/sensitive_logs/20000` | 74.6 µs | 67.5 µs | 1.10x |
 
 </details>
 
@@ -160,7 +152,7 @@ All 141 [Criterion](https://github.com/bheisler/criterion.rs) benchmarks of the 
 | `approximate_overlap_and_lines/line_parallel_api_sequential_fallback` | 311.0 µs | 302.8 µs | 1.03x |
 | `approximate_overlap_and_lines/overlap_heavy` | 387.0 µs | 371.1 µs | 1.04x |
 | `approximate_single_pattern/ascii_insensitive_logs/2000` | 15.3 µs | 15.3 µs | 1.00x |
-| `approximate_single_pattern/ascii_insensitive_logs/20000` | 62.9 µs | 66.5 µs | 0.95x |
+| `approximate_single_pattern/ascii_insensitive_logs/20000` | 62.9 µs | 66.5 µs | **0.95x** |
 | `approximate_single_pattern/sensitive_logs/2000` | 20.2 µs | 20.9 µs | 0.97x |
 | `approximate_single_pattern/sensitive_logs/20000` | 72.9 µs | 81.9 µs | **0.89x** |
 
@@ -171,52 +163,52 @@ All 141 [Criterion](https://github.com/bheisler/criterion.rs) benchmarks of the 
 
 | Benchmark | Before | After | Speedup |
 |---|---:|---:|---:|
-| `structured_json_find/path/1000` | 42.7 µs | 49.9 µs | **0.85x** |
-| `structured_json_find/path/10000` | 175.2 µs | 281.6 µs | **0.62x** |
-| `structured_json_find/path_value/1000` | 22.1 µs | 30.0 µs | **0.74x** |
-| `structured_json_find/path_value/10000` | 50.3 µs | 264.1 µs | **0.19x** |
-| `structured_json_find/value/1000` | 121.8 µs | 127.7 µs | 0.95x |
-| `structured_json_find/value/10000` | 274.7 µs | 450.6 µs | **0.61x** |
-| `structured_json_lines/find_lines/1000` | 37.8 µs | 40.0 µs | 0.95x |
-| `structured_json_lines/find_lines/10000` | 55.8 µs | 58.3 µs | 0.96x |
-| `structured_json_predicates/cross_field/1000` | 162.8 µs | 173.9 µs | **0.94x** |
-| `structured_json_predicates/cross_field/10000` | 502.4 µs | 592.9 µs | **0.85x** |
-| `structured_json_predicates/datetime/1000` | 189.7 µs | 201.4 µs | **0.94x** |
-| `structured_json_predicates/datetime/10000` | 678.1 µs | 754.2 µs | **0.90x** |
-| `structured_json_predicates/numeric/1000` | 178.7 µs | 186.5 µs | 0.96x |
-| `structured_json_predicates/numeric/10000` | 667.0 µs | 743.3 µs | **0.90x** |
-| `structured_path_limits/path_limit_1` | 46.2 µs | 260.9 µs | **0.18x** |
-| `structured_path_limits/path_unlimited_baseline` | 287.9 µs | 359.7 µs | **0.80x** |
-| `structured_path_limits/value_limit_1` | 46.9 µs | 265.1 µs | **0.18x** |
-| `structured_path_limits/value_unlimited_baseline` | 273.6 µs | 452.9 µs | **0.60x** |
-| `structured_toml_find/path/1000` | 6.74 µs | 6.26 µs | 1.08x |
-| `structured_toml_find/path/10000` | 6.64 µs | 6.61 µs | 1.00x |
-| `structured_toml_find/path_value/1000` | 363 ns | 369 ns | 0.98x |
-| `structured_toml_find/path_value/10000` | 363 ns | 366 ns | 0.99x |
-| `structured_toml_find/value/1000` | 149.0 µs | 161.7 µs | **0.92x** |
-| `structured_toml_find/value/10000` | 316.1 µs | 437.1 µs | **0.72x** |
-| `structured_toml_lines/find_lines/1000` | 542 ns | 546 ns | 0.99x |
-| `structured_toml_lines/find_lines/10000` | 541 ns | 540 ns | 1.00x |
-| `structured_toml_predicates/cross_field/1000` | 187.5 µs | 190.9 µs | 0.98x |
-| `structured_toml_predicates/cross_field/10000` | 480.9 µs | 482.8 µs | 1.00x |
-| `structured_toml_predicates/datetime/1000` | 230.6 µs | 232.7 µs | 0.99x |
-| `structured_toml_predicates/datetime/10000` | 647.1 µs | 648.2 µs | 1.00x |
-| `structured_toml_predicates/numeric/1000` | 221.2 µs | 224.0 µs | 0.99x |
-| `structured_toml_predicates/numeric/10000` | 644.3 µs | 651.0 µs | 0.99x |
-| `structured_yaml_find/path/1000` | 15.1 µs | 14.0 µs | 1.07x |
-| `structured_yaml_find/path/10000` | 102.2 µs | 38.1 µs | **2.68x** |
-| `structured_yaml_find/path_value/1000` | 5.50 µs | 3.07 µs | **1.79x** |
-| `structured_yaml_find/path_value/10000` | 38.4 µs | 45.8 µs | **0.84x** |
-| `structured_yaml_find/value/1000` | 117.9 µs | 122.1 µs | 0.97x |
-| `structured_yaml_find/value/10000` | 374.7 µs | 351.2 µs | 1.07x |
-| `structured_yaml_lines/find_lines/1000` | 5.64 µs | 3.30 µs | **1.71x** |
-| `structured_yaml_lines/find_lines/10000` | 40.6 µs | 27.7 µs | **1.47x** |
-| `structured_yaml_predicates/cross_field/1000` | 112.4 µs | 91.2 µs | **1.23x** |
-| `structured_yaml_predicates/cross_field/10000` | 408.7 µs | 190.6 µs | **2.14x** |
-| `structured_yaml_predicates/datetime/1000` | 191.5 µs | 186.6 µs | 1.03x |
-| `structured_yaml_predicates/datetime/10000` | 653.6 µs | 619.5 µs | 1.06x |
-| `structured_yaml_predicates/numeric/1000` | 183.2 µs | 179.9 µs | 1.02x |
-| `structured_yaml_predicates/numeric/10000` | 661.2 µs | 611.5 µs | 1.08x |
+| `structured_json_find/path/1000` | 42.1 µs | 44.3 µs | **0.95x** |
+| `structured_json_find/path/10000` | 174.4 µs | 180.3 µs | 0.97x |
+| `structured_json_find/path_value/1000` | 22.0 µs | 23.8 µs | **0.92x** |
+| `structured_json_find/path_value/10000` | 54.7 µs | 52.9 µs | 1.03x |
+| `structured_json_find/value/1000` | 123.1 µs | 124.5 µs | 0.99x |
+| `structured_json_find/value/10000` | 278.9 µs | 279.6 µs | 1.00x |
+| `structured_json_lines/find_lines/1000` | 37.3 µs | 42.0 µs | **0.89x** |
+| `structured_json_lines/find_lines/10000` | 53.1 µs | 61.9 µs | **0.86x** |
+| `structured_json_predicates/cross_field/1000` | 161.2 µs | 166.2 µs | 0.97x |
+| `structured_json_predicates/cross_field/10000` | 510.4 µs | 501.7 µs | 1.02x |
+| `structured_json_predicates/datetime/1000` | 187.8 µs | 192.8 µs | 0.97x |
+| `structured_json_predicates/datetime/10000` | 679.5 µs | 684.4 µs | 0.99x |
+| `structured_json_predicates/numeric/1000` | 177.1 µs | 178.1 µs | 0.99x |
+| `structured_json_predicates/numeric/10000` | 668.0 µs | 669.6 µs | 1.00x |
+| `structured_path_limits/path_limit_1` | 47.9 µs | 49.8 µs | 0.96x |
+| `structured_path_limits/path_unlimited_baseline` | 283.3 µs | 297.2 µs | 0.95x |
+| `structured_path_limits/value_limit_1` | 49.2 µs | 48.8 µs | 1.01x |
+| `structured_path_limits/value_unlimited_baseline` | 261.5 µs | 267.9 µs | 0.98x |
+| `structured_toml_find/path/1000` | 6.62 µs | 6.58 µs | 1.01x |
+| `structured_toml_find/path/10000` | 6.29 µs | 6.53 µs | 0.96x |
+| `structured_toml_find/path_value/1000` | 364 ns | 368 ns | 0.99x |
+| `structured_toml_find/path_value/10000` | 360 ns | 367 ns | 0.98x |
+| `structured_toml_find/value/1000` | 147.0 µs | 160.8 µs | **0.91x** |
+| `structured_toml_find/value/10000` | 313.5 µs | 424.9 µs | **0.74x** |
+| `structured_toml_lines/find_lines/1000` | 538 ns | 543 ns | 0.99x |
+| `structured_toml_lines/find_lines/10000` | 536 ns | 540 ns | 0.99x |
+| `structured_toml_predicates/cross_field/1000` | 190.2 µs | 187.8 µs | 1.01x |
+| `structured_toml_predicates/cross_field/10000` | 485.4 µs | 489.3 µs | 0.99x |
+| `structured_toml_predicates/datetime/1000` | 231.8 µs | 230.7 µs | 1.00x |
+| `structured_toml_predicates/datetime/10000` | 648.7 µs | 662.0 µs | 0.98x |
+| `structured_toml_predicates/numeric/1000` | 223.0 µs | 219.6 µs | 1.02x |
+| `structured_toml_predicates/numeric/10000` | 640.1 µs | 655.4 µs | 0.98x |
+| `structured_yaml_find/path/1000` | 16.0 µs | 14.0 µs | 1.14x |
+| `structured_yaml_find/path/10000` | 103.4 µs | 48.4 µs | **2.14x** |
+| `structured_yaml_find/path_value/1000` | 5.43 µs | 3.64 µs | **1.49x** |
+| `structured_yaml_find/path_value/10000` | 37.1 µs | 38.3 µs | 0.97x |
+| `structured_yaml_find/value/1000` | 119.0 µs | 112.5 µs | 1.06x |
+| `structured_yaml_find/value/10000` | 363.4 µs | 377.0 µs | 0.96x |
+| `structured_yaml_lines/find_lines/1000` | 5.29 µs | 3.67 µs | **1.44x** |
+| `structured_yaml_lines/find_lines/10000` | 39.7 µs | 38.5 µs | 1.03x |
+| `structured_yaml_predicates/cross_field/1000` | 112.7 µs | 94.8 µs | 1.19x |
+| `structured_yaml_predicates/cross_field/10000` | 386.6 µs | 298.1 µs | **1.30x** |
+| `structured_yaml_predicates/datetime/1000` | 190.5 µs | 187.7 µs | 1.02x |
+| `structured_yaml_predicates/datetime/10000` | 645.4 µs | 620.5 µs | 1.04x |
+| `structured_yaml_predicates/numeric/1000` | 180.2 µs | 177.7 µs | 1.01x |
+| `structured_yaml_predicates/numeric/10000` | 650.1 µs | 611.5 µs | 1.06x |
 
 </details>
 
@@ -225,13 +217,13 @@ All 141 [Criterion](https://github.com/bheisler/criterion.rs) benchmarks of the 
 
 | Benchmark | Before | After | Speedup |
 |---|---:|---:|---:|
-| `generalization/json_nested_keys/predicate` | 356.3 µs | 387.3 µs | **0.92x** |
-| `generalization/json_nested_keys/value` | 295.5 µs | 325.3 µs | **0.91x** |
-| `generalization/json_string_heavy/path_value_miss` | 147.0 µs | 209.1 µs | **0.70x** |
-| `generalization/json_string_heavy/predicate` | 309.2 µs | 364.9 µs | **0.85x** |
-| `generalization/json_string_heavy/value` | 367.1 µs | 489.1 µs | **0.75x** |
-| `generalization/yaml_sections/predicate` | 395.7 µs | 382.2 µs | 1.04x |
-| `generalization/yaml_sections/value` | 336.3 µs | 375.6 µs | **0.90x** |
+| `generalization/json_nested_keys/predicate` | 357.1 µs | 367.9 µs | 0.97x |
+| `generalization/json_nested_keys/value` | 300.6 µs | 304.5 µs | 0.99x |
+| `generalization/json_string_heavy/path_value_miss` | 147.0 µs | 178.2 µs | **0.82x** |
+| `generalization/json_string_heavy/predicate` | 311.2 µs | 335.0 µs | **0.93x** |
+| `generalization/json_string_heavy/value` | 362.3 µs | 446.2 µs | **0.81x** |
+| `generalization/yaml_sections/predicate` | 392.7 µs | 376.3 µs | 1.04x |
+| `generalization/yaml_sections/value` | 328.7 µs | 377.4 µs | **0.87x** |
 
 </details>
 
@@ -284,10 +276,10 @@ All 141 [Criterion](https://github.com/bheisler/criterion.rs) benchmarks of the 
 | `approach_comparison_single_thread_in_memory/byteseek/multi_ascii_insensitive/120000` | 817.2 µs | 868.7 µs | **0.94x** |
 | `approach_comparison_single_thread_in_memory/byteseek/multi_sensitive/20000` | 106.8 µs | 114.1 µs | **0.94x** |
 | `approach_comparison_single_thread_in_memory/byteseek/multi_sensitive/120000` | 620.8 µs | 662.8 µs | **0.94x** |
-| `approach_comparison_single_thread_in_memory/byteseek/single_ascii_insensitive/20000` | 51.2 µs | 54.0 µs | 0.95x |
+| `approach_comparison_single_thread_in_memory/byteseek/single_ascii_insensitive/20000` | 51.2 µs | 54.0 µs | **0.95x** |
 | `approach_comparison_single_thread_in_memory/byteseek/single_ascii_insensitive/120000` | 307.9 µs | 326.0 µs | **0.94x** |
 | `approach_comparison_single_thread_in_memory/byteseek/single_sensitive/20000` | 35.8 µs | 37.5 µs | 0.95x |
-| `approach_comparison_single_thread_in_memory/byteseek/single_sensitive/120000` | 229.2 µs | 241.8 µs | 0.95x |
+| `approach_comparison_single_thread_in_memory/byteseek/single_sensitive/120000` | 229.2 µs | 241.8 µs | **0.95x** |
 | `approach_comparison_single_thread_in_memory/grep_regex/multi_ascii_insensitive/20000` | 1.13 ms | 1.16 ms | 0.98x |
 | `approach_comparison_single_thread_in_memory/grep_regex/multi_ascii_insensitive/120000` | 6.96 ms | 7.05 ms | 0.99x |
 | `approach_comparison_single_thread_in_memory/grep_regex/multi_sensitive/20000` | 391.1 µs | 381.7 µs | 1.02x |
@@ -456,7 +448,7 @@ The same search by both tools. "vs. ripgrep" is ripgrep's time by byteseek's in 
 
 ### Sherlock Holmes
 
-Counting lines in two files of 2.4 MB each, both given on the command line. Medians of 32 alternating pairs of runs.
+Counting lines in two files of 2.4 MB each, both given on the command line. Medians of 32 alternating pairs of runs. Most times after are 0.3 to 0.8 ms longer, and so are most of ripgrep, which did not change: alternating runs of both versions on one of the files took the same time.
 
 | Search | byteseek before | After | ripgrep | vs. ripgrep before | After |
 |---|---:|---:|---:|---:|---:|
@@ -492,45 +484,45 @@ Median over the searches of each group.
 
 | Task | Python | byteseek before | After | Python time | vs. Python |
 |---|---|---:|---:|---:|---:|
-| `single_pattern/sensitive_logs/2000` | re | 27.1 µs | 25.8 µs | 46.7 µs | 1.81x |
-| `single_pattern/ascii_insensitive_logs/2000` | re | 26.9 µs | 24.4 µs | 135.1 µs | 5.53x |
-| `single_pattern/sensitive_logs/20000` | re | 338.6 µs | 340.5 µs | 550.0 µs | 1.62x |
-| `single_pattern/ascii_insensitive_logs/20000` | re | 323.8 µs | 311.7 µs | 1.34 ms | 4.30x |
-| `multi_pattern/source_code_tokens` | re | 1.87 ms | 1.82 ms | 26.7 ms | 14.6x |
-| `multi_pattern/source_code_tokens` | pyahocorasick | 1.87 ms | 1.82 ms | 4.20 ms | 2.30x |
-| `dna_like/single_pattern/250000` | re | 14.2 µs | 13.4 µs | 361.6 µs | 26.9x |
-| `dna_like/multi_pattern/250000` | re | 401.0 µs | 383.0 µs | 7.55 ms | 19.7x |
-| `dna_like/multi_pattern/250000` | pyahocorasick | 401.0 µs | 383.0 µs | 2.20 ms | 5.76x |
-| `dna_like/single_pattern/1000000` | re | 54.9 µs | 57.5 µs | 2.01 ms | 35.0x |
-| `dna_like/multi_pattern/1000000` | re | 1.66 ms | 1.58 ms | 30.9 ms | 19.6x |
-| `dna_like/multi_pattern/1000000` | pyahocorasick | 1.66 ms | 1.58 ms | 8.83 ms | 5.60x |
-| `overlap_and_lines/overlap_heavy` | re | 21.1 ms | 18.4 ms | 27.3 ms | 1.48x |
-| `overlap_and_lines/overlap_heavy` | pyahocorasick | 21.1 ms | 18.4 ms | 17.7 ms | 0.96x |
-| `overlap_and_lines/line_auto_dispatch` | re | 29.6 ms | 26.4 ms | 185.8 ms | 7.03x |
-| `overlap_and_lines/line_auto_dispatch` | pyahocorasick | 29.6 ms | 26.4 ms | 62.0 ms | 2.34x |
-| `overlap_and_lines/line_parallel_workflow/1_workers` | re, thread pool | 30.8 ms | 28.5 ms | 187.7 ms | 6.59x |
-| `overlap_and_lines/line_parallel_workflow/1_workers` | pyahocorasick, thread pool | 30.8 ms | 28.5 ms | 67.7 ms | 2.38x |
-| `json/path_lookup/20000_events` | json | 945.6 µs | 947.0 µs | 9.72 ms | 10.3x |
-| `json/path_lookup/20000_events` | orjson | 945.6 µs | 947.0 µs | 6.03 ms | 6.36x |
-| `json/predicate/20000_events` | json | 3.19 ms | 3.10 ms | 10.4 ms | 3.35x |
-| `json/predicate/20000_events` | orjson | 3.19 ms | 3.10 ms | 6.64 ms | 2.14x |
-| `json/text_search/20000_events` | json | 1.33 ms | 1.29 ms | 26.3 ms | 20.5x |
-| `json/text_search/20000_events` | orjson | 1.33 ms | 1.29 ms | 22.7 ms | 17.7x |
-| `json/text_search_every_event/20000_events` | json | 6.99 ms | 6.48 ms | 39.2 ms | 6.05x |
-| `json/text_search_every_event/20000_events` | orjson | 6.99 ms | 6.48 ms | 35.7 ms | 5.50x |
-| `jsonl/predicate/100000_records` | json | 7.56 ms | 7.89 ms | 58.9 ms | 7.47x |
-| `jsonl/predicate/100000_records` | orjson | 7.56 ms | 7.89 ms | 22.7 ms | 2.88x |
-| `yaml/predicate/2000_documents` | pyyaml SafeLoader | 8.70 ms | 2.10 ms | 472.6 ms | 224.6x |
-| `yaml/predicate/2000_documents` | pyyaml CSafeLoader | 8.70 ms | 2.10 ms | 56.6 ms | 26.9x |
-| `yaml/text_search/2000_documents` | pyyaml SafeLoader | 8.81 ms | 2.20 ms | 485.7 ms | 220.6x |
-| `yaml/text_search/2000_documents` | pyyaml CSafeLoader | 8.81 ms | 2.20 ms | 60.8 ms | 27.6x |
-| `toml/path_lookup/3000_packages` | tomllib | 32.2 µs | 31.0 µs | 35.1 ms | 1131.3x |
-| `toml/path_lookup/3000_packages` | rtoml | 32.2 µs | 31.0 µs | 2.97 ms | 95.9x |
-| `toml/text_search/3000_packages` | tomllib | 899.9 µs | 890.8 µs | 37.1 ms | 41.6x |
-| `toml/text_search/3000_packages` | rtoml | 899.9 µs | 890.8 µs | 4.94 ms | 5.54x |
-| `directory/text_search/200_files` | os.walk + re | 4.12 ms | 4.37 ms | 6.92 ms | 1.58x |
-| `directory/json_predicate/200_files` | os.walk + json | 10.4 ms | 10.4 ms | 24.0 ms | 2.32x |
-| `directory/json_predicate/200_files` | os.walk + orjson | 10.4 ms | 10.4 ms | 15.3 ms | 1.47x |
+| `single_pattern/sensitive_logs/2000` | re | 27.6 µs | 28.5 µs | 49.7 µs | 1.75x |
+| `single_pattern/ascii_insensitive_logs/2000` | re | 26.6 µs | 27.0 µs | 136.2 µs | 5.05x |
+| `single_pattern/sensitive_logs/20000` | re | 341.7 µs | 353.5 µs | 566.8 µs | 1.60x |
+| `single_pattern/ascii_insensitive_logs/20000` | re | 330.6 µs | 359.8 µs | 1.46 ms | 4.07x |
+| `multi_pattern/source_code_tokens` | re | 1.90 ms | 1.97 ms | 26.5 ms | 13.5x |
+| `multi_pattern/source_code_tokens` | pyahocorasick | 1.90 ms | 1.97 ms | 4.33 ms | 2.20x |
+| `dna_like/single_pattern/250000` | re | 13.6 µs | 14.1 µs | 411.2 µs | 29.1x |
+| `dna_like/multi_pattern/250000` | re | 403.8 µs | 434.9 µs | 7.78 ms | 17.9x |
+| `dna_like/multi_pattern/250000` | pyahocorasick | 403.8 µs | 434.9 µs | 2.36 ms | 5.42x |
+| `dna_like/single_pattern/1000000` | re | 56.1 µs | 58.4 µs | 2.03 ms | 34.7x |
+| `dna_like/multi_pattern/1000000` | re | 1.68 ms | 1.72 ms | 31.3 ms | 18.2x |
+| `dna_like/multi_pattern/1000000` | pyahocorasick | 1.68 ms | 1.72 ms | 9.54 ms | 5.54x |
+| `overlap_and_lines/overlap_heavy` | re | 21.5 ms | 20.9 ms | 27.8 ms | 1.33x |
+| `overlap_and_lines/overlap_heavy` | pyahocorasick | 21.5 ms | 20.9 ms | 18.1 ms | 0.87x |
+| `overlap_and_lines/line_auto_dispatch` | re | 37.0 ms | 30.3 ms | 194.6 ms | 6.43x |
+| `overlap_and_lines/line_auto_dispatch` | pyahocorasick | 37.0 ms | 30.3 ms | 70.6 ms | 2.33x |
+| `overlap_and_lines/line_parallel_workflow/1_workers` | re, thread pool | 36.7 ms | 37.9 ms | 200.3 ms | 5.29x |
+| `overlap_and_lines/line_parallel_workflow/1_workers` | pyahocorasick, thread pool | 36.7 ms | 37.9 ms | 79.7 ms | 2.11x |
+| `json/path_lookup/20000_events` | json | 954.9 µs | 1.02 ms | 11.5 ms | 11.3x |
+| `json/path_lookup/20000_events` | orjson | 954.9 µs | 1.02 ms | 7.44 ms | 7.32x |
+| `json/predicate/20000_events` | json | 3.21 ms | 3.28 ms | 12.6 ms | 3.82x |
+| `json/predicate/20000_events` | orjson | 3.21 ms | 3.28 ms | 8.57 ms | 2.61x |
+| `json/text_search/20000_events` | json | 1.33 ms | 1.40 ms | 29.0 ms | 20.8x |
+| `json/text_search/20000_events` | orjson | 1.33 ms | 1.40 ms | 25.1 ms | 18.0x |
+| `json/text_search_every_event/20000_events` | json | 7.13 ms | 7.67 ms | 45.4 ms | 5.92x |
+| `json/text_search_every_event/20000_events` | orjson | 7.13 ms | 7.67 ms | 41.4 ms | 5.40x |
+| `jsonl/predicate/100000_records` | json | 7.56 ms | 8.14 ms | 60.1 ms | 7.38x |
+| `jsonl/predicate/100000_records` | orjson | 7.56 ms | 8.14 ms | 24.5 ms | 3.01x |
+| `yaml/predicate/2000_documents` | pyyaml SafeLoader | 8.76 ms | 2.20 ms | 492.2 ms | 224.1x |
+| `yaml/predicate/2000_documents` | pyyaml CSafeLoader | 8.76 ms | 2.20 ms | 58.5 ms | 26.6x |
+| `yaml/text_search/2000_documents` | pyyaml SafeLoader | 8.82 ms | 2.31 ms | 504.1 ms | 218.4x |
+| `yaml/text_search/2000_documents` | pyyaml CSafeLoader | 8.82 ms | 2.31 ms | 63.0 ms | 27.3x |
+| `toml/path_lookup/3000_packages` | tomllib | 27.0 µs | 34.8 µs | 35.3 ms | 1016.5x |
+| `toml/path_lookup/3000_packages` | rtoml | 27.0 µs | 34.8 µs | 3.18 ms | 91.5x |
+| `toml/text_search/3000_packages` | tomllib | 899.1 µs | 920.0 µs | 37.5 ms | 40.7x |
+| `toml/text_search/3000_packages` | rtoml | 899.1 µs | 920.0 µs | 5.13 ms | 5.58x |
+| `directory/text_search/200_files` | os.walk + re | 4.46 ms | 4.44 ms | 7.24 ms | 1.63x |
+| `directory/json_predicate/200_files` | os.walk + json | 10.6 ms | 11.0 ms | 25.2 ms | 2.29x |
+| `directory/json_predicate/200_files` | os.walk + orjson | 10.6 ms | 11.0 ms | 16.0 ms | 1.46x |
 
 ## Not Measured
 

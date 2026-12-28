@@ -203,6 +203,16 @@ fn pack_flags(flags: &[u8; BLOCK_LEN]) -> u64 {
         })
 }
 
+/// [`pack_flags`] for flags that most blocks have none of.
+#[inline(always)]
+fn pack_rare_flags(flags: &[u8; BLOCK_LEN]) -> u64 {
+    let chunks = flags.as_chunks::<8>().0.iter();
+    if chunks.fold(0, |any, chunk| any | u64::from_ne_bytes(*chunk)) == 0 {
+        return 0;
+    }
+    pack_flags(flags)
+}
+
 /// Returns the bytes that follow an odd backslash run, carrying `escaped` across blocks.
 ///
 /// This is simdjson's trick: adding the odd-position run starts to the backslash mask carries
@@ -292,6 +302,8 @@ struct Nesting {
     flips: bool,
     /// Whether a `u` or a `/` follows a backslash.
     escapes_text: bool,
+    /// Whether the run holds a line feed.
+    breaks_line: bool,
 }
 
 impl Nesting {
@@ -301,6 +313,7 @@ impl Nesting {
         lowest: [i64::MAX; 2],
         flips: false,
         escapes_text: false,
+        breaks_line: false,
     };
     /// The start of the first run, outside strings. Depths are only looked at below 1, which is
     /// where the first value ends.
@@ -311,8 +324,18 @@ impl Nesting {
 
     /// Goes on with the brackets of `bytes`, whose first byte is `escaped` by one before them.
     /// Only the first of `STATES` is counted for: a second is that `self` ended in a string.
+    // Inlined into its callers, the loop compiles to code that is a third slower.
+    #[inline(never)]
     fn read<const STATES: usize>(self, bytes: &[u8], mut escaped: bool) -> Self {
-        let mut nesting = self;
+        let Self {
+            mut changes,
+            mut lowest,
+            mut escapes_text,
+            ..
+        } = self;
+        let mut line_feeds = 0;
+        // All ones if a block starts inside a string.
+        let mut carried = if self.flips { u64::MAX } else { 0 };
         let (blocks, rest) = bytes.as_chunks::<BLOCK_LEN>();
         let mut last = [b' '; BLOCK_LEN];
         last[..rest.len()].copy_from_slice(rest);
@@ -327,32 +350,42 @@ impl Nesting {
                 // `[` and `{` differ in one bit, as `]` and `}` do.
                 open_flags[index] = u8::from(byte | 0x20 == b'{');
                 close_flags[index] = u8::from(byte | 0x20 == b'}');
+                line_feeds |= u8::from(byte == b'\n');
             }
             let mut quotes = pack_flags(&quote_flags);
-            let backslashes = pack_flags(&backslash_flags);
+            let backslashes = pack_rare_flags(&backslash_flags);
             if backslashes != 0 || escaped {
-                let is_text = |byte: u8| matches!(byte, b'u' | b'/');
-                let pairs = block.iter().zip(&block[1..]);
-                nesting.escapes_text |= (escaped && is_text(block[0]))
-                    | pairs.fold(false, |any, (&before, &byte)| {
-                        any | ((before == b'\\') & is_text(byte))
-                    });
-                quotes &= !escaped_bytes(backslashes, &mut escaped);
-            }
-            let inside = prefix_xor(quotes) ^ if nesting.flips { u64::MAX } else { 0 };
-            let (opens, closes) = (pack_flags(&open_flags), pack_flags(&close_flags));
-            for (state, counted) in [!inside, inside].into_iter().take(STATES).enumerate() {
-                let (opens, closes) = (opens & counted, closes & counted);
-                let (depth, closed) = (nesting.changes[state], i64::from(closes.count_ones()));
-                if depth - closed < nesting.lowest[state] {
-                    let lowest = lowest_depth(depth, opens, closes);
-                    nesting.lowest[state] = nesting.lowest[state].min(lowest);
+                let after_escapes = escaped_bytes(backslashes, &mut escaped);
+                quotes &= !after_escapes;
+                if !escapes_text {
+                    let text_flags = block.map(|byte| u8::from(matches!(byte, b'u' | b'/')));
+                    escapes_text = pack_flags(&text_flags) & after_escapes != 0;
                 }
-                nesting.changes[state] = depth + i64::from(opens.count_ones()) - closed;
             }
-            nesting.flips ^= quotes.count_ones() % 2 == 1;
+            let inside = prefix_xor(quotes) ^ carried;
+            carried = if inside >> (BLOCK_LEN - 1) == 1 {
+                u64::MAX
+            } else {
+                0
+            };
+            let (opens, closes) = (pack_flags(&open_flags), pack_flags(&close_flags));
+            for state in 0..STATES {
+                let counted = [!inside, inside][state];
+                let (opens, closes) = (opens & counted, closes & counted);
+                let (depth, closed) = (changes[state], i64::from(closes.count_ones()));
+                if depth - closed < lowest[state] {
+                    lowest[state] = lowest[state].min(lowest_depth(depth, opens, closes));
+                }
+                changes[state] = depth + i64::from(opens.count_ones()) - closed;
+            }
         }
-        nesting
+        Self {
+            changes,
+            lowest,
+            flips: carried != 0,
+            escapes_text,
+            breaks_line: self.breaks_line || line_feeds != 0,
+        }
     }
 }
 
@@ -367,9 +400,7 @@ impl Nesting {
 pub(super) fn balanced_escapes(bytes: &[u8]) -> Option<bool> {
     const CHUNK_LEN: usize = profiles::PARALLEL_PASS_CHUNK;
 
-    if is_torn(bytes) {
-        return None;
-    }
+    let value = bytes;
     let (_, bytes) = bytes.split_last()?;
     let chunk_at = |chunk: usize| {
         let start = chunk * CHUNK_LEN;
@@ -386,14 +417,18 @@ pub(super) fn balanced_escapes(bytes: &[u8]) -> Option<bool> {
             let (bytes, escaped) = chunk_at(chunk);
             nesting.read::<1>(bytes, escaped)
         });
-        let is_one = whole.changes[0] == 1 && whole.lowest[0] == 1 && !whole.flips;
+        let is_one = whole.changes[0] == 1
+            && whole.lowest[0] == 1
+            && !whole.flips
+            && !(whole.breaks_line && is_torn(value));
         return is_one.then_some(whole.escapes_text);
     }
     let chunks = map_chunks(chunk_count, |chunk| {
         let (bytes, escaped) = chunk_at(chunk);
         Nesting::UNKNOWN.read::<2>(bytes, escaped)
     });
-    let (mut depth, mut in_string, mut escapes_text) = (0_i64, false, false);
+    let (mut depth, mut in_string) = (0_i64, false);
+    let (mut escapes_text, mut breaks_line) = (false, false);
     for chunk in chunks {
         let state = usize::from(in_string);
         if depth.saturating_add(chunk.lowest[state]) < 1 {
@@ -402,8 +437,10 @@ pub(super) fn balanced_escapes(bytes: &[u8]) -> Option<bool> {
         depth += chunk.changes[state];
         in_string ^= chunk.flips;
         escapes_text |= chunk.escapes_text;
+        breaks_line |= chunk.breaks_line;
     }
-    (depth == 1 && !in_string).then_some(escapes_text)
+    let is_one = depth == 1 && !in_string && !(breaks_line && is_torn(value));
+    is_one.then_some(escapes_text)
 }
 
 impl ContainerScan {
@@ -421,16 +458,7 @@ impl ContainerScan {
             backslash_flags[index] = u8::from(byte == b'\\');
             bracket_flags[index] = u8::from(byte == self.open) | u8::from(byte == self.close);
         }
-        let any_backslash = backslash_flags
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .fold(0, |any, chunk| any | u64::from_ne_bytes(*chunk));
-        let backslashes = if any_backslash == 0 {
-            0
-        } else {
-            pack_flags(&backslash_flags)
-        };
+        let backslashes = pack_rare_flags(&backslash_flags);
         let mut escaped = self.escaped;
         let mut quotes = pack_flags(&quote_flags);
         if backslashes != 0 || escaped {

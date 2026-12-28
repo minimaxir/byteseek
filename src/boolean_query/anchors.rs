@@ -8,11 +8,11 @@ use regex_automata::util::pool::{Pool, PoolGuard};
 use regex_automata::util::syntax;
 use smallvec::SmallVec;
 
-use super::BooleanQueryEngine;
 use super::expression::Formula;
 use super::program::Tally;
+use super::{BooleanQueryEngine, MAX_LITERAL_TERMS};
 use crate::regex::{New, caches};
-use crate::{CaseMode, Match, SearchConfig};
+use crate::{CaseMode, Match, SearchConfig, Searcher};
 
 /// Most terms looked for at once by a literal search. Larger sets are common enough in text,
 /// and slow enough to look for, that one pass over all terms is faster.
@@ -50,6 +50,8 @@ pub(super) struct Anchor {
     terms: Vec<usize>,
     /// Finds the lines with any of several terms.
     matcher: OnceLock<AnchorMatcher>,
+    /// Finds the lines with any of a few terms in blocks.
+    literals: OnceLock<Box<Searcher>>,
 }
 
 impl Anchor {
@@ -59,11 +61,11 @@ impl Anchor {
         self.terms.len() == 1 && config.case_mode() == CaseMode::Sensitive
     }
 
-    /// Whether the anchor is one term whose occurrences in `text` are found in blocks, and
+    /// Whether the anchor is a few terms whose occurrences in `text` are found in blocks, and
     /// `text` has lines short enough for that not to pass over much of one it settled.
     #[inline]
     fn is_block_scanned(&self, text: &[u8], config: SearchConfig) -> bool {
-        self.terms.len() == 1
+        self.terms.len() <= MAX_LITERAL_TERMS
             && !config.whole_word()
             && !config.overlapping()
             && (text.get(..MIN_WINDOWED_LEN)).is_some_and(|start| memchr(b'\n', start).is_some())
@@ -85,7 +87,7 @@ pub(super) type AnchorCache<'e> = PoolGuard<'e, Cache, New<Cache>>;
 pub(crate) enum BooleanLinePlan {
     /// Look for this anchor, and evaluate the lines with it.
     Anchor(usize),
-    /// Do so too, but search windows of whole lines for the only term of the anchor.
+    /// Do so too, but search windows of whole lines for the few terms of the anchor.
     AnchorWindows(usize),
     /// Search windows of whole lines for all of a few terms, literally.
     Windows,
@@ -120,6 +122,7 @@ pub(super) fn anchors(formulas: &[Formula], outcome: bool, terms: &[Vec<u8>]) ->
         .map(|terms| Anchor {
             terms,
             matcher: OnceLock::new(),
+            literals: OnceLock::new(),
         })
         .collect()
 }
@@ -308,23 +311,53 @@ impl BooleanQueryEngine {
         }
     }
 
-    /// Replaces `terms` with every occurrence of the only term of `anchor` in `range` of
-    /// `haystack`, which holds whole lines, by where they start.
+    /// Replaces `found` with where terms of `anchor`, which has only a few, are in `range` of
+    /// `haystack`, which holds whole lines: at least one on each line with any.
     pub(super) fn collect_anchor(
         &self,
         anchor: usize,
         haystack: &[u8],
         range: Range<usize>,
         config: SearchConfig,
-        terms: &mut Vec<Match>,
+        found: &mut Vec<Match>,
     ) {
-        let term = self.anchors[anchor].terms[0];
-        *terms = (self.checker(term)).search(&haystack[range.clone()], config, usize::MAX);
-        for found in terms {
-            found.start += range.start;
-            found.end += range.start;
-            found.pattern_index = term;
+        let anchor = &self.anchors[anchor];
+        let text = &haystack[range.clone()];
+        if let [term] = anchor.terms[..] {
+            *found = self.checker(term).search(text, config, usize::MAX);
+            for found in found {
+                found.start += range.start;
+                found.end += range.start;
+            }
+            return;
         }
+        found.clear();
+        let literals = anchor.literals.get_or_init(|| {
+            let terms = anchor.terms.iter().map(|&term| self.terms[term].clone());
+            let config = SearchConfig::builder().case_mode(self.case_mode).build();
+            let searcher = Searcher::from_bytes(terms.collect(), config);
+            Box::new(searcher.expect("a few short literals always compile"))
+        });
+        literals.line_counter(text).visit_all(text, &mut |at| {
+            found.push(Match {
+                start: range.start + at,
+                end: range.start + at,
+                pattern_index: 0,
+            });
+        });
+    }
+
+    /// The term of `anchor` that `text`, from where one was found on, starts with; `None` if it
+    /// was found by another byte than its first.
+    #[inline]
+    pub(super) fn anchor_term_at(&self, anchor: usize, text: &[u8]) -> Option<usize> {
+        (self.anchors[anchor].terms.iter().copied()).find(|&term| {
+            let term = &self.terms[term];
+            (text.get(..term.len())).is_some_and(|start| match self.case_mode {
+                CaseMode::Sensitive => start == term,
+                CaseMode::AsciiInsensitive => start.eq_ignore_ascii_case(term),
+            })
+        })
     }
 
     /// Whether the terms of `line`, of which `found` is known to be there, change its outcome
@@ -340,9 +373,16 @@ impl BooleanQueryEngine {
         if self.terms.len() > MAX_ANCHOR_TERMS {
             return self.scan_for_changed_line(line, 0, config, tally).is_some();
         }
-        let mut is_present =
-            |term| found == Some(term) || self.checker(term).contains_line_term(line, config);
-        let holds = (self.formulas.iter()).any(|formula| formula.holds(&mut is_present));
+        let mut is_present = |term| self.checker(term).contains_line_term(line, config);
+        let formulas = match found {
+            Some(term) => self.formulas_given[term].get_or_init(|| {
+                let lengths = self.terms.iter().map(Vec::len).collect::<Vec<_>>();
+                let given = |formula: &Formula| formula.given(term, &lengths);
+                self.formulas.iter().map(given).collect()
+            }),
+            None => &self.formulas,
+        };
+        let holds = (formulas.iter()).any(|formula| formula.holds(&mut is_present));
         holds != self.program.holds_without_terms()
     }
 

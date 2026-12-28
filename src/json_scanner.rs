@@ -32,6 +32,10 @@ pub(crate) use tests::json_value_stream;
 /// parse than to look through for a line break.
 pub(crate) const STREAM_PROBE_LEN: usize = 4 * 1024 * 1024;
 
+/// [`STREAM_PROBE_LEN`] for a document whose brackets are read next, which tells a stream from
+/// one document too, and in less time than one thread takes to look through long lines.
+pub(crate) const SHORT_STREAM_PROBE_LEN: usize = 4 * 1024;
+
 /// Where the values of a stream of JSON values, such as JSON Lines, lie.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct JsonStream {
@@ -42,14 +46,14 @@ pub(crate) struct JsonStream {
 }
 
 /// Returns the extent of a stream of JSON values, such as JSON Lines, or `None` for a single
-/// document. A stream is recognized when its first or last line, found within
-/// [`STREAM_PROBE_LEN`] bytes of its end of the document, holds a whole value with more
-/// beside it, which no single document does. Others, such as the indented values that `jq`
-/// writes, turn out to be one when they are searched as a document: see [`json_stream_of`].
-pub(crate) fn json_stream_extent(bytes: &[u8]) -> Option<JsonStream> {
+/// document. A stream is recognized when its first or last line, found within `probe_len` bytes
+/// of its end of the document, holds a whole value with more beside it, which no single
+/// document does. Others, such as the indented values that `jq` writes, turn out to be one when
+/// they are searched as a document: see [`json_stream_of`].
+pub(crate) fn json_stream_extent(bytes: &[u8], probe_len: usize) -> Option<JsonStream> {
     let end = content_end(bytes)?;
     let content = &bytes[..end];
-    if !first_line_holds_value(content) && !last_line_holds_value(content) {
+    if !first_line_holds_value(content, probe_len) && !last_line_holds_value(content, probe_len) {
         return None;
     }
     json_stream_of(content)
@@ -69,21 +73,21 @@ fn content_end(bytes: &[u8]) -> Option<usize> {
 }
 
 /// Whether the first line of a document that starts with `head` holds a whole value and ends
-/// within the [`STREAM_PROBE_LEN`] bytes that [`json_stream_extent`] reads.
-pub(crate) fn first_line_holds_value(head: &[u8]) -> bool {
+/// within `probe_len` bytes.
+pub(crate) fn first_line_holds_value(head: &[u8], probe_len: usize) -> bool {
     let start = skip_ws(head, 0);
-    let probe = &head[start..head.len().min(start + STREAM_PROBE_LEN)];
+    let probe = &head[start..head.len().min(start + probe_len)];
     memchr(b'\n', probe)
         .is_some_and(|line_len| value_end_within(head, start, start + line_len).is_some())
 }
 
 /// Whether the last line of a document that ends with `tail` holds a whole value and starts
-/// within the [`STREAM_PROBE_LEN`] bytes that [`json_stream_extent`] reads.
-pub(crate) fn last_line_holds_value(tail: &[u8]) -> bool {
+/// within `probe_len` bytes of its end.
+pub(crate) fn last_line_holds_value(tail: &[u8], probe_len: usize) -> bool {
     let Some(end) = content_end(tail) else {
         return false;
     };
-    let probe_start = end.saturating_sub(STREAM_PROBE_LEN);
+    let probe_start = end.saturating_sub(probe_len);
     memrchr(b'\n', &tail[probe_start..end]).is_some_and(|line_feed| {
         let line_start = skip_ws(tail, probe_start + line_feed + 1);
         value_end_within(tail, line_start, end).is_some()
@@ -447,13 +451,13 @@ fn unescape_json_string(inner: &[u8]) -> String {
     // Built as bytes so the text between escapes is copied without decoding.
     let mut result = Vec::with_capacity(inner.len());
     let mut i = 0;
-    while i < inner.len() {
-        if inner[i] != b'\\' || i + 1 == inner.len() {
-            result.push(inner[i]);
-            i += 1;
-            continue;
-        }
-        match inner[i + 1] {
+    while let Some(run) = memchr(b'\\', &inner[i..]) {
+        result.extend_from_slice(&inner[i..i + run]);
+        i += run;
+        let Some(&escape) = inner.get(i + 1) else {
+            break;
+        };
+        match escape {
             escaped @ (b'"' | b'\\' | b'/') => result.push(escaped),
             b'n' => result.push(b'\n'),
             b'r' => result.push(b'\r'),
@@ -481,6 +485,7 @@ fn unescape_json_string(inner: &[u8]) -> String {
         }
         i += 2;
     }
+    result.extend_from_slice(&inner[i..]);
     // Valid UTF-8 input stays valid; anything else is replaced lossily.
     String::from_utf8(result)
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())

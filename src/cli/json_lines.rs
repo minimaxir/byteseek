@@ -489,8 +489,8 @@ impl FileSearcher<'_> {
             ends: true,
         };
         if !search.skips
-            && !first_line_holds_value(&head)
-            && !last_line_holds_value(&read_end(true)?)
+            && !first_line_holds_value(&head, STREAM_PROBE_LEN)
+            && !last_line_holds_value(&read_end(true)?, STREAM_PROBE_LEN)
         {
             return None;
         }
@@ -541,7 +541,7 @@ impl FileSearcher<'_> {
             let lines = &bytes[searched..end];
             if searcher.is_none() && !ended {
                 skips = has_json_lines(&lossy_text(lines));
-                if skips || first_line_holds_value(lines) {
+                if skips || first_line_holds_value(lines, STREAM_PROBE_LEN) {
                     searcher = self.json_searcher(source.name, lines);
                 } else if count_lines(lines) < TELLING_LINES {
                     continue;

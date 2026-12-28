@@ -17,8 +17,8 @@ use self::yaml_parser::parse_yaml_document;
 use self::yaml_stream::{YamlStream, read_with_libyaml};
 use crate::exact::{MultiPatternEngine, SinglePatternEngine};
 use crate::json_scanner::{
-    HitPath, JsonPathBatch, ParsedPathQuery, PathSegment, has_wildcard, json_stream_extent,
-    json_stream_of, parse_path_pattern, whole_json_escapes,
+    HitPath, JsonPathBatch, ParsedPathQuery, PathSegment, SHORT_STREAM_PROBE_LEN, STREAM_PROBE_LEN,
+    has_wildcard, json_stream_extent, json_stream_of, parse_path_pattern, whole_json_escapes,
 };
 use crate::occurrences::Needle;
 use crate::structured_predicate::{
@@ -410,7 +410,14 @@ impl StructuredEngine {
     ) -> Result<Vec<StructuredMatch<'a>>, SearchError> {
         let mode = config.structured_mode().unwrap_or(StructuredMode::Json);
         if mode == StructuredMode::Json
-            && let Some(extent) = json_stream_extent(haystack.as_bytes())
+            && let Some(extent) = json_stream_extent(
+                haystack.as_bytes(),
+                if self.has_scan(config) {
+                    SHORT_STREAM_PROBE_LEN
+                } else {
+                    STREAM_PROBE_LEN
+                },
+            )
         {
             return self.search_json_stream::<P>(haystack, extent, config, limit);
         }
@@ -443,13 +450,8 @@ impl StructuredEngine {
                 None
             }
         };
-        let has_scan = if self.compiled_predicates.is_empty() {
-            self.fast_query_kind().is_some()
-        } else {
-            self.can_use_fast_predicates(config)
-        };
         // The scanners assume valid JSON; one cut short, say, is the parser's to report.
-        let scans = has_scan
+        let scans = self.has_scan(config)
             && match mode {
                 StructuredMode::Json => match whole_json_escapes(haystack.as_bytes()) {
                     Some(escapes) => !self.escapes_hide_value(haystack, escapes, config),
@@ -495,6 +497,15 @@ impl StructuredEngine {
             collector.visit_toml(document.table().as_item())?;
         }
         Ok(collector.finish(limit))
+    }
+
+    /// Whether a byte scanner can run the search, on a document that is complete.
+    fn has_scan(&self, config: SearchConfig) -> bool {
+        if self.compiled_predicates.is_empty() {
+            self.fast_query_kind().is_some()
+        } else {
+            self.can_use_fast_predicates(config)
+        }
     }
 
     /// The most matches to collect for a search of up to `limit`. An object's predicates are

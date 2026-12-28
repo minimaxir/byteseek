@@ -243,13 +243,15 @@ impl<'e> ChangedLines<'e> {
                 let count = rest.iter().take_while(|it| it.start < line_end).count();
                 self.on_line = self.on_line.end..self.on_line.end + count;
                 let terms = &self.terms[self.on_line.clone()];
-                let differs = if self.plan == BooleanLinePlan::Windows {
+                let differs = if let BooleanLinePlan::AnchorWindows(anchor) = self.plan {
+                    let line = &haystack[line_start_from(haystack, 0, first_start)..line_end];
+                    let found = self
+                        .engine
+                        .anchor_term_at(anchor, &haystack[first_start..line_end]);
+                    (self.engine).line_changes(line, found, self.config, &mut self.tally)
+                } else {
                     self.tally.count(terms);
                     self.tally.differs()
-                } else {
-                    let line = &haystack[line_start_from(haystack, 0, first_start)..line_end];
-                    let found = Some(terms[0].pattern_index);
-                    (self.engine).line_changes(line, found, self.config, &mut self.tally)
                 };
                 if differs {
                     return Some(FoundLine {
@@ -446,6 +448,7 @@ mod tests {
             BooleanLinePlan::Anchor(0),
             BooleanLinePlan::Anchor(1),
             BooleanLinePlan::AnchorWindows(0),
+            BooleanLinePlan::AnchorWindows(1),
             BooleanLinePlan::Windows,
             BooleanLinePlan::Scan,
         ] {

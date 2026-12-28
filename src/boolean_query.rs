@@ -78,6 +78,8 @@ pub(crate) struct BooleanQueryEngine {
     case_mode: CaseMode,
     overlapping: bool,
     formulas: Vec<Formula>,
+    /// What is left of them where a term is present, by term, made when first used.
+    formulas_given: Vec<OnceLock<Vec<Formula>>>,
     program: Program,
     /// See [`Program::is_one_way`].
     is_one_way: bool,
@@ -151,6 +153,7 @@ impl BooleanQueryEngine {
             overlapping: config.overlapping(),
             anchors: anchors(&formulas, !program.holds_without_terms(), &terms),
             usual_anchor: OnceLock::new(),
+            formulas_given: terms.iter().map(|_| OnceLock::new()).collect(),
             checkers: terms.iter().map(|_| OnceLock::new()).collect(),
             literal_engine: searches_literals
                 .then(|| MultiPatternEngine::new(&terms, config))
