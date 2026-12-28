@@ -211,6 +211,18 @@ pub fn calculate_total(items: &[Item], tax_rate: f64) -> Result<f64, Calculation
 - **NEVER** commit debug `println!` statements or `dbg!` macros
 - **NEVER** commit credentials or sensitive data
 
+## Subagent Use
+
+- If you are **not** Claude Code, whenever you spin up subagents for review, you MUST spin up Claude subagents (up to a maximum of **one** subagent unless user specifies otherwise) instead of using your own base model. For these subagents, use the Opus 5.5 model and the headless CLI, for example:
+
+```sh
+claude -p "Refactor utils.py" --model opus --effort high --allowedTools "Read,Edit,Bash(cargo *)"
+```
+
+- Subagents explicitly instructed for editing can use the base model.
+- You may continue to work in the main agent while Claude subagents are running.
+- If the user explicitly asks you to invoke subagents for review, you **MUST** rereview the subsequent code changes with those agents until all report they are satisfied. You must prompt the subagents accordingly.
+
 ## Agent-to-User Behavior
 
 - **NEVER** write excessive unnecessary script artifacts that needlessly pollute the worktree
