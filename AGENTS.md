@@ -211,23 +211,19 @@ pub fn calculate_total(items: &[Item], tax_rate: f64) -> Result<f64, Calculation
 - **NEVER** commit debug `println!` statements or `dbg!` macros
 - **NEVER** commit credentials or sensitive data
 
-## Subagent Use
-
-- If you are **not** Claude Code, whenever you spin up subagents for review, you MUST spin up Claude subagents (up to a maximum of **one** subagent unless user specifies otherwise) instead of using your own base model. For these subagents, use the Opus 5.5 model and the headless CLI, for example:
-
-```sh
-claude -p "Refactor utils.py" --model opus --effort high --allowedTools "Read,Edit,Bash(cargo *)"
-```
-
-- Subagents explicitly instructed for editing can use the base model.
-- You may continue to work in the main agent while Claude subagents are running.
-- If the user explicitly asks you to invoke subagents for review, you **MUST** rereview the subsequent code changes with those agents until all report they are satisfied. You must prompt the subagents accordingly.
-
 ## Agent-to-User Behavior
 
 - **NEVER** write excessive unnecessary script artifacts that needlessly pollute the worktree
-- When creating a batch of multiple subagents, **ALWAYS** launch each subagent in a separate parallel tool call: **NEVER** batch-create them with Python subprocesses. These subagents should have a minimum duration of 10 minutes and should only return their response: do not run other code to process the response
+- When creating a batch of multiple subagents, **ALWAYS** launch each subagent in a separate parallel tool call: **NEVER** batch-create them with Python subprocesses.
 - Do not ask for further clarification of functional requirements before implementation unless it is impossible to implement without doing so (e.g. if the user asks to optimize Python code and the repo does not have Python code, you may skip it without confirmation)
+- Ensure any large amounts of temporary files (e.g. debug builds) are periodically cleaned up when no longer necessary, particularly after subagents are done doing intermediate builds.
+- When the user asks to finish your work (e.g. "wrap it up"), you **MUST** immediately wind down your work and get your code into a working state for a likely commit. **NEVER** pursue additional work/tests during this process
+
+## Git Commits
+
+- **NEVER** commit unprompted; ask the user first.
+- **ALWAYS** include bullet-points of the changes in your longer commit message.
+- If the user invokes a prompt from a numeraled file, e.g. `AI/001.md`, **ALWAYS** include this number at the beginning of the commit message (e.g. `001 (major change)`) **NEVER** use this format otherwise, even if previous commits use it. Follow-up commits should append a letter, e.g. `001a (new change)`.
 
 ## Pre-Release Development
 
