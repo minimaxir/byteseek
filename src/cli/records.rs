@@ -16,8 +16,6 @@ use crate::{Match, SearchError, Searcher, StructuredMatch, StructuredMatchKind, 
 
 /// Most fields that a table has columns for.
 const MOST_FIELDS: usize = 12;
-/// Most columns a field takes in a table before the others have what they need.
-const WIDE_FIELD: usize = 48;
 /// Fewest columns a field that is cut keeps; with less room there is no table.
 const NARROW_FIELD: usize = 14;
 /// Fewest columns that listed paths are cut to.
@@ -299,15 +297,14 @@ impl Pretty<'_> {
     /// Writes a file's structured matches under a heading.
     pub fn structured(&self, out: &mut Vec<u8>, path: &[u8], found: Found) {
         let records = found.records();
-        let first = records.first().map_or((1, 1), |record| record[0].place);
         let count = self.found_in_file(0, found.matches.len());
-        self.header(out, path, first, &count);
+        self.header(out, path, &count);
         let shown = |cell: &Cell| self.shown_place(cell.place);
         let places: Vec<String> = records.iter().flatten().map(shown).collect();
         let margin = Self::margin_width(places.iter());
         match self.lay_out(&records, margin) {
-            Some(table) => self.table(out, path, (&records, &table), margin),
-            None => self.list(out, path, records, margin),
+            Some(table) => self.table(out, (&records, &table), margin),
+            None => self.list(out, records, margin),
         }
     }
 
@@ -326,27 +323,10 @@ impl Pretty<'_> {
             .map(|room| room.columns)
     }
 
-    /// The value of `cell` for `width` columns, or `whole` however many rows that takes.
-    fn value(&self, cell: &Cell, width: usize, whole: bool) -> Vec<Glyph> {
-        let room = self.width.filter(|_| !whole);
-        let room = room.map(|_| self.limit.room(width, MOST_ROWS));
+    /// The value of `cell` for `width` columns.
+    fn value(&self, cell: &Cell, width: usize) -> Vec<Glyph> {
+        let room = self.width.map(|_| self.limit.room(width, MOST_ROWS));
         self.glyphs(&cell.value, &self.value_matches(cell), Ink::Plain, room)
-    }
-
-    /// Whether some of `cells` have different values that look the same in `width` columns.
-    fn look_alike<'r>(&self, cells: impl Iterator<Item = &'r Cell<'r>>, width: usize) -> bool {
-        if self.width.is_none() {
-            return false;
-        }
-        let most = self.limit.room(width, MOST_ROWS).whole;
-        let mut whole = HashMap::<String, &str>::new();
-        cells
-            .filter(|cell| columns(&cell.value) > most)
-            .any(|cell| {
-                let shown = self.value(cell, width, false);
-                let shown = shown.iter().map(|glyph| glyph.character).collect();
-                *whole.entry(shown).or_insert(&cell.value) != cell.value
-            })
     }
 
     /// Lays `records` out as a table, if they share enough fields and it has room for them.
@@ -404,25 +384,7 @@ impl Pretty<'_> {
             if widest.width <= least {
                 return None;
             }
-            widest.width = if widest.width > WIDE_FIELD {
-                WIDE_FIELD.max(least)
-            } else {
-                widest.width - 1
-            };
-        }
-        for column in &columns {
-            let cells = || {
-                records
-                    .iter()
-                    .filter_map(|record| cell_of(record, column.field))
-            };
-            let too_high = |cell: &Cell| {
-                let value = self.value(cell, column.width, false);
-                layout::Cell::new(value, column.width, prose).height() > MOST_ROWS + 2
-            };
-            if self.look_alike(cells(), column.width) || cells().any(too_high) {
-                return None;
-            }
+            widest.width = (widest.width - 1).min(room);
         }
         Some(Table {
             columns,
@@ -430,14 +392,7 @@ impl Pretty<'_> {
         })
     }
 
-    fn table(
-        &self,
-        out: &mut Vec<u8>,
-        path: &[u8],
-        (records, table): (&[Vec<Cell>], &Table),
-        margin: usize,
-    ) {
-        let links = self.line_links(path);
+    fn table(&self, out: &mut Vec<u8>, (records, table): (&[Vec<Cell>], &Table), margin: usize) {
         let lead = self.lead(margin, None);
         out.extend_from_slice(&lead);
         let names = table.columns.iter().map(|column| {
@@ -453,9 +408,8 @@ impl Pretty<'_> {
         );
         for record in records {
             let first = record[0].place;
-            let url = links.as_ref().map(|links| links.to_place(first.0, first.1));
             let bar = Some(Ink::Bar(record[0].pattern));
-            self.margin(out, margin, &self.shown_place(first), bar, url.as_deref());
+            self.margin(out, margin, &self.shown_place(first), bar);
             let object = table.object_width.map(|width| {
                 let (parents, leaf) = split_leaf(&record[0].object);
                 let object = glyphs(&[(Ink::Quiet, parents), (Ink::Plain, leaf)]);
@@ -464,7 +418,7 @@ impl Pretty<'_> {
             let values = table.columns.iter().map(|column| {
                 match cell_of(record, column.field) {
                     Some(cell) => {
-                        let value = self.value(cell, column.width, false);
+                        let value = self.value(cell, column.width);
                         layout::Cell::new(value, column.width, prose).aligned(column.numbers)
                     }
                     // Told apart from a value that is empty.
@@ -481,7 +435,7 @@ impl Pretty<'_> {
     }
 
     /// Writes each value on a row of its own, after its path.
-    fn list(&self, out: &mut Vec<u8>, path: &[u8], records: Vec<Vec<Cell>>, margin: usize) {
+    fn list(&self, out: &mut Vec<u8>, records: Vec<Vec<Cell>>, margin: usize) {
         let mut cells: Vec<Cell> = records.into_iter().flatten().collect();
         cells.sort_by_key(|cell| (cell.start, cell.pattern));
         let paths = cells.iter().map(|cell| layout::columns_of(&cell.path()));
@@ -500,21 +454,10 @@ impl Pretty<'_> {
                 (path_width, longest_value.min(left))
             }
         };
-        let whole = self.look_alike(cells.iter(), value_width);
-        let links = self.line_links(path);
         for cell in &cells {
-            let url = links
-                .as_ref()
-                .map(|links| links.to_place(cell.place.0, cell.place.1));
             let bar = Some(Ink::Bar(cell.pattern));
-            self.margin(
-                out,
-                margin,
-                &self.shown_place(cell.place),
-                bar,
-                url.as_deref(),
-            );
-            let value = self.value(cell, value_width, whole);
+            self.margin(out, margin, &self.shown_place(cell.place), bar);
+            let value = self.value(cell, value_width);
             let cells = [
                 layout::Cell::new(cell.path(), path_width, jq_path),
                 layout::Cell::new(value, value_width, prose).aligned(numbers),
@@ -554,12 +497,10 @@ mod tests {
 
     use super::*;
     use crate::SearchConfig;
-    use crate::cli::links::LinkFormat;
     use crate::cli::pretty::Limit;
     use crate::cli::style::Theme;
 
     static PLAIN: LazyLock<Theme> = LazyLock::new(Theme::default);
-    static LINKS: LazyLock<LinkFormat> = LazyLock::new(LinkFormat::default);
 
     /// What `--pretty` prints for `patterns` in `text`, without the heading.
     fn shown(mode: StructuredMode, patterns: &[&str], text: &str, width: Option<usize>) -> String {
@@ -575,12 +516,10 @@ mod tests {
         let compared = fields.as_ref().map(|fields| find(&fields.searcher));
         let pretty = Pretty {
             theme: &PLAIN,
-            links: &LINKS,
             width,
             limit: Limit::Rows,
             trim: false,
             several: true,
-            max_count: None,
             numbers: true,
             columns: false,
             headings: false,

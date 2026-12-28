@@ -10,7 +10,8 @@ use libyaml_safer::{
 };
 
 use super::compact::{
-    comparable_json, one_line_value, write_comparable_scalar, write_list, write_quoted, write_tag,
+    compact, comparable_json, one_line_value, write_comparable_scalar, write_list, write_quoted,
+    write_tag,
 };
 use super::value::{load_yaml_document, yaml_document_byte_range, yaml_mapping_entries};
 use super::with_stack_room;
@@ -114,9 +115,8 @@ impl<'t> Documents<'t> {
             .map_or(text, |(_, value)| value.trim_start())
     }
 
-    /// The value of `item` as JSON on one line, so that equal values are the same text however
-    /// their documents write them: `0x10` as `16`, `~` as `null`, and `'a'` as `"a"`. Values
-    /// that JSON doesn't have, or that can't be read, are as they are written.
+    /// The value of `item` on one line, so that equal values are the same text whether or not
+    /// their documents quote them or use aliases. Numbers are as they are written.
     pub(crate) fn comparable(&self, item: &StructuredMatch<'t>) -> Cow<'t, str> {
         let value = match self.mode {
             StructuredMode::Yaml => self.node(item).map(|(document, node)| {
@@ -124,9 +124,8 @@ impl<'t> Documents<'t> {
                 with_stack_room(|| self.write(&mut value, document, node));
                 value
             }),
-            StructuredMode::Json | StructuredMode::Toml => {
-                comparable_json(self.mode, item.node_text, &item.path)
-            }
+            StructuredMode::Json => Some(comparable_json(item.node_text)),
+            StructuredMode::Toml => compact(self.mode, item.node_text, &item.path, 0),
         };
         let written = || one_line_value(self.mode, item.node_text, &item.path, 0);
         value.map_or_else(written, Cow::Owned)
@@ -240,7 +239,7 @@ mod tests {
     }
 
     #[test]
-    fn equal_values_compare_the_same_in_every_format() {
+    fn equal_strings_compare_the_same_in_every_format() {
         let json = |text| comparable(StructuredMode::Json, text);
         let yaml = |text| comparable(StructuredMode::Yaml, text);
         let toml = |text| comparable(StructuredMode::Toml, text);
@@ -253,17 +252,15 @@ mod tests {
         ] {
             assert_eq!(value, "\"256Mi\"");
         }
-        for value in [
-            json("8080.0"),
-            yaml("8_080"),
-            yaml("0x1F90"),
-            toml("0x1F90"),
-        ] {
-            assert_eq!(value, "8080");
-        }
         for value in [json("null"), yaml("~"), yaml(""), yaml("Null")] {
             assert_eq!(value, "null");
         }
+        assert_eq!(
+            json(r#"{"a":"Jos\u00e9 \/ \"b\""}"#),
+            r#"{"a": "José / \"b\""}"#
+        );
+        assert_eq!(json(r#""\ud800""#), r#""\ud800""#);
+        assert_eq!([toml("0o644"), toml("[1_000]")], ["0o644", "[1_000]"]);
         assert_eq!(yaml("\"504\""), "\"504\"");
         assert_eq!([yaml("0644"), yaml("644")], ["0644", "644"]);
         assert_eq!([yaml("!Ref a"), yaml("a")], ["!Ref \"a\"", "\"a\""]);
@@ -271,8 +268,6 @@ mod tests {
             [toml("2026-01-02"), toml("'2026-01-02'")],
             ["2026-01-02", "\"2026-01-02\""]
         );
-        assert_eq!(json("{\"b\":1,\"a\":[1.5]}"), yaml("{a: [1.5], b: 1}"));
-        assert_eq!(json("12345678901234567890123"), "12345678901234567890123");
     }
 
     #[test]

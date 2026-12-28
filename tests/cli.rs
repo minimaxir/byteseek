@@ -258,11 +258,11 @@ fn pretty_output_keeps_its_layout_with_flags_that_change_lines() {
     );
     assert_eq!(
         search(&["-m1", "-C4", "--trim", "main"]),
-        "  1 \u{258e} fn main() {\n  2   run();\n  3   }\n  4   fn main() {}\n  5   fn main() {}\n\n1 match (-m stops each file at 1)\n"
+        "  1 \u{258e} fn main() {\n  2   run();\n  3   }\n  4   fn main() {}\n  5   fn main() {}\n\n1 match\n"
     );
     assert_eq!(
         search(&["-bo", "-e", "main", "-e", "main..", "-m1"]),
-        "1:7 \u{258e} main\n    \u{258e} main()\n\n2 matches on 1 line (-m stops each file at 1)\nmain  1    main..  1\n"
+        "1:7 \u{258e} main\n    \u{258e} main()\n\n2 matches on 1 line\nmain  1    main..  1\n"
     );
 }
 

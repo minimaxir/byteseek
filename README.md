@@ -86,11 +86,9 @@ JSON Lines are searched like `jq` reads them: each value is its own document who
 
 The colors are fitted to the terminal: byteseek asks it for its background and text colors, then keeps text readable on them. Terminals that don't answer get their own palette, and `NO_COLOR` leaves bold and inverse video. A bar runs beside each line that matched, in the color of its first match, so lines that wrap stay together and context can be told apart without color too.
 
-On a terminal, lines that are too long wrap. Only those of more than 640 characters are cut, as in minified files: they keep their start, their end, and a match of each pattern with what follows it, and `-M 0` shows them whole. Escapes that color a log are left out, so that they don't mix with the colors of matches. With several patterns, each is counted wherever it matches, also inside another's match.
+On a terminal, lines that are too long wrap. Only those of more than 640 columns are cut, as in minified files: they keep their start, their end, and the first match of each pattern with what is around it, and `-M 0` shows them whole. Escapes that color a log are left out, so that they don't mix with the colors of matches. With several patterns, each is counted wherever it matches, also inside another's match.
 
 In structured searches, values of the same object make a row of a table, so a predicate such as `'$.level == "error" AND $.latency_ms > 1000'` shows every field it compares.
-
-Paths link to their files in terminals that support it. `--hyperlink-format=vscode` (or `cursor`, `kitty`, and the other names and formats that ripgrep takes) makes line numbers open that line in an editor.
 
 #### JSON
 
@@ -128,7 +126,7 @@ byteseek --report -e ERROR -e WARN logs
 | `paths` | Paths in JSON/YAML/TOML with the most matches |
 | `values=PATH` | The most frequent values at a path in JSON/YAML/TOML |
 
-`--top` sets how many rows each table has. `values=` groups values that are equal however their files write them, and takes the value that a YAML alias stands for:
+`--top` sets how many rows each table has. `values=` groups equal values whether or not their files quote them, and takes the value that a YAML alias stands for:
 
 ```sh
 byteseek '--report=values=$.spec.replicas' '$.spec.replicas' k8s

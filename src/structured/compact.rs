@@ -1,19 +1,15 @@
 //! Values of structured documents on one line, with their nesting intact.
 
 use std::borrow::Cow;
-use std::fmt::Write;
 use std::io::BufRead;
 
 use libyaml_safer::{EventData as YamlEvent, Parser as YamlParser, ScalarStyle as YamlScalarStyle};
-use serde_json::Value as JsonValue;
 use toml_spanner::{Item as TomlItem, Value as TomlValue};
 
-use super::predicate::parse_numeric_text;
 use super::value::{PlainYamlScalarKind, classify_yaml_plain_scalar};
 use super::with_stack_room;
 use crate::StructuredMode;
 use crate::json_scanner::{PathSegment, parse_path_pattern};
-use crate::structured_predicate::Number;
 
 /// Writes the value `text` on one line: containers as `{key: value}` and `[item]` however the
 /// document lays them out, and strings that span lines with `\n` where they break.
@@ -43,133 +39,73 @@ pub(crate) fn one_line_value<'t>(
     if !is_container && !text.contains('\n') {
         return Cow::Borrowed(text);
     }
-    let compact = with_stack_room(|| match mode {
-        StructuredMode::Json => Some(compact_json(text)),
-        StructuredMode::Yaml => flow_yaml(text, column),
-        StructuredMode::Toml => read_toml(text, path, |item, text| {
-            let mut compact = String::with_capacity(text.len());
-            write_toml(&mut compact, item, text);
-            Some(compact)
-        }),
-    });
-    Cow::Owned(compact.unwrap_or_else(|| {
+    Cow::Owned(compact(mode, text, path, column).unwrap_or_else(|| {
         let lines: Vec<&str> = text.lines().map(str::trim).collect();
         lines.join("\\n")
     }))
 }
 
-/// The JSON or TOML value `text` as JSON on one line, so that equal values are the same text
-/// however their documents write them. Objects have sorted keys.
-///
-/// # Returns
-///
-/// `None` if JSON has no such value or it can't be read apart from its document.
-pub(super) fn comparable_json(mode: StructuredMode, text: &str, path: &str) -> Option<String> {
-    let value = with_stack_room(|| match mode {
-        StructuredMode::Yaml => None,
-        StructuredMode::Json => serde_json::from_str(text).ok().and_then(json_value),
-        StructuredMode::Toml => read_toml(text, path, |item, _| toml_value(item)),
-    });
-    value.map(|value| compact_json(&value.to_string()))
-}
-
-/// A number that is the same however it is written: whole ones have no fraction.
-fn number_value(number: Number) -> Option<JsonValue> {
-    /// The first whole number that floats skip.
-    const EXACT: f64 = 9_007_199_254_740_992.0;
-    match number {
-        Number::Integer(integer) => Some(integer.into()),
-        Number::Float(number) if number.fract() == 0.0 && number.abs() < EXACT => {
-            Some((number as i64).into())
-        }
-        // Whole numbers past that would lose digits.
-        Number::Float(number) if number.fract() == 0.0 => None,
-        Number::Float(number) => serde_json::Number::from_f64(number).map(JsonValue::Number),
-    }
-}
-
-/// `value` with its numbers as [`number_value`] has them.
-fn json_value(value: JsonValue) -> Option<JsonValue> {
-    Some(match value {
-        JsonValue::Number(number) if number.is_f64() => {
-            number_value(Number::Float(number.as_f64()?))?
-        }
-        JsonValue::Array(items) => {
-            JsonValue::Array(items.into_iter().map(json_value).collect::<Option<_>>()?)
-        }
-        JsonValue::Object(entries) => {
-            let entries = entries
-                .into_iter()
-                .map(|(key, value)| Some((key, json_value(value)?)));
-            JsonValue::Object(entries.collect::<Option<_>>()?)
-        }
-        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) | JsonValue::String(_) => value,
+/// As [`one_line_value`], but `None` if the value can't be read apart from its document, and
+/// with TOML strings in double quotes.
+pub(super) fn compact(
+    mode: StructuredMode,
+    text: &str,
+    path: &str,
+    column: usize,
+) -> Option<String> {
+    with_stack_room(|| match mode {
+        StructuredMode::Json => Some(compact_json(text, String::push_str)),
+        StructuredMode::Yaml => flow_yaml(text, column),
+        StructuredMode::Toml => compact_toml(text, path),
     })
 }
 
-/// Writes a YAML scalar as JSON, or as it is written if JSON has no such value.
+/// Writes a YAML scalar so that equal ones are the same text: strings in double quotes,
+/// whether or not the document has them, and one word for null and for each boolean.
 pub(super) fn write_comparable_scalar(out: &mut String, value: &str, style: YamlScalarStyle) {
-    let digits = value.trim_start_matches(['+', '-']).as_bytes();
-    // YAML 1.1 reads these as octal and 1.2 doesn't.
-    let is_octal = matches!(digits, [b'0', b'0'..=b'9', ..]);
-    let json = match classify_yaml_plain_scalar(value, style) {
-        PlainYamlScalarKind::Null => Some(JsonValue::Null),
+    match classify_yaml_plain_scalar(value, style) {
+        PlainYamlScalarKind::Null => out.push_str("null"),
         PlainYamlScalarKind::String if value.is_empty() && style == YamlScalarStyle::Plain => {
-            Some(JsonValue::Null)
+            out.push_str("null");
         }
-        PlainYamlScalarKind::Bool(flag) => Some(flag.into()),
-        PlainYamlScalarKind::Number if is_octal => None,
-        PlainYamlScalarKind::Number => parse_numeric_text(value).ok().and_then(number_value),
-        PlainYamlScalarKind::String => Some(value.into()),
-    };
-    match json {
-        Some(json) => out.push_str(&json.to_string()),
-        None => out.push_str(value),
+        PlainYamlScalarKind::Bool(flag) => out.push_str(if flag { "true" } else { "false" }),
+        PlainYamlScalarKind::Number => out.push_str(value),
+        PlainYamlScalarKind::String => write_quoted(out, value),
     }
 }
 
-fn toml_value(item: &TomlItem<'_>) -> Option<JsonValue> {
-    Some(match item.value() {
-        TomlValue::String(value) => (&**value).into(),
-        TomlValue::Integer(integer) => i64::try_from(integer.as_i128()).ok()?.into(),
-        TomlValue::Float(number) => number_value(Number::Float(*number))?,
-        TomlValue::Boolean(flag) => (*flag).into(),
-        // Not equal to a string with the same text.
-        TomlValue::DateTime(_) => return None,
-        TomlValue::Array(items) => {
-            let items = items.iter().map(|item| toml_value(item));
-            JsonValue::Array(items.collect::<Option<_>>()?)
-        }
-        TomlValue::Table(table) => {
-            let entries = table.entries().iter();
-            let entries =
-                entries.map(|(key, value)| Some((key.name.to_owned(), toml_value(value)?)));
-            JsonValue::Object(entries.collect::<Option<_>>()?)
-        }
-    })
-}
-
-/// `text`, which parses as JSON, with only a space after each comma and colon.
-fn compact_json(text: &str) -> String {
+/// `text`, which parses as JSON, with only a space after each comma and colon, and with its
+/// strings as `write_string` writes them.
+fn compact_json(text: &str, write_string: impl Fn(&mut String, &str)) -> String {
     let mut compact = String::with_capacity(text.len());
-    let (mut quoted, mut escaped) = (false, false);
-    for character in text.chars() {
-        if quoted {
-            compact.push(character);
-            quoted = escaped || character != '"';
-            escaped = !escaped && character == '\\';
-            continue;
-        }
-        match character {
-            ' ' | '\t' | '\r' | '\n' => {}
-            ',' | ':' => compact.extend([character, ' ']),
-            _ => {
-                quoted = character == '"';
-                compact.push(character);
+    let mut string = None;
+    let mut escaped = false;
+    for (at, character) in text.char_indices() {
+        match (string, character) {
+            (Some(start), '"') if !escaped => {
+                write_string(&mut compact, &text[start..=at]);
+                string = None;
             }
+            (Some(_), _) => escaped = !escaped && character == '\\',
+            (None, '"') => string = Some(at),
+            (None, ' ' | '\t' | '\r' | '\n') => {}
+            (None, ',' | ':') => compact.extend([character, ' ']),
+            (None, _) => compact.push(character),
         }
     }
     compact
+}
+
+/// The JSON value `text` on one line, so that equal strings are the same text however they
+/// are escaped.
+pub(super) fn comparable_json(text: &str) -> String {
+    compact_json(text, |out, string| {
+        match serde_json::from_str::<String>(string) {
+            Ok(value) => write_quoted(out, &value),
+            // Half of a surrogate pair is valid JSON, but not a string in Rust.
+            Err(_) => out.push_str(string),
+        }
+    })
 }
 
 /// The YAML value `text`, whose first line starts after `column` characters, in flow style with
@@ -276,18 +212,16 @@ pub(super) fn write_tag(out: &mut String, tag: Option<&str>) {
     out.push(' ');
 }
 
-/// Gives `read` the value `text` at `path`, with the text of the document it makes.
-fn read_toml<T>(
-    text: &str,
-    path: &str,
-    read: impl FnOnce(&TomlItem<'_>, &str) -> Option<T>,
-) -> Option<T> {
+/// The TOML value `text` at `path` on one line.
+fn compact_toml(text: &str, path: &str) -> Option<String> {
+    let mut compact = String::with_capacity(text.len());
     let arena = toml_spanner::Arena::new();
     let assignment = format!("v = {text}");
     if let Ok(document) = toml_spanner::parse(&assignment, &arena)
         && let Some(item) = document.table().get("v")
     {
-        return read(item, &assignment);
+        write_toml(&mut compact, item, &assignment);
+        return Some(compact);
     }
     // A table written with a header names itself from the root.
     let document = toml_spanner::parse(text, &arena).ok()?;
@@ -299,21 +233,18 @@ fn read_toml<T>(
             PathSegment::Index(_) => item.as_array()?.get(0)?,
         };
     }
-    read(item, text)
+    write_toml(&mut compact, item, text);
+    Some(compact)
 }
 
 /// Writes `item` of the document `text`.
 fn write_toml(out: &mut String, item: &TomlItem<'_>, text: &str) {
     match item.value() {
         TomlValue::String(value) => write_quoted(out, value),
-        TomlValue::Integer(integer) => {
-            let _ = write!(out, "{}", integer.as_i128());
-        }
-        TomlValue::Float(number) => {
-            let _ = write!(out, "{number:?}");
-        }
-        TomlValue::Boolean(flag) => out.push_str(if *flag { "true" } else { "false" }),
-        TomlValue::DateTime(_) => {
+        TomlValue::Integer(_)
+        | TomlValue::Float(_)
+        | TomlValue::Boolean(_)
+        | TomlValue::DateTime(_) => {
             let span = item.span();
             out.push_str(&text[span.start as usize..span.end as usize]);
         }

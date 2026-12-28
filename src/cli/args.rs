@@ -11,9 +11,8 @@ use clap::error::ErrorKind;
 use clap::{ArgAction, CommandFactory, FromArgMatches, Parser, ValueEnum};
 
 pub use self::extra::DetailArgs;
-use self::extra::{AcceptedArgs, FilterArgs, LookArgs};
+use self::extra::{AcceptedArgs, FilterArgs};
 use crate::cli::decode::Decoding;
-use crate::cli::links::LinkFormat;
 use crate::cli::pretty::Limit;
 use crate::cli::style;
 use crate::{CaseMode, StructuredMode, StructuredPredicateHandling};
@@ -382,8 +381,6 @@ pub struct Args {
     filter: FilterArgs,
     #[command(flatten)]
     detail: DetailArgs,
-    #[command(flatten)]
-    look: LookArgs,
     #[command(flatten)]
     accepted: AcceptedArgs,
 }
@@ -776,11 +773,6 @@ impl Args {
             Some(most) => Limit::Columns(most),
         };
         (limit, self.detail.trim)
-    }
-
-    /// Where paths and line numbers link to.
-    pub fn link_format(&self) -> &LinkFormat {
-        &self.look.hyperlink_format
     }
 
     /// When to color output.

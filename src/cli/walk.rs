@@ -824,7 +824,6 @@ mod tests {
     use jiff::Timestamp;
 
     use super::*;
-    use crate::cli::links::LinkFormat;
     use crate::cli::style::Theme;
 
     #[test]
@@ -848,7 +847,6 @@ mod tests {
     fn last_changes_end_the_heading_past_line_breaks_in_its_path() {
         let pretty = Pretty {
             theme: &Theme::default(),
-            links: &LinkFormat::default(),
             width: None,
             several: true,
             numbers: true,
@@ -857,7 +855,6 @@ mod tests {
             values: None,
             limit: crate::cli::pretty::Limit::Rows,
             trim: false,
-            max_count: None,
         };
         let change = LastChange::Committed(Timestamp::UNIX_EPOCH);
         let mut detail = Vec::new();

@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use clap::Args;
 
 use super::SUMMARIES;
-use crate::cli::links::LinkFormat;
 
 /// Flags that choose which files are searched, and how they are read.
 #[derive(Debug, Args)]
@@ -253,22 +252,6 @@ impl DetailArgs {
     pub fn context_break(&self) -> Option<&str> {
         (!self.no_context_separator).then(|| self.context_separator.as_deref().unwrap_or("--"))
     }
-}
-
-/// Flags for the look of `--pretty`.
-#[derive(Debug, Args)]
-pub struct LookArgs {
-    /// What paths and line numbers link to with --pretty: default, none, vscode, cursor, kitty,
-    /// or another name or URL that ripgrep takes, such as 'x://{path}:{line}'.
-    #[arg(
-        long,
-        value_name = "FORMAT",
-        default_value = "default",
-        hide_default_value = true,
-        help_heading = "Output",
-        hide_short_help = true
-    )]
-    pub hyperlink_format: LinkFormat,
 }
 
 /// Flags accepted so that ripgrep commands and configuration files run unchanged.

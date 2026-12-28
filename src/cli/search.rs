@@ -2439,7 +2439,6 @@ mod tests {
             printer: PRINTER,
             pretty: Some(Pretty {
                 theme: &crate::cli::style::Theme::default(),
-                links: &crate::cli::links::LinkFormat::default(),
                 width: None,
                 several: true,
                 numbers: true,
@@ -2448,7 +2447,6 @@ mod tests {
                 values: None,
                 limit: crate::cli::pretty::Limit::Rows,
                 trim: false,
-                max_count: None,
             }),
             each: &[],
             fields: None,

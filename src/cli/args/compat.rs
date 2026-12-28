@@ -59,10 +59,11 @@ const IGNORED: [&str; 8] = [
 ];
 
 /// Settings that tune ripgrep's own engine or colors.
-const IGNORED_SETTINGS: [&str; 4] = [
+const IGNORED_SETTINGS: [&str; 5] = [
     "colors",
     "dfa-size-limit",
     "hostname-bin",
+    "hyperlink-format",
     "regex-size-limit",
 ];
 

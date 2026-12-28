@@ -25,16 +25,14 @@ const BAR_WIDTH: usize = 24;
 const MIN_BAR: usize = 6;
 /// Fewest columns that labels wrap to beside their figures.
 const MIN_LABEL: usize = 20;
-/// Most columns of labels on a terminal unless most are longer, so that figures stay near what
-/// they are about.
-const MOST_LABEL: usize = 56;
+/// Most columns of labels on a terminal, so that figures stay near what they are about.
+const MOST_LABEL: usize = 72;
 /// Rows that a value wraps to before its middle is left out.
 const MOST_ROWS: usize = 4;
 /// Patterns that take more columns head theirs with a number, which the legend explains.
 const MOST_HEADER: usize = 16;
-/// A column of a bar, and half of one.
+/// A column of a bar.
 const BAR: &str = "\u{2501}";
-const HALF_BAR: &str = "\u{2578}";
 
 /// What a report says about one file with matches.
 #[derive(Debug)]
@@ -330,27 +328,12 @@ impl<'a> Report<'a> {
                         .filter(|file| file.counts[one] > 0 && file.counts[other] > 0);
                     both.count()
                 };
-                let patterns = 0..self.names.len();
-                if matched
-                    .iter()
-                    .all(|file| file.counts.iter().all(|&count| count > 0))
-                {
-                    let every = match matched.len() {
-                        _ if self.names.len() == 1 => {
-                            "needs two patterns or more to compare".to_owned()
-                        }
-                        1 => "every pattern is in the one file with matches".to_owned(),
-                        2 => "every pattern is in both files with matches".to_owned(),
-                        files => {
-                            format!(
-                                "every pattern is in each of the {} files with matches",
-                                grouped(files)
-                            )
-                        }
-                    };
-                    self.remark(out, Ink::Quiet, Some("Shared files "), &every);
+                if self.names.len() == 1 {
+                    let none = "Shared files are of two patterns or more";
+                    self.remark(out, Ink::Plain, none);
                     return Ok(());
                 }
+                let patterns = 0..self.names.len();
                 let rows = patterns.clone().map(|pattern| {
                     let shared = patterns
                         .clone()
@@ -400,7 +383,7 @@ impl<'a> Report<'a> {
                         "; --report=paths lists where they are"
                     };
                     let none = format!("No match is at {path}{hint}");
-                    self.remark(out, Ink::Plain, None, &none);
+                    self.remark(out, Ink::Plain, &none);
                     return Ok(());
                 }
                 let rows = counts.into_iter().map(|(value, count)| Row {
@@ -442,167 +425,74 @@ impl<'a> Report<'a> {
         }
     }
 
-    /// The labels of `rows` in as many columns as `widths` has for each. Only the longest values
-    /// lose their middle, unless different ones would then look the same.
-    fn labels(&self, rows: &[Row], labels: Labels, widths: &[usize]) -> Vec<Cell> {
+    /// The label of `row` in `width` columns. Only values lose their middle if they are long.
+    fn label(&self, row: &Row, labels: Labels, width: usize) -> Cell {
         let breaks = match labels {
             Labels::Files => file_path,
             Labels::Nodes => jq_path,
             Labels::Patterns | Labels::Values => by_word,
         };
-        let whole = rows.iter().map(|row| label_glyphs(row, labels));
-        let is_terminal = self.width.is_some();
-        let most = |width: usize| match labels {
-            Labels::Values if is_terminal => self.limit.room(width, MOST_ROWS).whole,
-            Labels::Files | Labels::Nodes | Labels::Patterns | Labels::Values => usize::MAX,
-        };
-        let shown: Vec<Vec<Glyph>> = (whole.clone().zip(widths))
-            .map(|(label, &width)| clipped(label, most(width)))
-            .collect();
-        let mut alike = BTreeMap::<String, &str>::new();
-        let looks_alike = shown.iter().zip(rows).any(|(shown, row)| {
-            let shown = shown.iter().map(|glyph| glyph.character).collect();
-            *alike.entry(shown).or_insert(&row.label) != row.label
-        });
-        let shown = if looks_alike { whole.collect() } else { shown };
-        let cells =
-            (shown.into_iter().zip(widths)).map(|(label, &width)| Cell::new(label, width, breaks));
-        cells.collect()
+        let mut label = label_glyphs(row, labels);
+        if labels == Labels::Values && self.width.is_some() {
+            label = clipped(label, self.limit.room(width, MOST_ROWS).whole);
+        }
+        Cell::new(label, width, breaks)
     }
 
     /// Writes `table` under its title, wrapping labels to the terminal or putting figures
-    /// below them, and columns that don't fit beside the others below those.
+    /// below them.
     fn table(&self, out: &mut Vec<u8>, table: &Table) {
         let widths: Vec<usize> = (table.headers.iter().enumerate())
             .map(|(column, (header, _))| {
-                let figures = table
-                    .rows
-                    .iter()
-                    .map(|row| shown_figure(row.figures[column]).len());
+                let figures =
+                    (table.rows.iter()).map(|row| shown_figure(row.figures[column]).len());
                 figures.max().unwrap_or(0).max(columns(header))
             })
             .collect();
-        let lengths: Vec<usize> = (table.rows.iter())
-            .map(|row| columns_of(&label_glyphs(row, table.labels)))
-            .collect();
-        let title_width = columns(&table.title);
-        let longest = lengths.iter().copied().fold(title_width, usize::max);
-        // Columns that fit beside `before` columns, then those below them.
-        let split = |before: usize| {
-            let mut blocks = Vec::new();
-            let (mut start, mut taken) = (0, before);
-            for (column, width) in widths.iter().enumerate() {
-                let is_full = self.width.is_some_and(|room| taken + width + GAP > room);
-                if is_full && column > start {
-                    blocks.push(start..column);
-                    (start, taken) = (column, before);
-                }
-                taken += width + GAP;
-            }
-            blocks.push(start..widths.len());
-            blocks
-        };
-        let beside_all: usize = widths.iter().map(|width| width + GAP).sum();
-        // Most columns of labels beside figures. Those that would take more than two rows there
-        // get all of the width instead, with their figures below them.
-        let most = self.width.map(|width| {
-            let mut sorted = lengths.clone();
-            sorted.sort_unstable();
-            let usual = sorted.get(sorted.len() / 2).copied().unwrap_or(0);
-            (width.saturating_sub(beside_all)).min(MOST_LABEL.max(usual))
-        });
-        let is_long = |length: usize| {
-            most.is_some_and(|most| length > most && (most < MIN_LABEL || length > 2 * most))
-        };
-        let beside_width = (lengths.iter().copied())
-            .filter(|&length| !is_long(length))
-            .max()
-            .map(|longest| longest.max(title_width).min(most.unwrap_or(usize::MAX)));
-        // All figures go below if there is no room beside labels, or none that they need.
-        let is_below = self.width.zip(most).is_some_and(|(width, most)| {
-            lengths.iter().any(|&length| is_long(length))
-                && (beside_width.is_none()
-                    || (most < MIN_LABEL
-                        && (longest > width / 2 || split(0).len() < split(longest).len())))
-        });
-        let label_width = match (self.width, most, beside_width) {
-            (Some(width), ..) if is_below => width,
-            (_, Some(most), Some(beside_width)) if most >= MIN_LABEL => beside_width,
-            _ => longest,
-        };
-        let is_alone = |length: usize| {
-            is_below || (is_long(length) && most.is_some_and(|most| most >= MIN_LABEL))
-        };
-        // Figures below a label are indented by an empty cell and the gap after it.
-        let before = if is_below { 0 } else { label_width };
-        let blocks = split(before);
-        let bars = if table.has_bars && blocks.len() == 1 {
-            let room = self
-                .width
-                .map(|width| width.saturating_sub(before + beside_all + GAP));
-            bars(&table.rows, room)
+        let figures: usize = widths.iter().map(|width| width + GAP).sum();
+        let labels = (table.rows.iter()).map(|row| columns_of(&label_glyphs(row, table.labels)));
+        let longest = labels.fold(columns(&table.title), usize::max);
+        let room = (self.width).map_or(usize::MAX, |width| width.saturating_sub(figures));
+        let most = self.width.map_or(usize::MAX, |_| MOST_LABEL);
+        let label_width = longest.min(most).min(room);
+        if label_width < longest.min(MIN_LABEL) {
+            return self.list(out, table);
+        }
+        let bars = if table.has_bars {
+            bars(&table.rows, room.saturating_sub(label_width + GAP))
         } else {
             Vec::new()
         };
-        let write = |out: &mut Vec<u8>, label: Cell, is_alone: bool, figures: Vec<Cell>| {
-            let label = if is_alone {
-                beside(out, self.theme, b"", &[label]);
-                Cell::figure(Ink::Plain, "", before, false)
-            } else {
-                label
-            };
-            let cells: Vec<Cell> = std::iter::once(label).chain(figures).collect();
-            beside(out, self.theme, b"", &cells);
-        };
 
-        let label_widths = lengths.iter().map(|&length| match self.width {
-            Some(width) if is_alone(length) => width,
-            _ => label_width,
-        });
-        let labels = self.labels(&table.rows, table.labels, &label_widths.collect::<Vec<_>>());
-        if is_below && blocks.len() > 1 {
-            self.list(out, table, labels);
-            return;
-        }
-        for (index, block) in blocks.into_iter().enumerate() {
-            let title = if index == 0 {
-                Ink::Strong
-            } else {
-                out.push(b'\n');
-                Ink::Quiet
-            };
-            let title = Cell::figure(title, &table.title, label_width, false);
-            let headers = block.clone().map(|column| {
-                let (header, ink) = &table.headers[column];
-                Cell::figure(*ink, header, widths[column], true)
-            });
-            write(out, title, is_below, headers.collect());
-            for (index, (row, label)) in table.rows.iter().zip(&labels).enumerate() {
-                let figures = block.clone().map(|column| {
-                    let ink = match row.figures[column] {
-                        None | Some(0) => Ink::Quiet,
-                        Some(_) => Ink::Plain,
-                    };
-                    let figure = shown_figure(row.figures[column]);
-                    Cell::figure(ink, &figure, widths[column], true)
-                });
-                let bar = bars
-                    .get(index)
-                    .map(|bar| Cell::figure(Ink::Quiet, bar, columns(bar), false));
-                let is_alone = is_alone(lengths[index]);
-                write(out, label.clone(), is_alone, figures.chain(bar).collect());
-            }
+        let title = Cell::figure(Ink::Strong, &table.title, label_width, false);
+        let headers = (table.headers.iter().zip(&widths))
+            .map(|((header, ink), &width)| Cell::figure(*ink, header, width, true));
+        let headers: Vec<Cell> = std::iter::once(title).chain(headers).collect();
+        beside(out, self.theme, b"", &headers);
+        for (index, row) in table.rows.iter().enumerate() {
+            let mut cells = vec![self.label(row, table.labels, label_width)];
+            cells.extend(row.figures.iter().zip(&widths).map(|(&figure, &width)| {
+                let ink = match figure {
+                    None | Some(0) => Ink::Quiet,
+                    Some(_) => Ink::Plain,
+                };
+                Cell::figure(ink, &shown_figure(figure), width, true)
+            }));
+            let bar = bars.get(index);
+            cells.extend(bar.map(|bar| Cell::figure(Ink::Quiet, bar, columns(bar), false)));
+            beside(out, self.theme, b"", &cells);
         }
         self.more(out, table.more);
     }
 
     /// Writes `table` with each label above its figures, which are named, as its columns don't
     /// fit beside each other.
-    fn list(&self, out: &mut Vec<u8>, table: &Table, labels: Vec<Cell>) {
+    fn list(&self, out: &mut Vec<u8>, table: &Table) {
         self.theme.paint(out, Ink::Strong, &table.title);
         out.push(b'\n');
         let width = self.width.map(|width| width.saturating_sub(2 * GAP));
-        for (row, label) in table.rows.iter().zip(labels) {
+        for row in &table.rows {
+            let label = self.label(row, table.labels, self.width.unwrap_or(usize::MAX));
             beside(out, self.theme, b"", &[label]);
             let named = (table.headers.iter().zip(&row.figures))
                 .filter(|(_, figure)| figure.is_some())
@@ -632,16 +522,14 @@ impl<'a> Report<'a> {
     fn more(&self, out: &mut Vec<u8>, more: usize) {
         if more > 0 {
             let more = format!("{} more; --top sets how many show", grouped(more));
-            self.remark(out, Ink::Quiet, None, &more);
+            self.remark(out, Ink::Quiet, &more);
         }
     }
 
-    /// Writes `text`, which wraps at any space, after its `title`.
-    fn remark(&self, out: &mut Vec<u8>, ink: Ink, title: Option<&str>, text: &str) {
-        let title = title.map(|title| (Ink::Strong, title.to_owned()));
+    /// Writes `text`, which wraps at any space.
+    fn remark(&self, out: &mut Vec<u8>, ink: Ink, text: &str) {
         let words = text.split(' ').map(|word| (ink, word.to_owned()));
-        let words = title.into_iter().chain(words).collect();
-        sentence(out, self.theme, self.width, words);
+        sentence(out, self.theme, self.width, words.collect());
     }
 }
 
@@ -661,28 +549,16 @@ fn shown_figure(figure: Option<usize>) -> String {
     figure.map_or_else(|| "-".to_owned(), grouped)
 }
 
-/// Bars for the first figures of `rows` in `room` columns, exact to half a column: an amount
-/// too small for that has none. There are no bars at all where they would not compare rows,
-/// as all are equal or most too small.
-fn bars(rows: &[Row], room: Option<usize>) -> Vec<String> {
-    let width = room.map_or(BAR_WIDTH, |room| room.min(BAR_WIDTH));
-    let amounts = || {
-        rows.iter()
-            .filter_map(|row| row.figures[0])
-            .filter(|&amount| amount > 0)
-    };
+/// Bars for the first figures of `rows` in `room` columns, if there are enough of those and
+/// the figures differ.
+fn bars(rows: &[Row], room: usize) -> Vec<String> {
+    let width = room.min(BAR_WIDTH);
+    let amounts = || rows.iter().filter_map(|row| row.figures[0]);
     let most = amounts().max().unwrap_or(0);
-    let halves = |amount: usize| (4 * width * amount + most) / (2 * most);
-    if width < MIN_BAR
-        || amounts().all(|amount| amount == most)
-        || 2 * amounts().filter(|&amount| halves(amount) < 2).count() > amounts().count()
-    {
+    if width < MIN_BAR || amounts().all(|amount| amount == most) {
         return Vec::new();
     }
-    let bars = rows.iter().map(|row| {
-        let halves = halves(row.figures[0].unwrap_or(0));
-        BAR.repeat(halves / 2) + if halves % 2 == 1 { HALF_BAR } else { "" }
-    });
+    let bars = amounts().map(|amount| BAR.repeat((width * amount + most / 2) / most));
     bars.collect()
 }
 
@@ -905,19 +781,10 @@ mod tests {
                     figures: vec![Some(amount)],
                 })
                 .collect();
-            super::bars(&rows, Some(8))
+            super::bars(&rows, 8)
         };
 
-        assert_eq!(
-            bars(&[80, 40, 5, 1]),
-            [
-                "\u{2501}".repeat(8),
-                "\u{2501}".repeat(4),
-                HALF_BAR.to_owned(),
-                String::new()
-            ]
-        );
-        assert!(bars(&[5000, 80, 2, 1]).is_empty());
+        assert_eq!(bars(&[80, 40, 1]), [8, 4, 0].map(|len| BAR.repeat(len)));
         assert!(bars(&[3, 3]).is_empty());
         assert!(bars(&[]).is_empty());
     }
@@ -957,18 +824,6 @@ mod tests {
         assert_eq!(report.matches("two.log").count(), 1, "{report}");
         assert!(
             report.contains("two.log\n    total  4\n    ERROR  4\n"),
-            "{report}"
-        );
-    }
-
-    #[test]
-    fn narrow_terminals_get_figures_below_labels() {
-        let report = print(&["files", "compare", "dirs"], Some(27), false);
-
-        assert!(report.lines().all(|line| columns(line) <= 27), "{report}");
-        assert!(
-            report
-                .contains("By pattern\n  total  ERROR  WARN\nlogs/two.log\n      4      4     0\n"),
             "{report}"
         );
     }

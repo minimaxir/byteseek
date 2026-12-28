@@ -7,6 +7,7 @@ use std::cmp::Reverse;
 use std::iter;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -14,9 +15,8 @@ use memchr::memchr_iter;
 
 use crate::cli::args::Mode;
 use crate::cli::changed::LastChange;
-use crate::cli::fit::{ELLIPSIS, Excerpts, TAB_WIDTH, char_columns, columns, excerpts};
+use crate::cli::fit::{ELLIPSIS, TAB_WIDTH, char_columns, columns, excerpts};
 use crate::cli::layout::{Glyph, HANG, by_word, columns_of, draw, glyphs, picture, prose, rows};
-use crate::cli::links::{FileLinks, LinkFormat, linked};
 use crate::cli::style::{Ink, Theme};
 use crate::cli::walk::STDIN_NAME;
 use crate::reporting::append_byte_size;
@@ -35,17 +35,8 @@ pub const MOST_ROWS: usize = 3;
 /// Columns of a line that is shown whole however many rows it takes, as most of a log are: what
 /// is left out of one could be what happened, or where.
 const WHOLE_LINE: usize = 640;
-/// Fewest columns shown of a longer line.
+/// Columns shown of a longer line, or more if they fill no more than a few rows.
 const CUT_LINE: usize = WHOLE_LINE / 2;
-/// Most columns of a level of indentation that is made narrow.
-const NARROW_LEVEL: usize = 2;
-/// Most columns of a step in indentation that is not a level.
-const SMALL_STEP: usize = 3;
-/// Columns set aside for how many matches a cut line hides, and for only the number.
-const HIDDEN_ROOM: usize = 14;
-const HIDDEN_NUMBER_ROOM: usize = 5;
-/// Fewest columns of a cut line that says more than the number.
-const WORDY_ROOM: usize = 48;
 /// Columns that counts of `-c` are aligned to.
 const COUNT_WIDTH: usize = 7;
 /// Searches that take less say nothing about it.
@@ -209,8 +200,6 @@ pub struct Room {
 pub struct Pretty<'a> {
     /// The look of what is written.
     pub theme: &'a Theme,
-    /// Where paths and line numbers link to.
-    pub links: &'a LinkFormat,
     /// Terminal columns, if stdout is a terminal; longer lines wrap or are cut to fit.
     pub width: Option<usize>,
     /// How much of long lines is shown on a terminal.
@@ -219,8 +208,6 @@ pub struct Pretty<'a> {
     pub trim: bool,
     /// Several files may be searched, so that each says what was found in it.
     pub several: bool,
-    /// Lines, or matches in structured documents, after which a file's search stops.
-    pub max_count: Option<usize>,
     /// Show line numbers.
     pub numbers: bool,
     /// Show columns after line numbers.
@@ -271,8 +258,6 @@ pub struct Totals {
     pub errors: usize,
     /// Lines were asked for, not matches.
     pub counts_lines: bool,
-    /// Where each file's search stopped.
-    pub max_count: Option<usize>,
 }
 
 impl Totals {
@@ -304,12 +289,6 @@ impl Totals {
                     _ if !found => format!("of {}", grouped(self.files)),
                     matched => format!("in {} of {files}", grouped(matched)),
                 },
-            ));
-        }
-        if let Some(most) = self.max_count.filter(|_| found) {
-            phrases.push((
-                Ink::Quiet,
-                format!("(-m stops each file at {})", grouped(most)),
             ));
         }
         if self.errors > 0 {
@@ -442,21 +421,38 @@ impl LineStarts {
     }
 }
 
-/// Columns that `bytes` take on a terminal, without their escapes.
-fn visible_columns(bytes: &[u8]) -> usize {
-    let text = String::from_utf8_lossy(bytes);
-    let mut visible = 0;
-    for (index, part) in text.split('\x1b').enumerate() {
-        // An escape is a link, which its end follows as an escape of its own, or a look.
-        let shown = match part.as_bytes().first() {
-            _ if index == 0 => part,
-            Some(b'\\') => &part[1..],
-            Some(b'[') => part.split_once('m').map_or("", |(_, shown)| shown),
-            _ => "",
-        };
-        visible += columns(shown);
+/// This machine's name, which file URLs carry so a terminal can tell a file on another
+/// machine, as over SSH, from a local one.
+static HOST: LazyLock<String> =
+    LazyLock::new(|| gethostname::gethostname().to_string_lossy().into_owned());
+
+/// `path` on `host` as a `file://` URL, percent-encoding all but unreserved bytes and
+/// separators.
+fn file_url(host: &str, path: &Path) -> Option<String> {
+    let absolute = std::path::absolute(path).ok()?;
+    let mut url = String::from("file://");
+    for &byte in (host.as_bytes().iter()).chain(absolute.as_os_str().as_encoded_bytes()) {
+        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
+            url.push(char::from(byte));
+        } else {
+            url.push_str(&format!("%{byte:02X}"));
+        }
     }
-    visible
+    Some(url)
+}
+
+/// Columns that a heading takes on a terminal, where its colors and link take none.
+fn visible_columns(heading: &[u8]) -> usize {
+    let text = String::from_utf8_lossy(heading);
+    let parts = text
+        .split('\x1b')
+        .map(|part| match part.as_bytes().first() {
+            Some(b']') => 0,
+            Some(b'\\') => columns(&part[1..]),
+            Some(b'[') => part.split_once('m').map_or(0, |(_, shown)| columns(shown)),
+            _ => columns(part),
+        });
+    parts.sum()
 }
 
 /// The parts of a text to mark, sorted and without overlaps. Where matches overlap, the
@@ -509,52 +505,43 @@ impl Pretty<'_> {
         self.theme.paint(out, ink, text);
     }
 
-    /// The links to the file at `path`, if the output can have any.
-    fn file_links(&self, path: &[u8]) -> Option<FileLinks> {
-        if !self.theme.links || path == STDIN_NAME {
-            return None;
-        }
-        (self.links).to_file(Path::new(String::from_utf8_lossy(path).as_ref()))
-    }
-
-    /// The links to lines of the file at `path`, if the output can have any.
-    pub fn line_links(&self, path: &[u8]) -> Option<FileLinks> {
-        self.file_links(path).filter(FileLinks::tell_lines_apart)
-    }
-
-    /// Writes `path` with a quiet directory and a strong name, as a link to `place`. It is
+    /// Writes `path` with a quiet directory and a strong name, as a link to the file. It is
     /// never cut: another file's might then look the same.
-    fn path(&self, out: &mut Vec<u8>, path: &[u8], (line, column): (usize, usize)) {
+    fn path(&self, out: &mut Vec<u8>, path: &[u8]) {
         let text = String::from_utf8_lossy(path);
-        let links = self.file_links(path);
-        let url = links.map(|links| links.to_place(line, column));
-        linked(out, url.as_deref(), |out| {
-            let (directory, name) = text.split_at(text.rfind('/').map_or(0, |slash| slash + 1));
-            self.paint(out, Ink::Quiet, directory);
-            self.paint(out, Ink::Strong, name);
-        });
+        let url = (self.theme.links && path != STDIN_NAME)
+            .then(|| file_url(&HOST, Path::new(text.as_ref())))
+            .flatten();
+        if let Some(url) = &url {
+            out.extend_from_slice(format!("\x1b]8;;{url}\x1b\\").as_bytes());
+        }
+        let (directory, name) = text.split_at(text.rfind('/').map_or(0, |slash| slash + 1));
+        self.paint(out, Ink::Quiet, directory);
+        self.paint(out, Ink::Strong, name);
+        if url.is_some() {
+            out.extend_from_slice(b"\x1b]8;;\x1b\\");
+        }
     }
 
-    /// Writes a file's heading: its path, which links to `place`, then what was found in it.
-    pub fn header(&self, out: &mut Vec<u8>, path: &[u8], place: (usize, usize), found: &str) {
+    /// Writes a file's heading: its path, then what was found in it.
+    pub fn header(&self, out: &mut Vec<u8>, path: &[u8], found: &str) {
         if !self.headings {
             return;
         }
-        self.path(out, path, place);
+        self.path(out, path);
         if !found.is_empty() {
             self.paint(out, Ink::Quiet, &format!("  {found}"));
         }
         out.push(b'\n');
     }
 
-    /// Writes when a file last changed, to end its `heading` if there is room.
+    /// Writes when a file last changed, to end its `heading` if that has room for it.
     pub fn last_change(&self, out: &mut Vec<u8>, heading: &[u8], change: LastChange) {
         let separator = if self.several { ", " } else { "  " };
-        // Output that is kept needs a time that stays true.
-        let change = change.describe_local(self.width.is_some());
-        let taken = visible_columns(heading) + separator.len() + change.len();
+        let change = format!("{separator}{}", change.describe_local());
+        let taken = visible_columns(heading) + change.len();
         if self.width.is_none_or(|width| taken <= width) {
-            self.paint(out, Ink::Quiet, &format!("{separator}{change}"));
+            self.paint(out, Ink::Quiet, &change);
         }
     }
 
@@ -562,17 +549,6 @@ impl Pretty<'_> {
     pub fn found_in_file(&self, lines: usize, matches: usize) -> String {
         if !self.several {
             return String::new();
-        }
-        let counted = if lines > 0 { lines } else { matches };
-        if self.max_count == Some(counted) {
-            return match (lines, counted) {
-                // Those that `-v` selects have no matches.
-                _ if matches == 0 => format!("first {}", plural(counted, "line", "lines")),
-                (0, 1) => "first match".to_owned(),
-                (0, _) => format!("first {} matches", grouped(counted)),
-                (_, 1) => "first matching line".to_owned(),
-                _ => format!("first {} matching lines", grouped(counted)),
-            };
         }
         let found = plural(matches, "match", "matches");
         match (lines, matches) {
@@ -586,7 +562,7 @@ impl Pretty<'_> {
     /// before it, or else under a heading with `path`.
     pub fn binary(&self, out: &mut Vec<u8>, path: Option<&[u8]>, offset: usize) {
         match path {
-            Some(path) => self.header(out, path, (1, 1), "binary file matches"),
+            Some(path) => self.header(out, path, "binary file matches"),
             None => {
                 let offset = grouped(offset);
                 let from =
@@ -617,18 +593,9 @@ impl Pretty<'_> {
 
     /// Writes the number column, `width` wide, and the `bar` in its ink that tells a line with
     /// a match from context, with or without color.
-    pub fn margin(
-        &self,
-        out: &mut Vec<u8>,
-        width: usize,
-        place: &str,
-        bar: Option<Ink>,
-        url: Option<&str>,
-    ) {
+    pub fn margin(&self, out: &mut Vec<u8>, width: usize, place: &str, bar: Option<Ink>) {
         out.extend(iter::repeat_n(b' ', width - place.len()));
-        linked(out, url.filter(|_| !place.is_empty()), |out| {
-            self.paint(out, Ink::Quiet, place);
-        });
+        self.paint(out, Ink::Quiet, place);
         if width > 0 {
             out.push(b' ');
         }
@@ -643,7 +610,7 @@ impl Pretty<'_> {
     /// What starts the other rows of a line, under its margin.
     pub fn lead(&self, width: usize, bar: Option<Ink>) -> Vec<u8> {
         let mut lead = Vec::new();
-        self.margin(&mut lead, width, "", bar, None);
+        self.margin(&mut lead, width, "", bar);
         lead
     }
 
@@ -674,7 +641,7 @@ impl Pretty<'_> {
 
     /// Writes `text` in `base` ink with `matches` marked, showing control characters as
     /// symbols. Text that is wider than its row wraps; of text wider than all of `room`,
-    /// [`excerpts`] are shown, then how many matches they leave out.
+    /// [`excerpts`] are shown.
     pub fn text(
         &self,
         out: &mut Vec<u8>,
@@ -683,14 +650,17 @@ impl Pretty<'_> {
         base: Ink,
         (lead, room): (&[u8], Option<Room>),
     ) {
-        let glyphs = self.glyphs(text, matches, base, room);
+        let mut glyphs = self.glyphs(text, matches, base, room);
         let Some(room) = room else {
             return draw(out, self.theme, &glyphs);
         };
         let indent = (glyphs.iter())
             .take_while(|glyph| glyph.character == ' ')
             .count();
-        let hang = if indent == glyphs.len() { 0 } else { indent }.min(room.columns / 3) + HANG;
+        // Deeper indentation would leave rows empty.
+        let most_indent = room.columns * 3 / 4;
+        glyphs.drain(..indent.saturating_sub(most_indent));
+        let hang = indent.min(room.columns / 3) + HANG;
         let rows = rows(&glyphs, room.columns, room.columns - hang, prose);
         for (index, row) in rows.into_iter().enumerate() {
             if index > 0 {
@@ -712,11 +682,8 @@ impl Pretty<'_> {
     ) -> Vec<Glyph> {
         let characters: Vec<(usize, char)> = text.char_indices().collect();
         let most = room.map_or(usize::MAX, |room| room.most);
-        let Excerpts { shown, hidden } = if room.is_none_or(|room| columns(text) <= room.whole) {
-            Excerpts {
-                shown: iter::once(0..characters.len()).collect(),
-                hidden: 0,
-            }
+        let shown = if room.is_none_or(|room| columns(text) <= room.whole) {
+            iter::once(0..characters.len()).collect()
         } else {
             let offsets: Vec<usize> = iter::once(0)
                 .chain(characters.iter().scan(0, |column, &(_, character)| {
@@ -734,16 +701,11 @@ impl Pretty<'_> {
                 })
                 .collect();
             ranges.sort_by_key(|(range, _)| (range.start, range.end));
-            let reserved = match ranges.len() {
-                0 | 1 => 0,
-                _ if most < WORDY_ROOM => HIDDEN_NUMBER_ROOM,
-                _ => HIDDEN_ROOM,
-            };
             let starts_word = |at: usize| {
                 let before = at.checked_sub(1).map(|before| characters[before].1);
                 before.is_none_or(|before| !before.is_alphanumeric())
             };
-            excerpts(&offsets, starts_word, &ranges, most - reserved)
+            excerpts(&offsets, starts_word, &ranges, most)
         };
         let quiet = |character| Glyph {
             character,
@@ -777,25 +739,17 @@ impl Pretty<'_> {
         if written < characters.len() {
             glyphs.extend(ELLIPSIS.chars().map(quiet));
         }
-        if hidden > 0 {
-            let hidden = if most < WORDY_ROOM {
-                format!(" +{}", grouped(hidden))
-            } else {
-                format!(" +{}", plural(hidden, "match", "matches"))
-            };
-            glyphs.extend(hidden.chars().map(quiet));
-        }
         glyphs
     }
 
     /// Writes a file's selected lines and their context under a heading, with a row for each
     /// gap between them.
     pub fn lines(&self, out: &mut Vec<u8>, path: &[u8], lines: &[Line]) {
-        let unstyled: Vec<_> = (lines.iter())
-            .map(|line| unstyled(line.text, line.matches))
+        let changed: Vec<_> = (lines.iter())
+            .map(|line| self.changed(line.text, line.matches))
             .collect();
-        let lines: Vec<Line> = (lines.iter().zip(&unstyled))
-            .map(|(line, unstyled)| line.with(unstyled))
+        let lines: Vec<Line> = (lines.iter().zip(&changed))
+            .map(|(line, changed)| line.with(changed))
             .collect();
         let selected = || lines.iter().filter(|line| line.selected);
         let matches = selected()
@@ -805,13 +759,8 @@ impl Pretty<'_> {
         let mut numbers: Vec<usize> = selected().map(|line| line.number).collect();
         numbers.dedup();
         let found = self.found_in_file(numbers.len(), matches);
-        let first = selected().next();
-        let first = first.map_or((1, 1), |line| {
-            (line.number, line.first_column().unwrap_or(1))
-        });
-        self.header(out, path, first, &found);
+        self.header(out, path, &found);
 
-        let links = self.line_links(path);
         let mut places: Vec<String> = lines.iter().map(|line| self.place(line)).collect();
         let width = Self::margin_width(places.iter());
         for index in (1..places.len()).rev() {
@@ -819,90 +768,55 @@ impl Pretty<'_> {
                 places[index].clear();
             }
         }
-        let row = self.line_room(width);
-        let indented = self.reindented(&lines, row.map(|row| row.columns));
-        let lines: Vec<Line> = (lines.iter().zip(&indented))
-            .map(|(line, indented)| line.with(indented))
-            .collect();
+        let room = self.line_room(width);
         let mut next_place = places.iter();
         let mut last: Option<usize> = None;
         for hunk in lines.chunk_by(|one, other| one.number + 1 >= other.number) {
             let skipped = last.map_or(0, |last| hunk[0].number.saturating_sub(last + 1));
             // Without context, that lines lie between matches goes without saying.
             if skipped > 0 && !hunk.iter().all(|line| line.selected) {
-                self.margin(out, width, "", None, None);
+                self.margin(out, width, "", None);
                 let skipped = plural(skipped, "line", "lines");
                 self.paint(out, Ink::Quiet, &format!("{ELLIPSIS} {skipped}"));
                 out.push(b'\n');
             }
             last = hunk.last().map(|line| line.number);
             for line in hunk {
-                let column = line.first_column().unwrap_or(1);
-                let url = links
-                    .as_ref()
-                    .map(|links| links.to_place(line.number, column));
                 let place = next_place.next().map_or("", String::as_str);
                 let first = line.matches.iter().min_by_key(|found| found.start);
                 let bar = line.selected.then(|| {
                     // Lines selected by `-v` or `NOT` alone have no match to take a color from.
                     first.map_or(Ink::Quiet, |found| Ink::Bar(found.pattern_index))
                 });
-                self.margin(out, width, place, bar, url.as_deref());
+                self.margin(out, width, place, bar);
                 let base = if line.selected {
                     Ink::Plain
                 } else {
                     Ink::Context
                 };
                 let lead = self.lead(width, bar);
-                let room = self.line_room(width);
                 self.text(out, line.text, line.matches, base, (&lead, room));
                 out.push(b'\n');
             }
         }
     }
 
-    /// The lines whose indentation has to change for rows of `row` columns, with their matches.
-    /// Lines keep it relative to all others under the heading: if some don't fit, all lose what
-    /// they share, and if what is left takes over a third of a row, each level becomes narrow.
-    fn reindented(&self, lines: &[Line], row: Option<usize>) -> Vec<Option<(String, Vec<Match>)>> {
-        let mut levels: Vec<usize> = (lines.iter())
-            .filter_map(|line| indent_of(line.text).map(|(_, columns)| columns))
-            .collect();
-        levels.sort_unstable();
-        levels.dedup();
-        let row = row.filter(|&row| lines.iter().any(|line| columns(line.text) > row));
-        let shared = levels.first().copied().unwrap_or(0);
-        let deepest = levels.last().map_or(0, |last| last - shared);
-        let narrow = (row.map(|row| row / 3))
-            .filter(|&most| deepest > most)
-            .map(|most| narrowed(&levels, most));
-        let new_indent = |indent: usize| match (self.trim, row, &narrow) {
-            (true, ..) => 0,
-            (_, None, _) => indent,
-            (_, _, None) => indent - shared,
-            (_, _, Some(narrow)) => narrow[levels.partition_point(|&level| level < indent)],
-        };
-        let reindented = lines.iter().map(|line| {
-            let (len, indent) = indent_of(line.text)?;
-            let new = new_indent(indent);
-            let moved = |at: usize| {
-                if at < len {
-                    at.min(new)
-                } else {
-                    at - len + new
-                }
-            };
-            (new != indent).then(|| {
-                let matches = line.matches.iter().map(|found| Match {
-                    start: moved(found.start),
-                    end: moved(found.end),
-                    pattern_index: found.pattern_index,
-                });
-                let text = format!("{}{}", " ".repeat(new), &line.text[len..]);
-                (text, matches.collect())
-            })
+    /// `text` as it is shown, and `matches` in that, if it isn't shown as it is.
+    fn changed(&self, text: &str, matches: &[Match]) -> Option<(String, Vec<Match>)> {
+        let unstyled = unstyled(text, matches);
+        if !self.trim {
+            return unstyled;
+        }
+        let (text, matches) =
+            (unstyled.as_ref()).map_or((text, matches), |(text, matches)| (text, matches));
+        let trimmed = text.trim_start();
+        let indent = text.len() - trimmed.len();
+        let moved = matches.iter().map(|found| Match {
+            start: found.start.saturating_sub(indent),
+            end: found.end.saturating_sub(indent),
+            pattern_index: found.pattern_index,
         });
-        reindented.collect()
+        Some((trimmed.to_owned(), moved.collect()))
     }
 
     /// Writes each match on its own row under a heading.
@@ -923,20 +837,12 @@ impl Pretty<'_> {
                 pieces.push((piece, *found, place));
             }
         }
-        let first = pieces.first().map_or((1, 1), |(piece, ..)| {
-            (piece.number, piece.column.unwrap_or(1))
-        });
         let lines = lines.iter().filter(|line| !line.matches.is_empty()).count();
-        self.header(out, path, first, &self.found_in_file(lines, pieces.len()));
-        let links = self.line_links(path);
+        self.header(out, path, &self.found_in_file(lines, pieces.len()));
         let width = Self::margin_width(pieces.iter().map(|(.., place)| place));
         for (piece, found, place) in &pieces {
-            let column = piece.column.unwrap_or(1);
-            let url = links
-                .as_ref()
-                .map(|links| links.to_place(piece.number, column));
             let bar = Some(Ink::Bar(found.pattern_index));
-            self.margin(out, width, place, bar, url.as_deref());
+            self.margin(out, width, place, bar);
             let text = String::from_utf8_lossy(&piece.text.as_bytes()[found.start..found.end]);
             let whole = vec![Match {
                 start: 0,
@@ -966,7 +872,7 @@ impl Pretty<'_> {
 
     /// Writes a matching file's path.
     pub fn file(&self, out: &mut Vec<u8>, path: &[u8]) {
-        self.path(out, path, (1, 1));
+        self.path(out, path);
         out.push(b'\n');
     }
 
@@ -996,7 +902,6 @@ impl Pretty<'_> {
             files: load(&tally.files),
             errors: load(&tally.errors),
             counts_lines: mode == Mode::Count,
-            max_count: self.max_count,
         };
         let mut phrases = totals.phrases();
         if took >= LONG_SEARCH {
@@ -1016,31 +921,18 @@ impl Pretty<'_> {
     }
 }
 
-/// The length of the escape that `text` starts with, if it is one that shows nothing: of a
-/// color, a link, a title, a character set, or the cursor.
+/// The length of the escape that `text` starts with, if it is one of a color or the cursor.
 fn escape_len(text: &str) -> Option<usize> {
-    let rest = text.strip_prefix('\x1b')?;
-    let len = match rest.as_bytes().first()? {
-        b']' => {
-            let (end, terminator) = rest.match_indices(['\x07', '\x1b']).next()?;
-            let is_whole = terminator == "\x07" || rest[end..].starts_with("\x1b\\");
-            is_whole.then_some(end + if terminator == "\x07" { 1 } else { 2 })?
-        }
-        b'[' => {
-            let end = rest[1..].find(|byte: char| !matches!(byte, ' '..='?'))? + 1;
-            matches!(rest.as_bytes()[end], b'@'..=b'~').then_some(end + 1)?
-        }
-        b'(' | b')' => rest
-            .as_bytes()
-            .get(1)?
-            .is_ascii_alphanumeric()
-            .then_some(2)?,
-        _ => return None,
-    };
-    Some(1 + len)
+    // `tput sgr0` selects ASCII before it resets colors.
+    if text.starts_with("\x1b(B") {
+        return Some("\x1b(B".len());
+    }
+    let codes = text.strip_prefix("\x1b[")?;
+    let end = codes.find(|byte: char| !matches!(byte, ' '..='?'))?;
+    matches!(codes.as_bytes()[end], b'@'..=b'~').then_some("\x1b[".len() + end + 1)
 }
 
-/// `text` without the escapes that show nothing, as in the logs of many programs, and `matches`
+/// `text` without the escapes that color the logs of many programs, and `matches`
 /// in what is left.
 ///
 /// # Returns
@@ -1082,33 +974,6 @@ fn unstyled(text: &str, matches: &[Match]) -> Option<(String, Vec<Match>)> {
     (!hidden).then_some((plain, moved))
 }
 
-/// Where each of the `levels` of indentation goes so that the deepest takes `most` columns, if
-/// they fit. Steps too small for a level, as of comments and aligned text, stay as they are.
-fn narrowed(levels: &[usize], most: usize) -> Vec<usize> {
-    let moved = |level_width: usize, kept: usize| -> Vec<usize> {
-        let steps = levels.windows(2).map(|pair| pair[1] - pair[0]);
-        let steps = steps.map(|step| if step > kept { level_width } else { step });
-        let places = steps.scan(0, |place, step| {
-            *place += step;
-            Some(*place)
-        });
-        iter::once(0).chain(places).collect()
-    };
-    let ways = [(NARROW_LEVEL, SMALL_STEP), (1, SMALL_STEP), (1, 0)];
-    let ways = ways.map(|(level_width, kept)| moved(level_width, kept));
-    let fits = |places: &Vec<usize>| places.last().is_none_or(|&last| last <= most);
-    let [.., narrowest] = &ways;
-    (ways.iter().find(|places| fits(places)))
-        .unwrap_or(narrowest)
-        .clone()
-}
-
-/// The whitespace that starts `text`, in bytes and columns, unless there is nothing else.
-fn indent_of(text: &str) -> Option<(usize, usize)> {
-    let len = text.len() - text.trim_start().len();
-    (len < text.len()).then(|| (len, columns(&text[..len])))
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::LazyLock;
@@ -1117,17 +982,14 @@ mod tests {
 
     static PLAIN: LazyLock<Theme> = LazyLock::new(Theme::default);
     static MARKED: LazyLock<Theme> = LazyLock::new(Theme::marked);
-    static LINKS: LazyLock<LinkFormat> = LazyLock::new(LinkFormat::default);
 
     fn uncolored() -> Pretty<'static> {
         Pretty {
             theme: &PLAIN,
-            links: &LINKS,
             width: None,
             limit: Limit::Rows,
             trim: false,
             several: true,
-            max_count: None,
             numbers: true,
             columns: false,
             headings: true,
@@ -1267,23 +1129,16 @@ mod tests {
     }
 
     #[test]
-    fn long_text_shows_its_start_and_says_what_it_hides() {
-        let filler = "a".repeat(40);
-        let text = format!("start {}", format!("{filler} hit ").repeat(20));
-        let spans: Vec<_> = (text.match_indices("hit"))
-            .map(|(start, hit)| (start, start + hit.len()))
-            .collect();
+    fn lines_can_lose_what_starts_them() {
+        let pretty = Pretty {
+            trim: true,
+            ..uncolored()
+        };
 
-        assert_eq!(cut(&text, &spans, 1000).replace("<0:hit>", "hit"), text);
-        for room in [50, 60, 70] {
-            let some = cut(&text, &spans, room);
-            let shown = some.matches("<0:hit>").count();
-            assert!(some.starts_with("start"), "{some}");
-            assert!(
-                some.ends_with(&format!(" +{} matches", 20 - shown)),
-                "{some}"
-            );
-        }
+        assert_eq!(
+            pretty.changed("\t \x1b[1mhit\x1b[0m", &[span(6, 9, 0)]),
+            Some(("hit".to_owned(), vec![span(0, 3, 0)]))
+        );
     }
 
     #[test]
@@ -1316,31 +1171,27 @@ mod tests {
 
         assert_eq!(
             render(|out| pretty.lines(out, b"f", &lines)),
-            "f  1 line\n  1 \u{258e} let value = one.\n    \u{258e}   two(three);\n  2   a context line \n        that is cut\n"
+            "f  1 line\n  1 \u{258e}         let value \n    \u{258e}         = one.two(\n    \u{258e}         three);\n  2           a context \n              line that \n              is cut\n"
         );
     }
 
     #[test]
-    fn deep_indentation_narrows_by_level() {
+    fn deep_indentation_leaves_no_row_empty() {
         let pretty = Pretty {
-            width: Some(29),
+            width: Some(25),
             ..uncolored()
         };
-        let lines = [
-            Line::selected(1, "    fn a() {", &[]),
-            Line::selected(2, "\t\t\t\t\tcall(first, second, third);", &[]),
-            Line::selected(3, "            }", &[]),
-        ];
+        let text = format!("{}hit", " ".repeat(60));
 
-        assert_eq!(
-            render(|out| pretty.lines(out, b"f", &lines)),
-            "f  3 lines\n  1 \u{258e} fn a() {\n  2 \u{258e}     call(first, second,\n    \u{258e}        third);\n  3 \u{258e}   }\n"
-        );
+        let output = render(|out| pretty.lines(out, b"f", &[Line::selected(1, &text, &[])]));
+
+        let indent = " ".repeat(14);
+        assert_eq!(output, format!("f  1 line\n  1 \u{258e} {indent}hit\n"));
     }
 
     #[test]
-    fn escapes_that_show_nothing_are_left_out() {
-        let text = "\x1b[1;31mERROR\x1b[0m \x1b[36mapi\x1b[0m down\x1b[2J";
+    fn escapes_of_colors_are_left_out() {
+        let text = "\x1b[1;31mERROR\x1b[0m \x1b[36mapi\x1b(B\x1b[m down\x1b[2J";
         let found = [span(7, 12, 0), span(22, 25, 1)];
 
         let (plain, moved) = unstyled(text, &found).expect("the text has escapes");
@@ -1349,11 +1200,6 @@ mod tests {
         assert_eq!(moved, [span(0, 5, 0), span(6, 9, 1)]);
         assert_eq!(unstyled(text, &[span(2, 6, 0)]), None);
         assert_eq!(unstyled("plain", &[]), None);
-        let linked = "see \x1b]8;;https://x.y\x1b\\docs\x1b]8;;\x07";
-        let (plain, _) = unstyled(linked, &[]).expect("the text has links");
-        assert_eq!(plain, "see docs");
-        let (plain, _) = unstyled("\x1b]0;ci\x07\x1b(Bok\x1bc", &[]).expect("the text has a title");
-        assert_eq!(plain, "ok\x1bc");
     }
 
     #[test]
@@ -1375,13 +1221,6 @@ mod tests {
             ]
         );
         assert_eq!(match_spans(&[span(3, 3, 0)]), []);
-    }
-
-    #[test]
-    fn links_take_no_columns() {
-        let linked = b"\x1b]8;;file:///d/f\x1b\\\x1b[2md/\x1b[0mf\x1b]8;;\x1b\\  1 line";
-
-        assert_eq!(visible_columns(linked), "d/f  1 line".len());
     }
 
     #[test]
@@ -1445,25 +1284,32 @@ mod tests {
     }
 
     #[test]
-    fn colored_paths_and_lines_link_to_their_files() {
+    fn colors_and_links_take_no_columns() {
+        let heading = b"\x1b]8;;file:///m\x1b\\\x1b[1mmain.rs\x1b[0m\x1b]8;;\x1b\\  1 line";
+
+        assert_eq!(visible_columns(heading), "main.rs  1 line".len());
+        assert_eq!(visible_columns(b"main.rs"), "main.rs".len());
+    }
+
+    #[test]
+    fn colored_paths_link_to_their_files() {
         let mut theme = Theme::default();
         theme.links = true;
-        let links = "x://{path}:{line}:{column}"
-            .parse()
-            .expect("the format is valid");
         let pretty = Pretty {
             theme: &theme,
-            links: &links,
             ..uncolored()
         };
 
-        let found = [span(2, 5, 0)];
-        let output =
-            render(|out| pretty.lines(out, b"/d/f", &[Line::selected(7, "a hit", &found)]));
+        let output = render(|out| pretty.file(out, b"/d/a b"));
 
         assert_eq!(
-            output,
-            "\u{1b}]8;;x:///d/f:7:3\u{1b}\\/d/f\u{1b}]8;;\u{1b}\\  1 match\n  \u{1b}]8;;x:///d/f:7:3\u{1b}\\7\u{1b}]8;;\u{1b}\\ \u{258e} a hit\n"
+            file_url("my host", Path::new("/d/a b")).as_deref(),
+            Some("file://my%20host/d/a%20b")
+        );
+        assert!(output.starts_with("\x1b]8;;file://"), "{output}");
+        assert!(
+            output.ends_with("/d/a%20b\x1b\\/d/a b\x1b]8;;\x1b\\\n"),
+            "{output}"
         );
     }
 

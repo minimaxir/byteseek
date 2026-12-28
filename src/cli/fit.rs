@@ -11,12 +11,12 @@ use crate::cli::layout::picture;
 pub const ELLIPSIS: &str = "\u{2026}";
 /// Columns a tab takes.
 pub const TAB_WIDTH: usize = 4;
-/// Most columns of a cut line's start that are always shown, enough for a timestamp and level.
+/// Most columns of a cut line's start before its matches, enough for a timestamp and level.
 const HEAD: usize = 72;
-/// Fewest columns shown on both sides of a match in a line that is cut.
-const AROUND: usize = 12;
-/// Matches of one line that are considered for showing.
-const MOST_EXCERPTS: usize = 32;
+/// Fewest columns that a match in a cut line gets with what is around it.
+const EXCERPT: usize = 16;
+/// Most columns of a match that a cut line keeps whole before it gives up its end or start.
+const WHOLE_MATCH: usize = 64;
 
 /// Display columns of `text` as rendered: tabs expanded, control characters as one symbol.
 pub fn columns(text: &str) -> usize {
@@ -49,18 +49,10 @@ pub fn split_leaf(path: &str) -> (&str, &str) {
     path.split_at(leaf)
 }
 
-/// What is shown of a line that is too long.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Excerpts {
-    /// Ranges of characters, in order.
-    pub shown: Vec<Range<usize>>,
-    /// Matches with no part in them.
-    pub hidden: usize,
-}
-
-/// Chooses what to show of a line that is too long: its start, which tells when and what,
-/// then a match of each pattern and what follows it, the line's end, then other matches, and
-/// what room is left closes gaps.
+/// Chooses what to show of a line that is too long: its start, which tells when and what, the
+/// first match of each pattern with some of what precedes it and more of what follows, which
+/// often explains it, and the line's end. In little room the line's end, then its start, make
+/// way for whole matches, but long matches are cut before they hide those of other patterns.
 ///
 /// # Arguments
 ///
@@ -68,125 +60,96 @@ pub struct Excerpts {
 /// * `starts_word` - Whether a word or the line's end starts at this character
 /// * `matches` - The matches as ranges of characters and their patterns, in order
 /// * `room` - The columns there are, for an ellipsis per piece left out as well
+///
+/// # Returns
+///
+/// Ranges of characters, in order.
 pub fn excerpts(
     offsets: &[usize],
     starts_word: impl Fn(usize) -> bool,
     matches: &[(Range<usize>, usize)],
     room: usize,
-) -> Excerpts {
+) -> Vec<Range<usize>> {
     let end = offsets.len() - 1;
-    let at_column = |column: usize| offsets.partition_point(|&offset| offset < column).min(end);
-    let gap_columns = |from: usize, to: usize| offsets[to] - offsets[from];
-    let cost = |shown: &[Range<usize>]| -> usize {
-        let text: usize = shown
-            .iter()
-            .map(|range| gap_columns(range.start, range.end))
-            .sum();
-        let nexts = shown.iter().skip(1).map(|range| range.start).chain([end]);
-        let gaps = shown
-            .iter()
-            .zip(nexts)
-            .filter(|(range, next)| range.end < *next);
-        text + gaps.count()
+    let last_by = |column: usize| offsets.partition_point(|&offset| offset <= column) - 1;
+    // The characters within `columns`, without parts of words unless those are long.
+    let within = |columns: Range<usize>, whole: Range<usize>| {
+        let start = offsets.partition_point(|&offset| offset < columns.start);
+        let until = last_by(columns.end);
+        let start_word = (start..whole.start.min(start + EXCERPT)).find(|&at| starts_word(at));
+        let end_word = (whole.end.max(until.saturating_sub(EXCERPT))..until + 1)
+            .rev()
+            .find(|&at| starts_word(at));
+        start_word.unwrap_or(start)..end_word.unwrap_or(until.max(whole.end))
     };
-    // Adds a range, joining the ones it meets.
-    let with = |shown: &[Range<usize>], range: Range<usize>| {
-        let mut joined: Vec<Range<usize>> = Vec::with_capacity(shown.len() + 1);
-        let at = shown.partition_point(|other| other.start <= range.start);
-        let ranges = shown[..at]
-            .iter()
-            .cloned()
-            .chain([range])
-            .chain(shown[at..].iter().cloned());
+    let tail = room / 6;
+    let mut firsts: Vec<&(Range<usize>, usize)> = Vec::new();
+    for found in matches {
+        if firsts.iter().all(|first| first.1 != found.1) {
+            firsts.push(found);
+        }
+    }
+    let head = if firsts.is_empty() {
+        room - tail - 1
+    } else {
+        HEAD.min(room / 3)
+    };
+    firsts.truncate((room.saturating_sub(1) / (EXCERPT + 1)).max(1));
+    // The first `head` and last `tail` columns, and `share` for each match with at least
+    // `whole` columns of it, joining pieces that meet.
+    let with = |(head, tail, whole): (usize, usize, usize), share: usize| {
+        let mut ranges = Vec::with_capacity(firsts.len() + 2);
+        if head > 0 {
+            ranges.push(within(0..head, 0..0));
+        }
+        if tail > 0 {
+            ranges.push(within(offsets[end] - tail..offsets[end], end..end));
+        }
+        ranges.extend(firsts.iter().map(|(span, _)| {
+            let column = offsets[span.start];
+            let most = last_by(column + whole);
+            let from = column.saturating_sub(share / 4);
+            within(from..from + share, span.start..span.end.min(most))
+        }));
+        ranges.sort_unstable_by_key(|range| range.start);
+        let mut shown: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
         for range in ranges {
-            match joined.last_mut().filter(|last| range.start <= last.end) {
+            match shown.last_mut().filter(|last| range.start <= last.end) {
                 Some(last) => last.end = last.end.max(range.end),
-                None => joined.push(range),
+                None => shown.push(range),
             }
         }
-        joined
+        shown
     };
-
-    let head = at_column(HEAD.min(room / 3));
-    let head = (1..=head).rev().find(|&at| starts_word(at)).unwrap_or(head);
-    let mut shown: Vec<Range<usize>> = iter::once(0..head).collect();
-    let is_first = |index: usize| {
-        let pattern = matches[index].1;
-        matches[..index].iter().all(|other| other.1 != pattern)
-    };
-    let considered = 0..matches.len().min(MOST_EXCERPTS);
-    let (firsts, others): (Vec<usize>, Vec<usize>) = considered.partition(|&index| is_first(index));
-    // A match with `before` and `after` columns of what is around it, in whole words.
-    let around = |span: &Range<usize>, before: usize, after: usize| {
-        let start = at_column(offsets[span.start].saturating_sub(before));
-        let start = (start..span.start).find(|&at| starts_word(at));
-        let until = at_column(offsets[span.end] + after).max(span.end);
-        let until = (span.end..=until).rev().find(|&at| starts_word(at));
-        start.unwrap_or(span.start)..until.unwrap_or(span.end)
-    };
-    let add = |shown: &mut Vec<Range<usize>>, range: Range<usize>| {
-        let more = with(shown, range);
-        let fits = cost(&more) <= room;
-        if fits {
-            *shown = more;
+    let fits = |shown: &Vec<Range<usize>>| {
+        let mut used = 0;
+        let mut last = 0;
+        for range in shown {
+            used += usize::from(range.start > last) + offsets[range.end] - offsets[range.start];
+            last = range.end;
         }
-        fits
+        used + usize::from(last < end) <= room
     };
-    for &index in &firsts {
-        let span = &matches[index].0;
-        let fits = add(&mut shown, around(span, AROUND, AROUND)) || add(&mut shown, span.clone());
-        if !fits && index == 0 {
-            // Even one match is too long, so its start is shown.
-            let left = room.saturating_sub(cost(&shown) + 2);
-            let until = at_column(offsets[span.start] + left).clamp(span.start, span.end);
-            shown = with(&shown, span.start..until);
-        }
-    }
-    // What is around a match often explains it, above all what follows, so it has first claim
-    // on the room that is left.
-    let left = room.saturating_sub(cost(&shown));
-    let share = 2 * left / (3 * firsts.len().max(1));
-    let (before, after) = (AROUND + share / 4, AROUND + share - share / 4);
-    for &index in &firsts {
-        add(&mut shown, around(&matches[index].0, before, after));
-    }
-    // Lines often end with what came of it all, which is worth more than repeated matches.
-    let tail = at_column(offsets[end].saturating_sub(room / 6));
-    let tail = (tail..end).find(|&at| starts_word(at)).unwrap_or(tail);
-    add(&mut shown, tail..end);
-    for index in others {
-        add(&mut shown, around(&matches[index].0, AROUND, AROUND));
-    }
-    // Room that is left closes the narrowest gaps, then narrows the first one from its start.
-    loop {
-        let left = room.saturating_sub(cost(&shown));
-        let nexts = shown.iter().skip(1).map(|range| range.start).chain([end]);
-        let gaps: Vec<(usize, usize)> = (shown.iter().zip(nexts))
-            .map(|(range, next)| (range.end, next))
-            .filter(|(from, to)| from < to)
-            .collect();
-        let narrowest = gaps.iter().min_by_key(|&&(from, to)| gap_columns(from, to));
-        let Some(&(from, to)) = narrowest else {
-            break;
-        };
-        if gap_columns(from, to) <= left + 1 {
-            shown = with(&shown, from..to);
-            continue;
-        }
-        let (from, _) = gaps[0];
-        let until = offsets.partition_point(|&offset| offset <= offsets[from] + left) - 1;
-        let near = from + (until - from) / 2;
-        let word = (near..=until).rev().find(|&at| starts_word(at));
-        shown = with(&shown, from..word.unwrap_or(until));
-        break;
-    }
-    let hidden = (matches.iter())
-        .filter(|(span, _)| {
-            let next = shown.partition_point(|range| range.end <= span.start);
-            shown.get(next).is_none_or(|range| range.start >= span.end)
+    let little = if room < 2 * HEAD { 0 } else { head };
+    let part = EXCERPT * 3 / 4;
+    let parts = [
+        (head, tail, WHOLE_MATCH),
+        (head, 0, WHOLE_MATCH),
+        (little, 0, WHOLE_MATCH),
+        (head, tail, part),
+        (head, 0, part),
+        (0, 0, part),
+    ];
+    let shares = || (EXCERPT..room + 1).step_by(room / 64 + 1).rev();
+    (parts.into_iter())
+        .flat_map(|parts| shares().map(move |share| (parts, share)))
+        .map(|(parts, share)| with(parts, share))
+        .find(|shown| !shown.is_empty() && fits(shown))
+        .unwrap_or_else(|| {
+            let start = firsts.first().map_or(0, |(span, _)| span.start);
+            let most = room.saturating_sub(2 * columns(ELLIPSIS));
+            iter::once(start..last_by(offsets[start] + most)).collect()
         })
-        .count();
-    Excerpts { shown, hidden }
 }
 
 /// How well a row can end after a character.
@@ -261,7 +224,7 @@ mod tests {
     use super::*;
 
     /// What [`excerpts`] shows of `text`, whose matches of `needles` are marked.
-    fn excerpt(text: &str, needles: &[&str], room: usize) -> (String, usize) {
+    fn excerpt(text: &str, needles: &[&str], room: usize) -> String {
         let mut matches: Vec<_> = (needles.iter().enumerate())
             .flat_map(|(pattern, needle)| {
                 let found = text.match_indices(needle);
@@ -270,7 +233,7 @@ mod tests {
             .collect();
         matches.sort_by_key(|(span, _)| span.start);
         let offsets: Vec<usize> = (0..=text.len()).collect();
-        let Excerpts { shown, hidden } = excerpts(
+        let shown = excerpts(
             &offsets,
             |at| !text[..at].ends_with(|last: char| last.is_alphanumeric()),
             &matches,
@@ -288,7 +251,7 @@ mod tests {
         if last < text.len() {
             cut.push_str(ELLIPSIS);
         }
-        (cut, hidden)
+        cut
     }
 
     #[test]
@@ -298,12 +261,67 @@ mod tests {
             "2026-12-27T09:00:15Z WARN job=1041 {filler} retry {filler} retry {filler} timeout {filler}"
         );
 
-        let (cut, hidden) = excerpt(&text, &["retry", "timeout"], 100);
+        let cut = excerpt(&text, &["retry", "timeout"], 100);
 
         assert!(cut.starts_with("2026-12-27T09:00:15Z WARN"), "{cut}");
         assert!(cut.contains("retry") && cut.contains("timeout"), "{cut}");
-        assert_eq!(hidden, 1, "{cut}");
         assert!(columns(&cut) <= 100, "{cut}");
+    }
+
+    #[test]
+    fn little_room_goes_to_matches_that_the_start_lacks() {
+        let filler = "-".repeat(60);
+        let text = format!("09:00 ERROR {filler} refused {filler}");
+
+        let cut = excerpt(&text, &["ERROR", "refused"], 60);
+
+        assert!(cut.contains("ERROR") && cut.contains("refused"), "{cut}");
+        let name = "eq_ignore_ascii_case";
+        let text = format!("{}window.{name}(needle) {filler}", " ".repeat(20));
+        assert!(excerpt(&text, &[name], 40).contains(name));
+    }
+
+    #[test]
+    fn the_least_room_shows_some_of_a_match() {
+        for text in [
+            format!("xxQ{}", "x".repeat(30)),
+            "pub fn builder() -> Q {}".to_owned(),
+        ] {
+            for room in 3..text.len() {
+                let cut = excerpt(&text, &["Q"], room);
+
+                assert!(cut.contains('Q') && columns(&cut) <= room, "{room}: {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn as_many_patterns_show_as_have_room() {
+        let names: Vec<String> = (0..16).map(|index| format!("k{index:02}_ZZZZ")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let text = format!("start {} end", names.join(&" w".repeat(100)));
+        for room in 18..400 {
+            let cut = excerpt(&text, &names, room);
+
+            let shown = names.iter().filter(|&&name| cut.contains(name)).count();
+            assert!(shown >= names.len().min((room - 1) / 17), "{room}: {cut}");
+            assert!(columns(&cut) <= room, "{room}: {cut}");
+        }
+    }
+
+    #[test]
+    fn long_matches_leave_room_for_others() {
+        let trace = "at Gateway.charge ".repeat(40);
+        let text = format!("09:00 INFO {trace} id=5b17 {trace} user=u_8812 {trace}");
+        for room in [80, 120, 320] {
+            let cut = excerpt(&text, &[&trace, "id=5b17", "u_8812"], room);
+
+            assert!(cut.starts_with("09:00 INFO at Gateway"), "{room}: {cut}");
+            assert!(
+                cut.contains("id=5b17") && cut.contains("u_8812"),
+                "{room}: {cut}"
+            );
+        }
     }
 
     #[test]
@@ -311,7 +329,7 @@ mod tests {
         let ids = "span=8f3a ".repeat(12);
         let text = format!("09:00 ERROR {ids}refused by db-7: it is in recovery mode {ids}");
 
-        let (cut, _) = excerpt(&text, &["refused"], 120);
+        let cut = excerpt(&text, &["refused"], 120);
 
         assert!(cut.starts_with("09:00 ERROR"), "{cut}");
         assert!(
@@ -331,7 +349,7 @@ mod tests {
             &[],
         ] {
             for room in 12..text.len() {
-                let (cut, _) = excerpt(&text, needles, room);
+                let cut = excerpt(&text, needles, room);
                 assert!(columns(&cut) <= room, "{room} {needles:?}: {cut}");
             }
         }

@@ -9,7 +9,6 @@ mod diagnostics;
 mod fit;
 mod inputs;
 mod layout;
-mod links;
 mod pieces;
 mod pretty;
 mod printer;
@@ -304,12 +303,10 @@ fn search(args: &Args) -> Result<u8> {
         .transpose()?;
     let pretty = (args.pretty() && report.is_none()).then(|| Pretty {
         theme: &theme,
-        links: args.link_format(),
         width,
         limit: args.line_look().0,
         trim: args.line_look().1,
         several: searches_several,
-        max_count: args.selection().max_count,
         numbers: printing.line_number,
         columns: printing.column,
         headings: printing.with_filename != Some(false),
