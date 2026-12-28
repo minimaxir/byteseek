@@ -20,8 +20,8 @@ enum YamlCursor {
 
 /// Walks libyaml events of the first document to find the span of the value at `segments`.
 /// Subtrees off the path are skipped by depth, and the walk ends once the collection holding
-/// the next segment closes without it. Returns `None` at a merge key on the path, which only
-/// the full parser applies.
+/// the next segment closes without it. Returns `None` at a merge key or an alias on the
+/// path, which only the full parser applies.
 pub(super) fn yaml_event_navigate(
     haystack: &str,
     segments: &[PathSegment],
@@ -122,6 +122,8 @@ pub(super) fn yaml_event_navigate(
                 value_on_path: false,
             },
             YamlEventData::SequenceStart { .. } => YamlCursor::Sequence { index: 0 },
+            // What an alias stands for has them.
+            YamlEventData::Alias { .. } => return None,
             // A scalar has no children to hold the remaining segments.
             _ => return Some(Ok(None)),
         });
@@ -134,7 +136,7 @@ pub(super) fn is_yaml_merge_event(data: &YamlEventData) -> bool {
 }
 
 /// Builds a jq-style path string such as `$.events[0].name`.
-pub(super) fn format_path_from_segments(segments: &[PathSegment]) -> String {
+pub(crate) fn format_path_from_segments(segments: &[PathSegment]) -> String {
     format_path_with_base(b"$", segments)
 }
 

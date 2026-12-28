@@ -199,22 +199,21 @@ impl PredicateNode for YamlNode {
 
     fn scalar<'node>(
         &'node self,
-        haystack: &'node str,
+        _haystack: &'node str,
     ) -> Result<ResolvedPredicateScalar<'node>, PredicateTypeError> {
         let YamlNodeData::Scalar { value, style } = &self.data else {
             return Err(PredicateTypeError::MissingScalar);
         };
         let (start, end) =
             yaml_document_byte_range(self).ok_or(PredicateTypeError::MissingScalar)?;
-        let node_text = &haystack[start..end];
-        let value = match classify_yaml_plain_scalar(node_text, *style) {
+        let value = match classify_yaml_plain_scalar(value, *style) {
             PlainYamlScalarKind::Null => PredicateValue::Null,
             // A key without a value has null.
             PlainYamlScalarKind::String if *style == YamlScalarStyle::Plain && value.is_empty() => {
                 PredicateValue::Null
             }
             PlainYamlScalarKind::Bool(value) => PredicateValue::Bool(value),
-            PlainYamlScalarKind::Number => PredicateValue::Number(parse_numeric_text(node_text)?),
+            PlainYamlScalarKind::Number => PredicateValue::Number(parse_numeric_text(value)?),
             PlainYamlScalarKind::String => PredicateValue::String(Cow::Borrowed(value.as_str())),
         };
         Ok(ResolvedPredicateScalar { start, end, value })

@@ -2180,6 +2180,31 @@ fn structured_json_lines_search_each_value_with_paths_from_its_root() {
 }
 
 #[test]
+fn exact_paths_lead_through_yaml_aliases() {
+    let document = "\
+base: &base
+  limits: {cpu: 500m}
+ports: &ports [80, 443]
+api: *base
+copy: *ports
+jobs:
+  - *base
+";
+    let hits = |pattern| structured_hits(StructuredMode::Yaml, pattern, document);
+
+    for path in ["$.api.limits.cpu", "$.jobs[0].limits.cpu"] {
+        assert_eq!(hits(path), [(path.into(), "500m".into())]);
+    }
+    assert_eq!(hits("$.copy[1]"), [("$.copy[1]".into(), "443".into())]);
+    assert_eq!(
+        hits("$.api.limits.cpu=500m"),
+        [("$.api.limits.cpu".into(), "500m".into())]
+    );
+    assert!(hits("$.api.limits.memory").is_empty());
+    assert!(hits("$.copy[2]").is_empty());
+}
+
+#[test]
 fn yaml_merge_keys_add_only_the_keys_a_mapping_lacks() {
     let document = "\
 .defaults: &defaults

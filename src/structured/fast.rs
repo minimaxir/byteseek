@@ -350,6 +350,15 @@ pub(super) fn make_structured_match<'a>(
     }
 }
 
+/// Whether the YAML text `bytes` has a `*` or `&` where an alias or anchor can start, and before
+/// a name.
+fn may_have_aliases(bytes: &[u8]) -> bool {
+    memchr::memchr2_iter(b'*', b'&', bytes).any(|at| {
+        let starts = at == 0 || matches!(bytes[at - 1], b' ' | b'\t' | b'\n' | b'[' | b'{' | b',');
+        starts && (bytes.get(at + 1)).is_some_and(|next| !next.is_ascii_whitespace())
+    })
+}
+
 impl StructuredEngine {
     pub(super) fn can_use_fast_predicates(&self, config: SearchConfig) -> bool {
         !self.compiled_predicates.is_empty()
@@ -429,6 +438,10 @@ impl StructuredEngine {
             return None;
         }
         let bytes = haystack.as_bytes();
+        // It also takes aliases and anchors for text.
+        if mode == StructuredMode::Yaml && may_have_aliases(bytes) {
+            return None;
+        }
         // Expands one monomorphized fold per format, keeping dispatch out of the callback.
         macro_rules! fold {
             ($lazy:literal, $scanner:path, [$($prefilter:expr)?],
