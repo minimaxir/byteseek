@@ -1,24 +1,96 @@
+mod anchors;
+mod expression;
+mod lines;
+mod parser;
+mod program;
+
+pub(crate) use anchors::BooleanLinePlan;
+
 use std::cmp::Reverse;
 use std::collections::HashMap;
-
-use grep_regex::RegexMatcher;
-use smallvec::SmallVec;
+use std::ops::Range;
+use std::sync::OnceLock;
 
 use crate::exact::{MultiPatternEngine, SinglePatternEngine};
-use crate::{Match, SearchConfig, SearchError, build_line_matcher, normalize_pattern};
+use crate::matcher::{count_lines, line_content_end};
+use crate::{CaseMode, Match, SearchConfig, SearchError, line_end_from, normalize_pattern};
 
+use anchors::{Anchor, anchors};
+use expression::Formula;
+use lines::{ChangedLines, TermAutomaton};
+use parser::parse_query;
+use program::{Program, Tally};
+
+/// Most terms looked for at once by a literal search. For more, the automaton is faster.
+const MAX_LITERAL_TERMS: usize = 32;
+
+/// Bytes of whole lines first searched for terms at once when a few lines may do.
+const FIRST_WINDOW_LEN: usize = 4 * 1024;
+/// Most bytes searched at once: enough for literal searches to be fast, and few enough for
+/// their results to stay in fast memory.
+const MAX_WINDOW_LEN: usize = 256 * 1024;
+
+/// Splits a haystack into windows of whole lines.
+#[derive(Debug)]
+struct Windows {
+    /// Where the next window starts.
+    from: usize,
+    /// Its length, which the end of a line then extends.
+    len: usize,
+}
+
+impl Windows {
+    /// Starts with a short window if the search `may_stop` early.
+    fn new(may_stop: bool) -> Self {
+        let len = if may_stop {
+            FIRST_WINDOW_LEN
+        } else {
+            MAX_WINDOW_LEN
+        };
+        Self { from: 0, len }
+    }
+
+    /// Skips to the line starting at `from`, unless a window reached it before.
+    fn start_at(&mut self, from: usize) {
+        self.from = self.from.max(from);
+    }
+
+    fn next(&mut self, haystack: &[u8]) -> Option<Range<usize>> {
+        let start = self.from;
+        if start >= haystack.len() {
+            return None;
+        }
+        let end = line_end_from(haystack, (start + self.len).min(haystack.len()));
+        self.from = end + 1;
+        self.len = (2 * self.len).min(MAX_WINDOW_LEN);
+        Some(start..end)
+    }
+}
+
+/// Finds the lines that boolean queries hold on.
+///
+/// Whatever the queries, a line without any of their terms has a known outcome, so only lines
+/// that differ from it are looked for: with a literal search for a few terms that all of them
+/// need, or else in one pass over all terms.
 pub(crate) struct BooleanQueryEngine {
-    patterns: Vec<CompiledBooleanPattern>,
-    term_lengths: Vec<usize>,
-    // A single term reuses its checker rather than building a second identical engine.
-    term_engine: Option<MultiPatternEngine>,
-    /// The term engine's configuration. Terms that can share bytes, like `cat` and
-    /// `category`, need overlapping search, or one would hide the other.
-    term_config: SearchConfig,
-    line_matcher: RegexMatcher,
-    term_checkers: Vec<SinglePatternEngine>,
-    can_match_without_terms: bool,
-    line_count_clauses: Option<Vec<BooleanClause>>,
+    /// The distinct terms of all queries, normalized for the case mode.
+    terms: Vec<Vec<u8>>,
+    case_mode: CaseMode,
+    overlapping: bool,
+    formulas: Vec<Formula>,
+    program: Program,
+    /// See [`Program::is_one_way`].
+    is_one_way: bool,
+    /// Built when first used, which few queries of rare terms do.
+    automaton: OnceLock<TermAutomaton>,
+    anchors: Vec<Anchor>,
+    /// The rarest anchor in the first text sampled, for texts too small to sample.
+    usual_anchor: OnceLock<usize>,
+    /// Searches for single terms, by term, built when first used.
+    checkers: Vec<OnceLock<Box<SinglePatternEngine>>>,
+    /// Searches windows for all terms, if that finds each: `None` for many terms or for
+    /// ones that share bytes, like `cat` and `category`, which would hide each other.
+    literal_engine: Option<MultiPatternEngine>,
 }
 
 /// Whether occurrences of two `terms` can share bytes: one contains the other, or one's
@@ -36,247 +108,254 @@ fn terms_share_bytes(terms: &[Vec<u8>]) -> bool {
     })
 }
 
-#[derive(Debug)]
-struct CompiledBooleanPattern {
-    expression: BooleanExpr,
-    pattern_index: usize,
-    /// By term index, whether the term counts toward a match rather than against one.
-    positive_terms: Vec<bool>,
-}
-
-#[derive(Debug, Clone)]
-enum Expr<T> {
-    Literal(T),
-    Not(Box<Expr<T>>),
-    And(Box<Expr<T>>, Box<Expr<T>>),
-    Or(Box<Expr<T>>, Box<Expr<T>>),
-}
-
-type BooleanExpr = Expr<usize>;
-type ParsedExpr = Expr<String>;
-
-#[derive(Debug, Clone)]
-struct BooleanClause {
-    positive_terms: SmallVec<[usize; 4]>,
-    negative_terms: SmallVec<[usize; 2]>,
-}
-
 impl BooleanQueryEngine {
     pub(crate) fn new(patterns: &[Vec<u8>], config: SearchConfig) -> Result<Self, SearchError> {
-        let mut compiled_patterns = Vec::with_capacity(patterns.len());
-        let mut unique_terms = Vec::new();
+        let mut terms = Vec::new();
         let mut term_indexes = HashMap::<Vec<u8>, usize>::new();
+        let mut intern = |text: String| {
+            let term = normalize_pattern(text.as_bytes(), config.case_mode());
+            *term_indexes.entry(term).or_insert_with_key(|term| {
+                terms.push(term.clone());
+                terms.len() - 1
+            })
+        };
+        let mut formulas = patterns
+            .iter()
+            .enumerate()
+            .map(|(pattern_index, pattern)| {
+                let text =
+                    std::str::from_utf8(pattern).expect("patterns originate from UTF-8 strings");
+                parse_query(text, pattern_index, &mut intern)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
-        for (pattern_index, pattern) in patterns.iter().enumerate() {
-            let expression_text =
-                std::str::from_utf8(pattern).expect("patterns originate from UTF-8 strings");
-            let tokens = tokenize(expression_text, pattern_index)?;
-            let mut parser = Parser::new(tokens, pattern_index);
-            let parsed = parser.parse_expression()?;
-            let expression = intern_expression_terms(
-                parsed,
-                &mut unique_terms,
-                &mut term_indexes,
-                pattern_index,
-            )?;
-            compiled_patterns.push(CompiledBooleanPattern {
-                expression,
-                pattern_index,
-                positive_terms: Vec::new(),
-            });
-        }
-        for pattern in &mut compiled_patterns {
-            pattern.positive_terms = vec![false; unique_terms.len()];
-            pattern
-                .expression
-                .mark_positive_terms(true, &mut pattern.positive_terms);
+        let term_lengths = terms.iter().map(Vec::len).collect::<Vec<_>>();
+        for formula in &mut formulas {
+            formula.order_members(&term_lengths);
         }
 
-        let term_lengths = unique_terms.iter().map(Vec::len).collect::<Vec<_>>();
-        let all_terms_absent = vec![false; term_lengths.len()];
-        let can_match_without_terms = compiled_patterns
-            .iter()
-            .any(|pattern| pattern.expression.evaluate(all_terms_absent.as_slice()));
-        let line_count_clauses = if can_match_without_terms {
-            None
+        // Terms too many to be sure of compile now, to report the error.
+        let automaton = if TermAutomaton::always_compiles(&terms) {
+            OnceLock::new()
         } else {
-            collect_line_count_clauses(compiled_patterns.as_slice())
+            OnceLock::from(TermAutomaton::new(&terms, config.case_mode())?)
         };
-        let prefilter_terms = collect_prefilter_terms(compiled_patterns.as_slice(), &term_lengths);
-        let prefilter_patterns = prefilter_terms
-            .iter()
-            .map(|&term_index| unique_terms[term_index].clone())
-            .collect::<Vec<_>>();
-        let line_matcher = build_line_matcher(prefilter_patterns.as_slice(), config)?;
-        let folded_terms = unique_terms
-            .iter()
-            .map(|term| normalize_pattern(term.as_slice(), config.case_mode()))
-            .collect::<Vec<_>>();
-        // `..config` copies every other field of the configuration.
-        let term_config = SearchConfig {
-            overlapping: config.overlapping() || terms_share_bytes(&folded_terms),
-            ..config
-        };
-        let term_engine = if unique_terms.len() == 1 {
-            None
-        } else {
-            Some(MultiPatternEngine::new(
-                unique_terms.as_slice(),
-                term_config,
-            )?)
-        };
-        let term_checkers = folded_terms
-            .into_iter()
-            .map(SinglePatternEngine::new)
-            .collect::<Vec<_>>();
-
+        let program = Program::new(&formulas, terms.len());
+        let searches_literals = (2..=MAX_LITERAL_TERMS).contains(&terms.len())
+            && !config.overlapping()
+            && !terms_share_bytes(&terms);
         Ok(Self {
-            patterns: compiled_patterns,
-            term_lengths,
-            term_engine,
-            term_config,
-            line_matcher,
-            term_checkers,
-            can_match_without_terms,
-            line_count_clauses,
+            is_one_way: program.is_one_way(),
+            automaton,
+            case_mode: config.case_mode(),
+            overlapping: config.overlapping(),
+            anchors: anchors(&formulas, !program.holds_without_terms(), &terms),
+            usual_anchor: OnceLock::new(),
+            checkers: terms.iter().map(|_| OnceLock::new()).collect(),
+            literal_engine: searches_literals
+                .then(|| MultiPatternEngine::new(&terms, config))
+                .transpose()?,
+            terms,
+            formulas,
+            program,
         })
+    }
+
+    #[inline]
+    fn checker(&self, term: usize) -> &SinglePatternEngine {
+        self.checkers[term]
+            .get_or_init(|| Box::new(SinglePatternEngine::new(self.terms[term].clone())))
+    }
+
+    fn automaton(&self) -> &TermAutomaton {
+        self.automaton.get_or_init(|| {
+            TermAutomaton::new(&self.terms, self.case_mode)
+                .expect("terms not compiled at first always compile")
+        })
+    }
+
+    /// Whether [`BooleanLinePlan::Windows`] finds all terms.
+    #[inline]
+    fn searches_literals(&self) -> bool {
+        self.terms.len() == 1 || self.literal_engine.is_some()
+    }
+
+    /// Whether looking for matching lines skips most of a haystack instead of passing over
+    /// all of it.
+    pub(crate) fn skips_lines(&self) -> bool {
+        !self.anchors.is_empty()
     }
 
     /// Finds the matches of the lines each query holds on: the occurrences of the query's
     /// positive terms, or the whole line when it holds through `NOT` alone.
     pub(crate) fn search(&self, haystack: &[u8], config: SearchConfig, limit: usize) -> Vec<Match> {
-        if limit == 0 || haystack.is_empty() {
-            return Vec::new();
-        }
-        let mut results = Vec::with_capacity(limit.min(64));
-        if self.can_match_without_terms {
-            self.visit_term_lines(haystack, config, |start, end, present_terms, terms| {
-                self.push_line_matches((start, end), 0, terms, present_terms, config, &mut results);
-                results.len() < limit
-            });
+        let mut results = Vec::new();
+        if self.program.holds_without_terms() {
+            self.search_every_line(haystack, config, limit, &mut results);
         } else {
-            // The prefilter finds the matching lines; only those are searched for their terms.
-            let mut present_terms = vec![false; self.term_lengths.len()];
-            self.visit_candidate_matches(haystack, config, |line| {
-                let terms = self.term_matches(&haystack[line.start..line.end], config);
-                for term in &terms {
-                    present_terms[term.pattern_index] = true;
+            let may_stop = limit != usize::MAX;
+            let plan = self.plan_lines(haystack, config, may_stop);
+            let mut lines = ChangedLines::new(self, config, plan, may_stop);
+            let mut tally = Tally::new(&self.program);
+            let mut from = 0;
+            while results.len() < limit
+                && let Some(line) = lines.next(haystack, from)
+            {
+                from = line.end + 1;
+                let terms = lines.terms(haystack, line);
+                // The only query holds on every line found.
+                if let [_] = self.formulas[..] {
+                    self.push_terms(terms, |_| true, &mut results);
+                } else {
+                    tally.count(terms);
+                    self.push_terms(terms, |query| tally.query_holds(query), &mut results);
                 }
-                let line_bounds = (line.start, line.end);
-                let offset = line.start;
-                self.push_line_matches(
-                    line_bounds,
-                    offset,
-                    &terms,
-                    &present_terms,
-                    config,
-                    &mut results,
-                );
-                for term in &terms {
-                    present_terms[term.pattern_index] = false;
-                }
-                results.len() < limit
-            });
+            }
         }
         results.truncate(limit);
         results
     }
 
-    /// Adds the matches of the line `bounds`, whose term matches start at `offset`.
-    fn push_line_matches(
+    /// [`Self::search`] for queries that hold on lines without terms, and so on most lines.
+    fn search_every_line(
         &self,
-        bounds: (usize, usize),
-        offset: usize,
-        terms: &[Match],
-        present_terms: &[bool],
+        haystack: &[u8],
         config: SearchConfig,
+        limit: usize,
         results: &mut Vec<Match>,
     ) {
-        let first = results.len();
-        let mut held_by_negation = None;
-        for pattern in &self.patterns {
-            if !pattern.expression.evaluate(present_terms) {
-                continue;
-            }
-            let before = results.len();
-            results.extend(
-                (terms.iter())
-                    .filter(|term| pattern.positive_terms[term.pattern_index])
-                    .map(|term| Match {
-                        start: offset + term.start,
-                        end: offset + term.end,
-                        pattern_index: pattern.pattern_index,
-                    }),
-            );
-            if results.len() == before {
-                held_by_negation.get_or_insert(pattern.pattern_index);
+        let mut tally = Tally::new(&self.program);
+        let mut terms = Vec::new();
+        results.reserve(limit.min(64));
+        let mut windows = Windows::new(limit != usize::MAX);
+        while results.len() < limit
+            && let Some(window) = windows.next(haystack)
+        {
+            let mut from = window.start;
+            self.collect_terms(haystack, window, config, &mut terms);
+            let mut rest = terms.as_slice();
+            while from < windows.from.min(haystack.len()) && results.len() < limit {
+                let start = from;
+                let end = line_end_from(haystack, start);
+                from = end + 1;
+                let mut holding = self.program.query_without_terms();
+                if rest.first().is_some_and(|found| found.start < end) {
+                    let on_line = rest.iter().take_while(|it| it.start < end).count();
+                    let (found, after) = rest.split_at(on_line);
+                    rest = after;
+                    tally.count(found);
+                    if tally.differs() {
+                        // No query holds here, unlike on a line without terms.
+                        continue;
+                    }
+                    let holds = |query: usize| tally.query_holds(query);
+                    if self.push_terms(found, holds, results) {
+                        continue;
+                    }
+                    holding = (0..self.formulas.len()).find(|&query| holds(query));
+                }
+                // A query that holds by a lack of terms alone has the whole line for a match.
+                results.extend(holding.map(|pattern_index| Match {
+                    start,
+                    end: line_content_end(haystack, start, end),
+                    pattern_index,
+                }));
             }
         }
-        if results.len() == first {
-            if let Some(pattern_index) = held_by_negation {
-                results.push(Match {
-                    start: bounds.0,
-                    end: bounds.1,
-                    pattern_index,
-                });
+    }
+
+    /// Adds the matches of a line given the `terms` on it: those that count toward one of the
+    /// queries for which `holds`. Returns whether there are any.
+    #[inline]
+    fn push_terms(
+        &self,
+        terms: &[Match],
+        holds: impl Fn(usize) -> bool,
+        results: &mut Vec<Match>,
+    ) -> bool {
+        let first = results.len();
+        for found in terms {
+            let mut last_query = None;
+            for term_use in self.program.uses(found.pattern_index) {
+                let query = term_use.query as usize;
+                // A query's uses of a term follow one another.
+                if !term_use.negated && last_query != Some(query) && holds(query) {
+                    last_query = Some(query);
+                    results.push(Match {
+                        pattern_index: query,
+                        ..*found
+                    });
+                }
             }
-            return;
         }
         results[first..]
             .sort_unstable_by_key(|found| (found.start, found.pattern_index, Reverse(found.end)));
-        if config.overlapping() {
-            return;
-        }
-        // Queries sharing a term, and terms sharing bytes, overlap; the leftmost match wins.
-        let mut kept = first;
-        for index in first..results.len() {
-            if kept == first || results[index].start >= results[kept - 1].end {
-                results[kept] = results[index];
-                kept += 1;
+        if !self.overlapping {
+            // Queries sharing a term, and terms sharing bytes, overlap; the leftmost match wins.
+            let mut kept = first;
+            for index in first..results.len() {
+                if kept == first || results[index].start >= results[kept - 1].end {
+                    results[kept] = results[index];
+                    kept += 1;
+                }
             }
+            results.truncate(kept);
         }
-        results.truncate(kept);
+        results.len() > first
     }
 
     pub(crate) fn find_first(&self, haystack: &[u8], config: SearchConfig) -> Option<Match> {
         self.search(haystack, config, 1).into_iter().next()
     }
 
+    /// Whether some query holds on a line of `haystack`.
+    #[inline]
+    pub(crate) fn contains(&self, haystack: &[u8], config: SearchConfig) -> bool {
+        let plan = self.plan_lines(haystack, config, true);
+        let mut lines = ChangedLines::new(self, config, plan, true);
+        if !self.program.holds_without_terms() {
+            return lines.next(haystack, 0).is_some();
+        }
+        let mut from = 0;
+        while from < haystack.len() {
+            let end = line_end_from(haystack, from);
+            if lines.next(&haystack[..end], from).is_none() {
+                return true;
+            }
+            from = end + 1;
+        }
+        false
+    }
+
     pub(crate) fn count_matching_lines(&self, haystack: &[u8], config: SearchConfig) -> usize {
-        if haystack.is_empty() {
-            return 0;
-        }
+        self.count_planned_lines(haystack, config, &self.line_count_plan(haystack, config))
+    }
 
-        if self.can_match_without_terms {
-            return self.count_lines_from_term_matches(haystack, config);
+    /// Counts matching lines of `chunk`, a line-aligned part of the haystack `plan` is for.
+    pub(crate) fn count_planned_lines(
+        &self,
+        chunk: &[u8],
+        config: SearchConfig,
+        plan: &BooleanLinePlan,
+    ) -> usize {
+        let mut lines = ChangedLines::new(self, config, *plan, false);
+        let mut changed = 0;
+        let mut from = 0;
+        while let Some(line) = lines.next(chunk, from) {
+            changed += 1;
+            from = line.end + 1;
         }
-
-        if let Some(clauses) = self.line_count_clauses.as_deref() {
-            return self.count_clause_lines(haystack, config, clauses);
+        if self.program.holds_without_terms() {
+            count_lines(chunk) - changed
+        } else {
+            changed
         }
-
-        let mut count = 0;
-        self.visit_candidate_matches(haystack, config, |_| {
-            count += 1;
-            true
-        });
-        count
     }
 }
 
-mod expression;
-mod lines;
-mod parser;
-mod planner;
-
-pub(crate) use planner::BooleanLinePlan;
-
-use expression::{collect_line_count_clauses, collect_prefilter_terms};
-use parser::{Parser, intern_expression_terms, tokenize};
-
 #[cfg(test)]
 mod tests {
-    use super::terms_share_bytes;
+    use super::*;
 
     #[test]
     fn terms_share_bytes_when_one_holds_or_continues_another() {
@@ -297,5 +376,20 @@ mod tests {
         assert!(!shares(&["error", "status=500"]));
         assert!(!shares(&["cat"]));
         assert!(!shares(&[]));
+    }
+
+    #[test]
+    fn windows_are_whole_lines_that_cover_a_haystack() {
+        let haystack = "some words of a line\n\n".repeat(60_000).into_bytes();
+        for may_stop in [false, true] {
+            let mut windows = Windows::new(may_stop);
+            let mut from = 0;
+            while let Some(window) = windows.next(&haystack) {
+                assert_eq!(window.start, from);
+                assert!(window.end == haystack.len() || haystack[window.end] == b'\n');
+                from = window.end + 1;
+            }
+            assert!(from >= haystack.len());
+        }
     }
 }

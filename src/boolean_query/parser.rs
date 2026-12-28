@@ -1,10 +1,10 @@
-use std::{collections::HashMap, iter::Peekable, vec::IntoIter};
+use std::{iter::Peekable, vec::IntoIter};
 
-use super::{BooleanExpr, ParsedExpr};
+use super::expression::Formula;
 use crate::SearchError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Token {
+enum Token {
     LParen,
     RParen,
     And,
@@ -19,7 +19,15 @@ const MAX_NESTING: usize = 128;
 /// nesting.
 const MAX_OPERATORS: usize = 1024;
 
-pub(super) struct Parser {
+/// A query as written.
+pub(super) enum ParsedExpr {
+    Literal(String),
+    Not(Box<Self>),
+    And(Box<Self>, Box<Self>),
+    Or(Box<Self>, Box<Self>),
+}
+
+struct Parser {
     tokens: Peekable<IntoIter<Token>>,
     pattern_index: usize,
     nesting: usize,
@@ -27,7 +35,7 @@ pub(super) struct Parser {
 }
 
 impl Parser {
-    pub(super) fn new(tokens: Vec<Token>, pattern_index: usize) -> Self {
+    fn new(tokens: Vec<Token>, pattern_index: usize) -> Self {
         Self {
             tokens: tokens.into_iter().peekable(),
             pattern_index,
@@ -36,7 +44,7 @@ impl Parser {
         }
     }
 
-    pub(super) fn parse_expression(&mut self) -> Result<ParsedExpr, SearchError> {
+    fn parse_expression(&mut self) -> Result<ParsedExpr, SearchError> {
         let expression = self.parse_binary(1)?;
         if self.tokens.peek().is_some() {
             return Err(self.invalid("unexpected trailing tokens in boolean query"));
@@ -117,36 +125,28 @@ impl Parser {
     }
 }
 
-pub(super) fn intern_expression_terms(
-    expr: ParsedExpr,
-    unique_terms: &mut Vec<Vec<u8>>,
-    term_indexes: &mut HashMap<Vec<u8>, usize>,
+/// Parses query number `pattern_index`, numbering its terms with `intern`.
+pub(super) fn parse_query(
+    text: &str,
     pattern_index: usize,
-) -> Result<BooleanExpr, SearchError> {
+    intern: &mut impl FnMut(String) -> usize,
+) -> Result<Formula, SearchError> {
     let invalid = |message| invalid_boolean_pattern(pattern_index, message);
-    expr.try_map(&mut |text| {
-        if text.is_empty() {
+    let parsed = Parser::new(tokenize(text, pattern_index)?, pattern_index).parse_expression()?;
+    Formula::new(parsed, false, &mut |term: String| {
+        if term.is_empty() {
             return Err(invalid("boolean query literal cannot be empty"));
         }
-        if text.contains(['\n', '\r']) {
+        if term.contains(['\n', '\r']) {
             return Err(invalid(
                 "boolean query literals cannot contain newline characters",
             ));
         }
-
-        let key = text.into_bytes();
-        if let Some(&index) = term_indexes.get(key.as_slice()) {
-            return Ok(index);
-        }
-
-        let index = unique_terms.len();
-        unique_terms.push(key.clone());
-        term_indexes.insert(key, index);
-        Ok(index)
+        Ok(intern(term))
     })
 }
 
-pub(super) fn tokenize(text: &str, pattern_index: usize) -> Result<Vec<Token>, SearchError> {
+fn tokenize(text: &str, pattern_index: usize) -> Result<Vec<Token>, SearchError> {
     let invalid = |message| invalid_boolean_pattern(pattern_index, message);
     let bytes = text.as_bytes();
     let mut tokens = Vec::new();

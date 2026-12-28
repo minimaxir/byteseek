@@ -64,6 +64,28 @@ byteseek -n "fn \w+_path" src
 
 The output is similar to `ripgrep/rg`'s.
 
+For a large repository that you search often, `--index` remembers which text its files hold, so later searches only open the files that may match or have changed. The output stays the same. In the Linux kernel source, a search for `mutex_lock` takes 0.2 seconds instead of 1 second for both `byteseek` without it and `rg`:
+
+```sh
+byteseek --index mutex_lock
+```
+
+The first search with `--index` reads every file and takes two to three times as long. `--index` has no effect on Windows.
+
+### Where the Index Is Kept
+
+Searches without `--index` neither read nor write an index, and nothing runs between searches. With it, each Git repository, or each searched directory outside of one, has one index file in your cache directory:
+
+- macOS: `~/Library/Caches/byteseek`
+- Linux: `~/.cache/byteseek`
+- `$XDG_CACHE_HOME/byteseek` on both, if that variable is set
+
+An index takes about 7% of the size of the files. It holds a fingerprint of the three-byte sequences in each file instead of its text, and only your user can read it.
+
+- **Changes:** every search compares each file's size and timestamps with the index, and searches new and changed files as usual. Text that a program writes through a memory map is only noticed once the system updates the file's modification time, which can take a while.
+- **Updates:** the index is written again once more than 1 in 64 files are new or changed. A file edited in place, such as an active log, first has to stay unchanged for 10 minutes. Files over 64 MB are never indexed.
+- **Cleanup:** when an index is written, those that no search has used for 30 days are deleted, such as those of repositories that you deleted or moved. You can delete any index at any time: the next search with `--index` builds it again.
+
 ## Structured Search
 
 A pattern starting with `$.` or `$[` parses each file as a document in the format its extension names: `.json`, `.jsonl`, or `.ndjson` for JSON, `.yaml` or `.yml` for YAML, and `.toml` for TOML. `--parse json`, `--parse yaml`, or `--parse toml` picks the format instead. Stdin and files given by name need no `--parse` when they hold JSON, so `kubectl get pods -o json | byteseek '$.items[*].metadata.name'` works.
@@ -78,7 +100,7 @@ Every pattern then matches one of three ways:
 
 Predicates compare numbers, strings, booleans, dates, and RFC 3339 timestamps, and skip values that are null or of another type; `--strict` makes those an error instead. A quoted literal is always a string or a timestamp, so `== "2018"` matches the string `"2018"` and not the number `2018`.
 
-JSON Lines are searched like `jq` reads them: each value is its own document whose paths start at `$` so a log with one event per line can be filtered with `'$.level == "error" AND $.latency_ms > 1000'`. Lines that aren't valid JSON are reported and the rest are still searched. In YAML files with several documents, paths start at each document and are printed with its index, such as `$[1].kind`.
+JSON Lines are searched like `jq` reads them: each value, on one line or several, is its own document whose paths start at `$` so a log with one event per line can be filtered with `'$.level == "error" AND $.latency_ms > 1000'`. Lines that aren't valid JSON are reported and the rest are still searched, even if the first line is cut or isn't JSON. In YAML files with several documents, paths start at each document and are printed with its index, such as `$[1].kind`.
 
 ## Pretty Output
 
@@ -134,7 +156,7 @@ byteseek '--report=values=$.spec.replicas' '$.spec.replicas' k8s
 
 ## Fuzzy and Boolean Predicate Search
 
-`-k N` also matches text within N edits of each pattern which catches typos and OCR errors that an exact search misses. `--query` treats each pattern as a boolean query over the terms in a line, in any order, and highlights the terms that made the line match:
+`-k N` also matches text within N edits of each pattern which catches typos and OCR errors that an exact search misses. Edits are counted in UTF-8 bytes, so another letter in place of `é` or `ж` can take 2 and another character in place of `日` up to 3. `--query` treats each pattern as a boolean query over the terms in a line, in any order, and highlights the terms that made the line match:
 
 ![](docs/fuzzy.png)
 

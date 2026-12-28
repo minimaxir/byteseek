@@ -1,14 +1,13 @@
 //! Searching stdin, named files, and directories, and printing each file's output whole:
 //! named inputs in command-line order, then the files found in directories in `--sort` order.
 
-use std::env;
 use std::fs::{File, Metadata};
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::thread;
 use std::time::SystemTime;
+use std::{env, mem, thread};
 
 use anyhow::{Context, Result};
 use ignore::overrides::OverrideBuilder;
@@ -18,10 +17,11 @@ use memchr::memchr_iter;
 
 use crate::StructuredMode;
 use crate::cli::args::{Args, DetailArgs, Mode, SortBy};
-use crate::cli::changed::{LastChange, last_changes};
-use crate::cli::decode::Decoding;
+use crate::cli::changed::{History, LastChange};
+use crate::cli::decode::{Decoding, Decompressed};
+use crate::cli::index::{Index, Needles};
 use crate::cli::inputs::{Input, Inputs};
-use crate::cli::pieces::{CONCURRENT_PIECE_LEN, PIECE_LEN};
+use crate::cli::pieces::{CONCURRENT_PIECE_LEN, PIECE_LEN, ReadAt};
 use crate::cli::pretty::Pretty;
 use crate::cli::printer::Printer;
 use crate::cli::search::{Binary, Emit, FileSearcher, Source, WriteError};
@@ -30,6 +30,12 @@ use crate::cli::search::{Binary, Emit, FileSearcher, Source, WriteError};
 pub const STDIN_NAME: &[u8] = b"<stdin>";
 /// Files whose output may wait in the channel while the main thread prints.
 const PENDING_FILES: usize = 256;
+/// Bytes of listed paths that a thread gathers before they are printed.
+const LISTED_LEN: usize = 1 << 13;
+/// Length past which a file may be read in parts on several threads.
+const LONG_FILE_LEN: u64 = 2 * CONCURRENT_PIECE_LEN as u64;
+/// Most threads that list files: more of them contend for directories and list no faster.
+const LISTING_THREADS: usize = 4;
 
 /// How a search ended, for the exit status.
 #[derive(Debug, Default)]
@@ -47,6 +53,8 @@ pub struct Walker<'a> {
     decoding: Decoding,
     implicit_dir: bool,
     outcome: Outcome,
+    /// Tells which files in directories can't match, with `--index`.
+    index: Option<Index>,
 }
 
 /// The file type that selects the files of the structured formats being searched.
@@ -89,6 +97,7 @@ struct Sink<'a, W> {
     wrote_file: bool,
     /// The `--pretty` layout, whose headings show when files last changed.
     pretty: Option<Pretty<'a>>,
+    history: History,
 }
 
 impl<W: Write> Sink<'_, W> {
@@ -114,7 +123,7 @@ impl<W: Write> Sink<'_, W> {
             .iter()
             .filter_map(|&index| outputs[index].path.as_deref())
             .collect();
-        let changes = last_changes(&paths);
+        let changes = self.history.last_changes(&paths);
         let mut keyed: Vec<(Option<i64>, FileOutput)> =
             outputs.into_iter().map(|output| (None, output)).collect();
         for (index, change) in looked_up.into_iter().zip(changes) {
@@ -191,7 +200,27 @@ impl<'a> Walker<'a> {
             decoding: args.decoding()?,
             implicit_dir: inputs.implicit_dir,
             outcome: Outcome::default(),
+            index: None,
         })
+    }
+
+    /// Opens the index of the files in `directories`, if `--index` is given and the search
+    /// prints nothing of files without a match.
+    fn open_index(&self, inputs: &Inputs, directories: &[&Path]) -> Option<Index> {
+        let files = &self.files;
+        let prints_every_file = files.selection.invert
+            || files.include_zero
+            || files.mode == Mode::FilesWithoutMatch
+            || files.report.is_some()
+            || (self.args.detail())
+                .is_some_and(|detail| detail.json || detail.stats || detail.passthru);
+        if !self.args.filter().index || prints_every_file || !self.decoding.reads_plainly() {
+            return None;
+        }
+        let needles = inputs.required_texts(self.args)?;
+        Index::open(directories, Needles::new(&needles)?)
+            .inspect_err(|error| tracing::warn!("searching without the index: {error}"))
+            .ok()
     }
 
     /// Searches every input in order, printing as files finish.
@@ -204,22 +233,23 @@ impl<'a> Walker<'a> {
     ///
     /// Returns an error if stdout cannot be written or the filters are invalid. Failures to
     /// read inputs are logged and recorded in the outcome instead.
-    pub fn run(self, inputs: &[Input]) -> Result<(bool, bool)> {
+    pub fn run(mut self, inputs: &Inputs) -> Result<(bool, bool)> {
         let mut sink = Sink {
             out: io::BufWriter::new(io::stdout()),
             live: self.args.line_buffered() || io::stdout().is_terminal(),
             file_separator: self.file_separator(),
             wrote_file: false,
             pretty: self.files.pretty.filter(|_| self.dates_headings()),
+            history: History::default(),
         };
-        let directories: Vec<&Path> = inputs
+        let directories: Vec<&Path> = (inputs.inputs)
             .iter()
             .filter_map(|input| match input {
                 Input::Dir(path) => Some(path.as_path()),
                 Input::Stdin | Input::File(_) => None,
             })
             .collect();
-        for input in inputs {
+        for input in &inputs.inputs {
             if self.done() {
                 break;
             }
@@ -236,9 +266,13 @@ impl<'a> Walker<'a> {
             }
         }
         if !directories.is_empty() && !self.done() {
+            self.index = self.open_index(inputs, &directories);
             self.directories(&directories, &mut sink)?;
         }
         sink.out.flush()?;
+        if let Some(Err(error)) = self.index.map(Index::save) {
+            tracing::warn!("the index was not saved: {error}");
+        }
         Ok((
             self.outcome.matched.into_inner(),
             self.outcome.errored.into_inner(),
@@ -307,7 +341,7 @@ impl<'a> Walker<'a> {
             name: STDIN_NAME,
             reader: self.decoding.reader(io::stdin().lock()),
             len: None,
-            path: None,
+            file: None,
             binary: self.explicit_binary(),
             piece_len: PIECE_LEN,
             parallel: false,
@@ -350,26 +384,52 @@ impl<'a> Walker<'a> {
         let source = Source {
             name,
             reader: (),
-            len,
-            path: len.map(|_| path),
+            len: None,
+            file: None,
             binary,
             piece_len,
             parallel,
             live: len.is_none(),
         };
+        if len.is_some()
+            && let Some(decompressor) = self.decoding.decompressor(path)
+        {
+            let text = Decompressed::new(decompressor, file)?;
+            let decompressed = source.reading(self.decoding.reader(text));
+            // A failed program is told as it is, not as a failed read.
+            return (self.search_input(decompressed, output, emit)).map_err(|error| {
+                (error.downcast::<io::Error>()).map_or_else(|error| error, Into::into)
+            });
+        }
         // Long files are read on several threads, which each see only a part.
-        let most_read = 2 * CONCURRENT_PIECE_LEN as u64;
-        let whole = len.is_some_and(|len| self.decoding.reads_whole(path, len, most_read));
-        let text = whole
-            .then(|| self.decoding.read_whole(path, most_read))
+        let long = len.is_some_and(|len| len > LONG_FILE_LEN);
+        let text = long
+            .then(|| self.decoding.read_whole(&file))
             .transpose()?
             .flatten();
         let Some(text) = text else {
-            return self.search_input(source.reading(self.decoding.reader(file)), output, emit);
+            let (mut from_start, mut from_here) = (
+                ReadAt {
+                    file: &file,
+                    offset: 0,
+                },
+                &file,
+            );
+            // Elsewhere the file can be read directly, which is faster.
+            let reader: &mut (dyn Read + Send) = if long && cfg!(windows) {
+                &mut from_start
+            } else {
+                &mut from_here
+            };
+            let plain = Source {
+                len,
+                file: long.then_some(&file),
+                ..source.reading(self.decoding.reader(reader))
+            };
+            return self.search_input(plain, output, emit);
         };
         let decoded = Source {
             len: Some(text.len() as u64),
-            path: None,
             ..source.reading(&text[..])
         };
         self.search_input(decoded, output, emit)
@@ -382,7 +442,10 @@ impl<'a> Walker<'a> {
         let json = self.args.detail().is_some_and(|detail| detail.json);
         if json && !self.files.selection.text {
             Binary::Convert
-        } else if self.files.prints_lines() && !self.files.selection.text {
+        } else if self.files.report.is_none()
+            && self.files.prints_lines()
+            && !self.files.selection.text
+        {
             Binary::Notice
         } else {
             Binary::Search
@@ -404,25 +467,13 @@ impl<'a> Walker<'a> {
     /// whole. Output goes to `emit` as it is found when both it and the search allow it.
     fn search_input<R: Read>(
         &self,
-        source: Source<'_, R>,
+        mut source: Source<'_, R>,
         output: &mut FileOutput,
         emit: Option<Emit<'_>>,
     ) -> Result<bool> {
         if let Some(report) = self.files.report {
-            let mut bytes = read_whole(source.reader, source.len)?;
+            let mut bytes = read_whole(source.reader, source.len, Vec::new())?;
             return (self.files).search_for_report(report, source.name, &mut bytes, source.binary);
-        }
-        if let Some(detail) = self.files.detail {
-            let mut bytes = read_whole(source.reader, source.len)?;
-            let (matched, headed) = self.files.search_detailed(
-                detail,
-                source.name,
-                &mut bytes,
-                source.binary,
-                &mut output.bytes,
-            );
-            output.headed = self.dates_headings() && headed;
-            return Ok(matched);
         }
         let streams = self.files.streams();
         if self.files.presence_by_stream()
@@ -442,6 +493,12 @@ impl<'a> Walker<'a> {
         if streams {
             return self.files.search_reader(source, &mut output.bytes, emit);
         }
+        let mut bytes = Vec::new();
+        if let Some(matched) =
+            (self.files).search_json_lines(&mut source, &mut bytes, &mut output.bytes, emit)?
+        {
+            return Ok(matched);
+        }
         let Source {
             name,
             reader,
@@ -449,10 +506,26 @@ impl<'a> Walker<'a> {
             binary,
             ..
         } = source;
-        let mut bytes = read_whole(reader, len)?;
+        let mut bytes = read_whole(reader, len, bytes)?;
         let (matched, headed) = (self.files).search(name, &mut bytes, binary, &mut output.bytes)?;
         output.headed = self.dates_headings() && headed;
         Ok(matched)
+    }
+
+    /// Whether the index tells that a file can't match, which counts as searching it.
+    fn is_ruled_out(&self, entry: &DirEntry) -> bool {
+        // Only asked for with an index, as it takes a system call for each file.
+        let with_metadata = |index| Some((index, entry.metadata().ok()?));
+        let Some((index, metadata)) = self.index.as_ref().and_then(with_metadata) else {
+            return false;
+        };
+        let tally = self.files.tally;
+        // Of a file with a NUL byte, totals only count what comes before it.
+        let ruled_out = index.rules_out(entry.path(), &metadata, tally.is_some());
+        if let Some(tally) = tally.filter(|_| ruled_out) {
+            tally.searched(metadata.len() as usize);
+        }
+        ruled_out
     }
 
     /// Searches a file found by walking a directory, in pieces of at most `piece_len` bytes,
@@ -478,6 +551,9 @@ impl<'a> Walker<'a> {
             return Ok(FileOutput::default());
         }
         let path = entry.path();
+        if self.is_ruled_out(&entry) {
+            return Ok(FileOutput::default());
+        }
         let shown = walked_path(path, self.implicit_dir);
         let name = shown.as_os_str().as_encoded_bytes();
         let mut output = FileOutput::default();
@@ -514,7 +590,11 @@ impl<'a> Walker<'a> {
     /// Walks directories with ripgrep's filters: hidden files and ignore files are skipped
     /// unless asked otherwise, and `-g` and `-t` select files.
     fn directories<W: Write + Send>(&self, roots: &[&Path], sink: &mut Sink<'_, W>) -> Result<()> {
-        let builder = builder(self.args, roots, self.structured_formats())?;
+        let mut builder = builder(self.args, roots, self.structured_formats())?;
+        let rules_out_most = (self.index.as_ref()).is_some_and(Index::rules_out_most);
+        if rules_out_most && self.args.threads().is_none() {
+            builder.threads(rayon::current_num_threads().min(LISTING_THREADS));
+        }
 
         let sort = self.args.sort();
         let sequential = is_sequential(self.args);
@@ -620,7 +700,27 @@ pub fn ordered(
     Box::new(entries.into_iter().map(|(_, entry)| entry))
 }
 
-/// Prints the files that a search of `inputs` would read.
+/// Paths listed by one thread, sent to be printed as they fill up and when the thread ends.
+struct Listed {
+    paths: Vec<u8>,
+    sender: mpsc::Sender<Vec<u8>>,
+}
+
+impl Listed {
+    /// Sends the paths, and returns whether they can still be printed.
+    fn send(&mut self) -> bool {
+        self.sender.send(mem::take(&mut self.paths)).is_ok()
+    }
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        self.send();
+    }
+}
+
+/// Prints the files that a search of `inputs` would read, in `--sort` order or else as they are
+/// found.
 ///
 /// # Returns
 ///
@@ -640,44 +740,78 @@ pub fn list_files(args: &Args, inputs: &Inputs) -> Result<(bool, bool)> {
         color: printing.color,
     };
     let quiet = printing.mode == Mode::Quiet;
-    let (mut found, mut errored) = (false, false);
+    let Outcome {
+        matched: found,
+        errored,
+    } = Outcome::default();
     let mut out = io::BufWriter::new(io::stdout().lock());
-    let mut list = |path: &Path| -> io::Result<()> {
-        found = true;
-        let mut line = Vec::new();
+    let list = |path: &Path, paths: &mut Vec<u8>| {
+        found.store(true, Ordering::Relaxed);
         if !quiet {
-            printer.path(&mut line, path.as_os_str().as_encoded_bytes());
+            printer.path(paths, path.as_os_str().as_encoded_bytes());
         }
-        out.write_all(&line)
     };
+    let mut paths = Vec::new();
     let mut roots = Vec::new();
     for input in &inputs.inputs {
         match input {
             Input::Stdin => {}
-            Input::File(path) if path.exists() => list(path)?,
+            Input::File(path) if path.exists() => list(path, &mut paths),
             Input::File(path) => {
-                errored = true;
+                errored.store(true, Ordering::Relaxed);
                 args.log_unreadable(format_args!("{}: No such file", path.display()));
             }
             Input::Dir(path) => roots.push(path.as_path()),
         }
     }
-    if !roots.is_empty() {
-        for entry in ordered(&builder(args, &roots, &[])?, args) {
-            match entry {
-                Ok(entry) if entry.file_type().is_some_and(|kind| kind.is_file()) => {
-                    list(walked_path(entry.path(), inputs.implicit_dir))?;
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    errored = true;
-                    args.log_unreadable(error);
-                }
-            }
+    out.write_all(&paths)?;
+    let list_entry = |entry: Result<DirEntry, ignore::Error>, paths: &mut Vec<u8>| match entry {
+        Ok(entry) if entry.file_type().is_some_and(|kind| kind.is_file()) => {
+            list(walked_path(entry.path(), inputs.implicit_dir), paths);
         }
+        Ok(_) => {}
+        Err(error) => {
+            errored.store(true, Ordering::Relaxed);
+            args.log_unreadable(error);
+        }
+    };
+    if roots.is_empty() {
+        // Only files were named.
+    } else if is_sequential(args) || args.sort() != SortBy::None {
+        for entry in ordered(&builder(args, &roots, &[])?, args) {
+            paths.clear();
+            list_entry(entry, &mut paths);
+            out.write_all(&paths)?;
+        }
+    } else {
+        let mut builder = builder(args, &roots, &[])?;
+        if args.threads().is_none() {
+            builder.threads(rayon::current_num_threads().min(LISTING_THREADS));
+        }
+        let (sender, receiver) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                builder.build_parallel().run(|| {
+                    let mut listed = Listed {
+                        paths: Vec::with_capacity(LISTED_LEN),
+                        sender: sender.clone(),
+                    };
+                    Box::new(move |entry| {
+                        list_entry(entry, &mut listed.paths);
+                        if listed.paths.len() >= LISTED_LEN && !listed.send() {
+                            WalkState::Quit
+                        } else {
+                            WalkState::Continue
+                        }
+                    })
+                });
+            });
+            // Returning drops `receiver`, which stops the walk on a write error.
+            (receiver.into_iter()).try_for_each(|paths| out.write_all(&paths))
+        })?;
     }
     out.flush()?;
-    Ok((found, errored))
+    Ok((found.into_inner(), errored.into_inner()))
 }
 
 /// Prints the file types `-t` and `-T` know, each with its globs.
@@ -804,19 +938,20 @@ pub fn builder(args: &Args, roots: &[&Path], formats: &[StructuredMode]) -> Resu
     Ok(builder)
 }
 
-/// Reads all of `reader`, whose length is `len` when known.
-fn read_whole(mut reader: impl Read, len: Option<u64>) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(len.map_or(0, |len| usize::try_from(len).unwrap_or(0)));
+/// Reads all of `reader`, whose length is `len` when known, after the `bytes` already read.
+fn read_whole(mut reader: impl Read, len: Option<u64>, mut bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+    bytes.reserve_exact(len.map_or(0, |len| usize::try_from(len).unwrap_or(0)));
     reader.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
-/// The length of `file` if it is a regular file, whose length is its content's.
-fn regular_len(file: &File) -> Option<u64> {
-    file.metadata()
-        .ok()
-        .filter(|metadata| metadata.is_file())
-        .map(|metadata| metadata.len())
+/// The length of `file` if it is a regular file, whose length is its content's, and is read
+/// from its start. One that another process passes on, such as `/dev/stdin`, may not be; only
+/// long files are read in parts, so only for them it matters.
+fn regular_len(mut file: &File) -> Option<u64> {
+    let metadata = file.metadata().ok().filter(Metadata::is_file)?;
+    let is_long = metadata.len() > LONG_FILE_LEN;
+    (!is_long || file.stream_position().ok()? == 0).then_some(metadata.len())
 }
 
 #[cfg(test)]
@@ -834,6 +969,7 @@ mod tests {
             file_separator: b"--\n".to_vec(),
             wrote_file: false,
             pretty: None,
+            history: History::default(),
         };
 
         for output in [&b"a\n"[..], b"", b"b\n", b"c\n"] {

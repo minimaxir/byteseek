@@ -2,25 +2,28 @@ use std::cell::Cell;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 
-use memchr::{memchr, memchr_iter, memchr2, memrchr};
+use memchr::{memchr_iter, memchr2, memrchr};
 
-use lines::{ContentLine, next_content_line, next_line, skip_spaces};
+use lines::{ContentLine, next_content_line, next_line, previous_content_line, skip_spaces};
 use navigation::{after_yaml_colon, find_key_colon};
 use parallel::map_yaml_chunks;
+use prefilter::ItemFilter;
 use scalar::{is_escaped_or_open_quoted_scalar, scalar_extent};
 
 use crate::jq_path::{append_array_segment, append_key_span};
 use crate::json_scanner::collection::{HitPath, collect_hits, push_hit};
-use crate::occurrences::{Needle, OccurrenceCursor};
+use crate::line_end_from;
 
 /// Shared line cursors with format-specific whitespace rules.
 pub(crate) mod lines;
 mod navigation;
 mod parallel;
+mod prefilter;
 /// Shared allocation-free scalar/path byte helpers for the structured scanners.
 pub(crate) mod scalar;
 
 pub(crate) use navigation::yaml_navigate_path;
+pub(crate) use prefilter::ItemText;
 
 #[cfg(test)]
 mod tests;
@@ -43,11 +46,11 @@ where
 }
 
 /// Folds every scalar into `init()` states, one per chunk in document order, skipping sequence
-/// items without a `prefilter` occurrence. Returns `None` when the document needs the full
-/// parser.
+/// items without the `prefilter` text. Returns `None` when the document needs the full parser,
+/// as for aliases, which may stand for values that count.
 pub(crate) fn yaml_fold_values_with_paths<S, I, V>(
     bytes: &[u8],
-    prefilter: Option<&Needle>,
+    prefilter: Option<&ItemText>,
     init: I,
     visit: V,
 ) -> Option<Vec<S>>
@@ -58,32 +61,23 @@ where
 {
     map_yaml_chunks(bytes, |range, state| {
         let mut folded = init();
-        let mut cursor = prefilter.map(|needle| OccurrenceCursor::new(needle, bytes));
+        let mut filter = prefilter.map(|text| ItemFilter::new(text, bytes));
         let reached = yaml_traverse_values::<false, _, _, _>(
             bytes,
             range,
             state,
             |path, _, start, end| visit(&mut folded, path, start, end),
-            |item_start, content_start, indent| {
-                cursor
-                    .as_mut()
-                    .and_then(|cursor| {
-                        skipped_item_end(cursor, bytes, (item_start, content_start), indent)
-                    })
-                    // An alias may expand to a match, so read the item and let the alias
-                    // send the document to the full parser.
-                    .filter(|&item_end| memchr(b'*', &bytes[item_start..item_end]).is_none())
-            },
+            |item, indent| filter.as_mut()?.skipped_item_end(item, indent),
             || false,
         );
         (folded, reached)
     })
 }
 
-/// Like [`yaml_scan_values`], but skips sequence items that do not contain `needle`.
+/// Like [`yaml_scan_values`], but skips sequence items that do not hold `text`.
 pub(crate) fn yaml_scan_values_prefiltered<F, P>(
     bytes: &[u8],
-    needle: &Needle,
+    text: &ItemText,
     limit: usize,
     matcher: F,
 ) -> Option<Vec<YamlScalarHit<P>>>
@@ -91,14 +85,14 @@ where
     F: Fn(&[u8]) -> bool + Sync,
     P: HitPath,
 {
-    scan_yaml_hits(bytes, limit, &matcher, Some(needle))
+    scan_yaml_hits(bytes, limit, &matcher, Some(text))
 }
 
 fn scan_yaml_hits<F, P>(
     bytes: &[u8],
     limit: usize,
     matcher: &F,
-    prefilter: Option<&Needle>,
+    prefilter: Option<&ItemText>,
 ) -> Option<Vec<YamlScalarHit<P>>>
 where
     F: Fn(&[u8]) -> bool + Sync,
@@ -111,24 +105,12 @@ where
     }
 }
 
-/// Returns the end of the sequence item at `indent` if it holds no needle occurrence.
-fn skipped_item_end(
-    cursor: &mut OccurrenceCursor<'_>,
-    bytes: &[u8],
-    (item_start, content_start): (usize, usize),
-    indent: usize,
-) -> Option<usize> {
-    cursor.skippable_end(item_start, |limit| {
-        find_section_end::<64>(bytes, content_start, indent, limit)
-    })
-}
-
 // `LIMITED` is const so unlimited scans skip the hit counting and stop checks.
 fn collect_yaml_hits<const LIMITED: bool, F, P>(
     bytes: &[u8],
     limit: usize,
     matcher: &F,
-    prefilter: Option<&Needle>,
+    prefilter: Option<&ItemText>,
 ) -> Option<Vec<YamlScalarHit<P>>>
 where
     F: Fn(&[u8]) -> bool + Sync,
@@ -140,7 +122,7 @@ where
         |range, state| {
             let mut hits = Vec::new();
             let hit_count = Cell::new(0);
-            let mut cursor = prefilter.map(|needle| OccurrenceCursor::new(needle, bytes));
+            let mut filter = prefilter.map(|text| ItemFilter::new(text, bytes));
             let reached = yaml_traverse_values::<true, _, _, _>(
                 bytes,
                 range,
@@ -161,11 +143,7 @@ where
                         hit_count.set(hits.len());
                     }
                 },
-                |item_start, content_start, indent| {
-                    cursor.as_mut().and_then(|cursor| {
-                        skipped_item_end(cursor, bytes, (item_start, content_start), indent)
-                    })
-                },
+                |item, indent| filter.as_mut()?.skipped_item_end(item, indent),
                 || LIMITED && hit_count.get() >= limit,
             );
             (hits, reached)
@@ -226,7 +204,7 @@ fn yaml_traverse_values<const LAZY_PATH: bool, C, P, S>(
 ) -> Option<usize>
 where
     C: FnMut(&mut Vec<u8>, LeafKey, usize, usize),
-    P: FnMut(usize, usize, usize) -> Option<usize>,
+    P: FnMut((usize, usize), usize) -> Option<usize>,
     S: FnMut() -> bool,
 {
     while let Some(line) = next_content_line(bytes, &mut range) {
@@ -247,8 +225,12 @@ where
 
         let mut value_line = line;
         if is_sequence_item {
-            update_yaml_sequence_path(state, indent);
-            if let Some(item_end) = skipped_sequence_end(line.start, content_start, indent) {
+            let opens = update_yaml_sequence_path(state, indent);
+            // Below a plain scalar, a deeper dash is some more of its text.
+            if opens && !leaves_value_open(bytes, line.start) {
+                return None;
+            }
+            if let Some(item_end) = skipped_sequence_end((line.start, content_start), indent) {
                 range.start = item_end;
                 continue;
             }
@@ -260,6 +242,7 @@ where
             value_line.indent += 2;
             // The line-start check above saw only the dash, not the item itself.
             if starts_unsupported_value(bytes, value_line.content)
+                || matches!(bytes.get(value_line.content), Some(b'?' | b'#'))
                 || value_line.is_sequence_item(bytes)
             {
                 return None;
@@ -277,15 +260,11 @@ where
     Some(range.start)
 }
 
-/// Pops the frames a line at `indent` closes. A sequence item keeps its sequence open.
+/// Pops the frames a line at `indent` closes. A sequence item keeps its sequence open, and the
+/// key that holds the sequence, which may be no less indented.
 fn close_yaml_frames(state: &mut YamlScanState, indent: usize, is_sequence_item: bool) {
     while let Some(frame) = state.path_stack.last() {
-        let closes = if frame.is_sequence && is_sequence_item {
-            indent < frame.indent
-        } else {
-            indent <= frame.indent
-        };
-        if !closes {
+        if indent > frame.indent || (is_sequence_item && indent == frame.indent) {
             break;
         }
         state.path.truncate(frame.path_len);
@@ -293,7 +272,8 @@ fn close_yaml_frames(state: &mut YamlScanState, indent: usize, is_sequence_item:
     }
 }
 
-fn update_yaml_sequence_path(state: &mut YamlScanState, indent: usize) {
+/// Moves to the next item of the sequence at `indent`. Returns whether the item is its first.
+fn update_yaml_sequence_path(state: &mut YamlScanState, indent: usize) -> bool {
     if let Some(frame) = state.path_stack.last_mut()
         && frame.is_sequence
         && frame.indent == indent
@@ -302,7 +282,7 @@ fn update_yaml_sequence_path(state: &mut YamlScanState, indent: usize) {
         frame.array_index += 1;
         state.path.truncate(frame.path_len);
         append_array_segment(&mut state.path, index);
-        return;
+        return false;
     }
 
     let path_len = state.path.len();
@@ -313,6 +293,28 @@ fn update_yaml_sequence_path(state: &mut YamlScanState, indent: usize) {
         array_index: 1,
     });
     append_array_segment(&mut state.path, 0);
+    true
+}
+
+/// Whether the content line before the one at `line_start`, if any, ends in a key or a dash, so
+/// that its value is still to come.
+fn leaves_value_open(bytes: &[u8], line_start: usize) -> bool {
+    if bytes[..line_start].ends_with(b":\n") {
+        return true;
+    }
+    let Some(previous) = previous_content_line(bytes, line_start) else {
+        return true;
+    };
+    let mut content = skip_spaces(bytes, previous);
+    while bytes[content..].starts_with(b"- ") {
+        content = skip_spaces(bytes, content + 2);
+    }
+    let end = line_end_from(bytes, content);
+    content == end
+        || matches!(
+            try_parse_mapping_entry(bytes, content, end),
+            Some((_, None))
+        )
 }
 
 /// Visits one content line. Returns `false` when it needs the full parser.
@@ -335,7 +337,12 @@ where
             plain_scalar_end(bytes, line.content, line.end)
         });
         if start < end {
-            if is_parser_only_scalar(bytes, (start, end), line.end) {
+            let is_quoted = matches!(bytes[start], b'"' | b'\'');
+            let unquoted = if is_quoted { end } else { start };
+            if is_parser_only_scalar(bytes, (start, end), line.end)
+                || &bytes[start..end] == b"-"
+                || ends_some_key(bytes, unquoted..line.end)
+            {
                 return false;
             }
             callback(&mut state.path, None, start, end);
@@ -373,6 +380,14 @@ where
         }
     }
     true
+}
+
+/// Whether a colon in `range` ends a key, however it is written and whatever blank follows.
+fn ends_some_key(bytes: &[u8], range: Range<usize>) -> bool {
+    memchr_iter(b':', &bytes[range.clone()]).any(|offset| {
+        let next = bytes.get(range.start + offset + 1);
+        matches!(next, None | Some(b' ' | b'\t' | b'\r' | b'\n'))
+    })
 }
 
 /// Appends the plain key at `bytes[start..end]`, without the spaces before its colon.
@@ -509,19 +524,33 @@ fn may_start_shallow_line(bytes: &[u8], block: Range<usize>, max_indent: usize) 
     {
         return true;
     }
+    let columns = max_indent + 1;
+    let triples = columns / 3;
+    (0..triples).any(|triple| may_start_with_text::<3>(bytes, &block, 3 * triple))
+        || (3 * triples..columns).any(|column| may_start_with_text::<1>(bytes, &block, column))
+}
+
+/// Whether a line that starts right after a newline in `block` might have something other than a
+/// space in one of the `COLUMNS` from `column` on.
+fn may_start_with_text<const COLUMNS: usize>(
+    bytes: &[u8],
+    block: &Range<usize>,
+    column: usize,
+) -> bool {
+    let first = block.start + 1 + column;
+    let Some(columns) = bytes.get(first..first + block.len() + COLUMNS - 1) else {
+        return true;
+    };
     let newlines = &bytes[block.clone()];
-    (1..=max_indent + 1).any(|column| {
-        // For a newline at `i`, `bytes[i + column]` is column `column - 1` of the next line.
-        let Some(shifted) = bytes.get(block.start + column..block.end + column) else {
-            return true;
-        };
-        newlines
-            .iter()
-            .zip(shifted)
-            .fold(false, |found, (&byte, &at_column)| {
-                found | ((byte == b'\n') & (at_column != b' '))
-            })
-    })
+    newlines
+        .iter()
+        .zip(columns.array_windows::<COLUMNS>())
+        .fold(false, |found, (&byte, columns)| {
+            let has_text = columns
+                .iter()
+                .fold(false, |any, &byte| any | (byte != b' '));
+            found | ((byte == b'\n') & has_text)
+        })
 }
 
 /// Returns the first content line in `range` (which begins at a line start) indented at most

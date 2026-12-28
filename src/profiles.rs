@@ -130,12 +130,6 @@ pub(crate) fn use_parallel_lines(haystack_len: usize, line_count: usize) -> bool
 /// Shortest haystack an approximate search of one pattern splits across threads.
 pub(crate) const PARALLEL_APPROX_THRESHOLD: usize = 256 * 1024;
 
-/// Whether an approximate search split into `task_count` tasks should run them in parallel.
-pub(crate) fn approx_use_parallel_tasks(haystack_len: usize, task_count: usize) -> bool {
-    // Handing off a task costs tens of microseconds, more than searching a shorter haystack.
-    task_count >= 2 && haystack_len >= 64 * 1024 && has_parallel_workers()
-}
-
 /// Most matches an overlapping single-pattern search reserves up front.
 pub(crate) const OVERLAPPING_CAPACITY_CEILING: usize = 1_048_576;
 

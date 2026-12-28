@@ -2113,6 +2113,107 @@ fn yaml_scans_agree_with_the_parser_on_flow_items_and_sequence_bounds() {
 }
 
 #[test]
+fn yaml_scans_agree_with_the_parser_on_lists_at_their_keys_indentation() {
+    let pod = "spec:\n  initContainers:\n  - name: init\n    image: busybox\n  containers:\n  \
+               # app\n\n  - name: app\n    image: nginx\n    ports:\n    - containerPort: 80\n";
+    let policy = "ingress:\n- from:\n  - podSelector: x\n  ports:\n  - protocol: TCP\n  - protocol: \
+                  TCP\negress:\n- ports:\n  - protocol: TCP\n  - protocol: UDP\n";
+    // Long enough to be read in chunks.
+    let long = format!(
+        "{policy}{}  to:\n  - protocol: TCP\nlast:\n- protocol: TCP\n",
+        "  - protocol: UDP\n".repeat(6000)
+    );
+    let cases: [(&str, &[&str], usize); 4] = [
+        (
+            pod,
+            &[
+                "nginx",
+                "$.spec.containers[0].image == \"nginx\"",
+                "$.ports[0].containerPort > 79",
+            ],
+            1,
+        ),
+        (pod, &["$.name =~ \"init\" AND $.image =~ \"nginx\""], 0),
+        (policy, &["TCP", "$.protocol == \"TCP\""], 3),
+        (&long, &["TCP", "$.protocol == \"TCP\""], 5),
+    ];
+    for (document, patterns, count) in cases {
+        for pattern in patterns {
+            let [scanned, parsed] = scanned_and_parsed(StructuredMode::Yaml, document, pattern);
+            assert_eq!(scanned, parsed, "{pattern}");
+            assert_eq!(scanned.len(), count, "{pattern}");
+        }
+    }
+}
+
+#[test]
+fn yaml_text_in_list_items_is_found_however_it_is_written() {
+    // Text patterns only skip items in documents of some length.
+    let filler: String = (0..60)
+        .map(|key| format!("- k{key}: some value\n"))
+        .collect();
+    let cases = [
+        ("caf\u{e9} x", "\"caf\\xE9 x\""),
+        ("two three", "two\n    three"),
+        ("two three", "'two\n\n    three'"),
+        ("two three", "\"two\\\n    \\ three\""),
+        ("two three", ">-\n    two\n    three"),
+        ("it's", "'it''s'"),
+        ("a/b", "\"a\\/b\""),
+        ("plain", "\"pl\\\n    ain\""),
+    ];
+    for (text, written) in cases {
+        let document = format!("{filler}- c: {written}\n");
+        let read = if written.contains("\n\n") {
+            "two\\nthree"
+        } else {
+            text
+        };
+        let found = |pattern: &str| {
+            let [scanned, parsed] = scanned_and_parsed(StructuredMode::Yaml, &document, pattern);
+            assert_eq!(scanned, parsed, "{pattern} in {written:?}");
+            scanned.len()
+        };
+
+        let with_text = found(text.split(' ').next_back().expect("text has a word"));
+        let with_value = found(&format!("$.c == \"{read}\""));
+
+        assert_eq!([with_text, with_value], [1, 1], "{text} in {written:?}");
+        assert_eq!(
+            found(text),
+            usize::from(read == text),
+            "{text} in {written:?}"
+        );
+    }
+}
+
+#[test]
+fn predicates_that_start_with_an_index_match_in_every_reader() {
+    let documents = [
+        (StructuredMode::Json, "[{\"a\": \"x\"}, {\"a\": \"y\"}]"),
+        (StructuredMode::Yaml, "- a: x\n- a: y\n"),
+        (StructuredMode::Yaml, "- {a: x}\n- {a: y}\n"),
+    ];
+    for (mode, document) in documents {
+        for handling in [
+            StructuredPredicateHandling::Ignore,
+            StructuredPredicateHandling::Error,
+        ] {
+            let config = SearchConfig::builder()
+                .structured_mode(Some(mode))
+                .structured_predicate_handling(handling)
+                .build();
+            let found = build_structured_searcher(&["$[1].a == \"y\""], config)
+                .find_structured(document)
+                .expect("no clause meets a value it can't compare");
+
+            let paths: Vec<_> = found.iter().map(|matched| matched.path.as_str()).collect();
+            assert_eq!(paths, ["$[1].a"], "{document} {handling:?}");
+        }
+    }
+}
+
+#[test]
 fn yaml_exact_paths_name_the_root_key_not_a_nested_one() {
     let document = "events:\n  - n: 5\n    vip: true\n";
     let paths = |pattern: &str| {
@@ -2607,4 +2708,54 @@ fn yaml_keys_without_values_are_null() {
             .expect("the document parses");
         assert_eq!(found.len(), 1, "{document}");
     }
+}
+
+#[test]
+fn every_value_is_searched_however_the_values_are_laid_out() {
+    let search = |pattern: &str, text: &str| {
+        let config = SearchConfig::builder()
+            .structured_mode(Some(StructuredMode::Json))
+            .build();
+        let searcher = Searcher::new([pattern], config).expect("the pattern is valid");
+        (searcher.find_structured(text)).map(|matches| matches.len())
+    };
+    // Longer than what is looked at to tell JSON Lines.
+    let long = format!(
+        "[\n{{\"type\": \"a\", \"pad\": \"{}\"}}\n]",
+        "x ".repeat(3 << 20)
+    );
+    let object = "{\"type\": \"a\"}";
+    for (layout, count) in [
+        ([object; 3].concat(), 3),
+        ([object; 3].join(" "), 3),
+        (
+            "{\n  \"type\": \"a\"\n}\nnull\n{\n  \"type\": \"a\"\n}\n".to_owned(),
+            2,
+        ),
+        (
+            "{\n\"type\": \"a\"\n}\n{\n\"type\": \"a\"\n}\n".to_owned(),
+            2,
+        ),
+    ] {
+        for pattern in ["$.type", "$.type == \"a\"", "$..type", "a"] {
+            assert_eq!(
+                search(pattern, &layout).ok(),
+                Some(count),
+                "{pattern} in {layout}"
+            );
+        }
+    }
+    for arrays in [[&long[..], &long].concat(), format!("[{object}][{object}]")] {
+        for pattern in ["$[0].type", "$[0].type == \"a\"", "$..type"] {
+            assert_eq!(search(pattern, &arrays).ok(), Some(2), "{pattern}");
+        }
+    }
+
+    // One value whose lines look like values of their own.
+    let commas_first = "[\n{\"type\": 1, \"type\": 2}\n,{\"type\": 3}\n]\n";
+    assert_eq!(search("$[1].type", commas_first).ok(), Some(1));
+    // A broken value is told by its place in the stream.
+    let error =
+        search("$.type", "{\n\"type\": 1\n}\n{\n\"type\": 2\n}\noops\n").expect_err("it is broken");
+    assert!(error.to_string().ends_with("at line 7 column 1"), "{error}");
 }

@@ -81,8 +81,10 @@ macro_rules! search_config {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
         pub struct SearchConfig {
             $(pub(crate) $field: $field_type,)*
+            /// Of whole words that start together, the earliest pattern's wins, as in ripgrep,
+            /// not the longest.
+            pub(crate) earliest_word_wins: bool,
         }
-
 
         impl SearchConfig {
             /// Creates a fluent builder for search configuration.
@@ -163,14 +165,15 @@ search_config! {
     ]
     regex: bool;
     [
-        /// Returns true when matches must satisfy ASCII word boundaries.
+        /// Returns true when matches must be whole words.
     ]
     [
-        /// Restricts matches to ASCII word boundaries.
+        /// Restricts matches to whole words, not joined to letters, marks, digits, or connecting
+        /// punctuation such as `_`, in any script.
         ///
         /// # Arguments
         ///
-        /// * `whole_word` - If true, match starts and ends must be adjacent to non-word bytes.
+        /// * `whole_word` - If true, no word character lies next to a match.
     ]
     whole_word: bool;
     [
@@ -238,7 +241,8 @@ search_config! {
         /// Returns the maximum Levenshtein edit distance for approximate matching.
     ]
     [
-        /// Enables approximate matching with a maximum Levenshtein edit distance.
+        /// Enables approximate matching with a maximum Levenshtein edit distance, counted in UTF-8
+        /// bytes.
         ///
         /// # Arguments
         ///

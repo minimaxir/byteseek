@@ -5,7 +5,7 @@ use super::anchors::{ANCHOR_MIN_HAYSTACK_LEN, ANCHOR_SAMPLE_LEN, AnchoredSearche
 use super::scan::for_each_folded_chunk;
 use super::{MultiPatternEngine, next_line_start};
 use crate::matcher::visit_candidate_lines;
-use crate::{LineCounter, Match, SearchConfig, is_word_boundary};
+use crate::{LineCounter, Match, SearchConfig};
 
 /// How [`MultiPatternEngine::visit_matching_lines_planned`] finds matching lines: with an
 /// anchored searcher, or else the engine's own search.
@@ -129,6 +129,7 @@ impl MultiPatternEngine {
         config: SearchConfig,
     ) -> LineCountPlan<'_> {
         let anchored = (!config.whole_word()
+            && self.prefixed.is_none()
             && self.packed_leftmost_longest.is_some()
             && haystack.len() >= ANCHOR_MIN_HAYSTACK_LEN)
             .then(|| {
@@ -143,13 +144,8 @@ impl MultiPatternEngine {
     }
 
     #[cfg(test)]
-    pub(crate) fn count_matching_lines(
-        &self,
-        haystack: &[u8],
-        config: SearchConfig,
-        pattern_lengths: &[usize],
-    ) -> usize {
-        self.visit_matching_lines(haystack, config, pattern_lengths, |_| {})
+    pub(crate) fn count_matching_lines(&self, haystack: &[u8], config: SearchConfig) -> usize {
+        self.visit_matching_lines(haystack, config, |_| {})
     }
 
     /// Counts matching lines like [`Self::count_matching_lines`], passing `on_line` the offset
@@ -158,11 +154,10 @@ impl MultiPatternEngine {
         &self,
         haystack: &[u8],
         config: SearchConfig,
-        pattern_lengths: &[usize],
         on_line: impl FnMut(usize),
     ) -> usize {
         let plan = self.line_count_plan(haystack, config);
-        self.visit_matching_lines_planned(&plan, haystack, (config, pattern_lengths), on_line)
+        self.visit_matching_lines_planned(&plan, haystack, config, on_line)
     }
 
     /// Counts matching lines of `haystack`, a piece of the haystack `plan` was made for,
@@ -171,27 +166,36 @@ impl MultiPatternEngine {
         &self,
         plan: &LineCountPlan<'_>,
         haystack: &[u8],
-        (config, pattern_lengths): (SearchConfig, &[usize]),
+        config: SearchConfig,
         mut on_line: impl FnMut(usize),
     ) -> usize {
         if haystack.is_empty() {
             return 0;
         }
 
+        if let Some(words) = &self.words {
+            let mut count = 0;
+            self.visit_words(words, haystack, |word| {
+                on_line(word.start);
+                count += 1;
+                Some(next_line_start(haystack, word.end))
+            });
+            return count;
+        }
+        if let Some(prefixed) = self.prefixed(haystack.len()) {
+            let mut count = 0;
+            prefixed.scan(self.patterns(), haystack, |found| {
+                on_line(found.start);
+                count += 1;
+                next_line_start(haystack, found.end)
+            });
+            return count;
+        }
         if let Some(searcher) = &self.packed_leftmost_longest {
-            let whole_word = config.whole_word();
             let mut count = 0_usize;
             self.for_each_packed_chunk(haystack, |offset, chunk| {
                 let on_line = |at| on_line(offset + at);
                 count += match &plan.0 {
-                    // A line matches if any pattern occurs in it as a word: an occurrence that
-                    // whole-word search passes over overlaps a match on the same line.
-                    _ if whole_word => count_packed_lines(
-                        searcher,
-                        chunk,
-                        |hit, origin| self.occurs_as_word(chunk, origin + hit.start()),
-                        on_line,
-                    ),
                     Some(anchored) => anchored.visit_lines(chunk, on_line),
                     None => count_packed_lines(searcher, chunk, |_, _| true, on_line),
                 };
@@ -204,22 +208,12 @@ impl MultiPatternEngine {
         }
 
         let mut counter = LineCounter::new(haystack);
-        for matched in self.search(haystack, config, pattern_lengths, usize::MAX) {
+        for matched in self.search(haystack, config, usize::MAX) {
             if counter.record(matched.start) {
                 on_line(matched.start);
             }
         }
         counter.count()
-    }
-
-    /// Whether some pattern, as packed search sees it, occurs at `start` of `haystack`, as
-    /// packed search sees it, between non-word bytes.
-    fn occurs_as_word(&self, haystack: &[u8], start: usize) -> bool {
-        self.packed_patterns.iter().any(|pattern| {
-            let end = start + pattern.len();
-            haystack.get(start..end) == Some(pattern.as_slice())
-                && is_word_boundary(haystack, start, end)
-        })
     }
 
     fn visit_matching_lines_line_matcher(

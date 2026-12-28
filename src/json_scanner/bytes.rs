@@ -1,11 +1,12 @@
-use memchr::memchr;
+use memchr::{memchr, memchr_iter};
 
+use super::STREAM_PROBE_LEN;
 use crate::chunks::map_chunks;
 use crate::profiles;
 
 /// Skip whitespace bytes.
 #[inline(always)]
-pub(super) fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
+pub(crate) fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
     while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\n' | b'\r') {
         pos += 1;
     }
@@ -231,19 +232,87 @@ fn prefix_xor(mut bits: u64) -> u64 {
     bits
 }
 
+/// The first line feeds of `value`, which tell whether it is a line of JSON Lines torn in two by
+/// lines that another process wrote in between: those follow its first line.
+fn probed_line_feeds(value: &[u8]) -> impl Iterator<Item = usize> {
+    /// More lines than there are likely to be parts of other torn ones before a whole one.
+    const PROBED_LINES: usize = 64;
+
+    memchr_iter(b'\n', &value[..value.len().min(STREAM_PROBE_LEN)]).take(PROBED_LINES)
+}
+
+/// Whether `value`, whose brackets pair up, is a torn line around others, unless it is torn in a
+/// string where a line break looks like one between values.
+fn is_torn(value: &[u8]) -> bool {
+    probed_line_feeds(value).any(|line_feed| splits_values(value, line_feed))
+}
+
+/// Whether `value`, whose brackets pair up, may be a torn line around others, as a line in it
+/// starts with a bracket. Only parsing it tells.
+pub(crate) fn may_hold_lines(value: &[u8]) -> bool {
+    probed_line_feeds(value).any(|line_feed| {
+        let line = value[line_feed..].trim_ascii_start();
+        matches!(line.first(), Some(b'{' | b'['))
+    })
+}
+
+/// Whether the bytes around `line_feed` can't be parts of one JSON value: a bracket that opens
+/// after anything but a separator or another one, or something else after one that closes.
+fn splits_values(bytes: &[u8], line_feed: usize) -> bool {
+    let before = bytes[..line_feed].trim_ascii_end().last();
+    let after = bytes[line_feed..].trim_ascii_start().first();
+    let (Some(before), Some(after)) = (before, after) else {
+        return false;
+    };
+    (matches!(after, b'{' | b'[') && !matches!(before, b',' | b':' | b'['))
+        || (matches!(before, b'}' | b']') && !matches!(after, b',' | b'}' | b']'))
+}
+
+/// The lowest depth right after a bracket in `closes`, from `depth` before their block on.
+#[inline(always)]
+fn lowest_depth(depth: i64, opens: u64, mut closes: u64) -> i64 {
+    let (mut lowest, mut closed) = (i64::MAX, 0);
+    while closes != 0 {
+        let opened = (opens & (closes ^ (closes - 1))).count_ones();
+        closes &= closes - 1;
+        closed += 1;
+        lowest = lowest.min(depth + i64::from(opened) - closed);
+    }
+    lowest
+}
+
 /// How a run of bytes changes the nesting depth outside strings.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Nesting {
     /// The change if the run starts outside a string, and if it starts inside one.
     changes: [i64; 2],
+    /// The lowest change after a closing bracket in either case.
+    lowest: [i64; 2],
     /// Whether the run holds an odd number of quotes, and so ends in the other state.
     flips: bool,
+    /// Whether a `u` or a `/` follows a backslash.
+    escapes_text: bool,
 }
 
 impl Nesting {
-    /// Counts the brackets of `bytes`, whose first byte is `escaped` by one before them.
-    fn of(bytes: &[u8], mut escaped: bool) -> Self {
-        let mut nesting = Self::default();
+    /// The start of a run after bytes that aren't known.
+    const UNKNOWN: Self = Self {
+        changes: [0; 2],
+        lowest: [i64::MAX; 2],
+        flips: false,
+        escapes_text: false,
+    };
+    /// The start of the first run, outside strings. Depths are only looked at below 1, which is
+    /// where the first value ends.
+    const FIRST: Self = Self {
+        lowest: [1; 2],
+        ..Self::UNKNOWN
+    };
+
+    /// Goes on with the brackets of `bytes`, whose first byte is `escaped` by one before them.
+    /// Only the first of `STATES` is counted for: a second is that `self` ended in a string.
+    fn read<const STATES: usize>(self, bytes: &[u8], mut escaped: bool) -> Self {
+        let mut nesting = self;
         let (blocks, rest) = bytes.as_chunks::<BLOCK_LEN>();
         let mut last = [b' '; BLOCK_LEN];
         last[..rest.len()].copy_from_slice(rest);
@@ -262,13 +331,24 @@ impl Nesting {
             let mut quotes = pack_flags(&quote_flags);
             let backslashes = pack_flags(&backslash_flags);
             if backslashes != 0 || escaped {
+                let is_text = |byte: u8| matches!(byte, b'u' | b'/');
+                let pairs = block.iter().zip(&block[1..]);
+                nesting.escapes_text |= (escaped && is_text(block[0]))
+                    | pairs.fold(false, |any, (&before, &byte)| {
+                        any | ((before == b'\\') & is_text(byte))
+                    });
                 quotes &= !escaped_bytes(backslashes, &mut escaped);
             }
             let inside = prefix_xor(quotes) ^ if nesting.flips { u64::MAX } else { 0 };
             let (opens, closes) = (pack_flags(&open_flags), pack_flags(&close_flags));
-            for (change, counted) in nesting.changes.iter_mut().zip([!inside, inside]) {
-                *change += i64::from((opens & counted).count_ones());
-                *change -= i64::from((closes & counted).count_ones());
+            for (state, counted) in [!inside, inside].into_iter().take(STATES).enumerate() {
+                let (opens, closes) = (opens & counted, closes & counted);
+                let (depth, closed) = (nesting.changes[state], i64::from(closes.count_ones()));
+                if depth - closed < nesting.lowest[state] {
+                    let lowest = lowest_depth(depth, opens, closes);
+                    nesting.lowest[state] = nesting.lowest[state].min(lowest);
+                }
+                nesting.changes[state] = depth + i64::from(opens.count_ones()) - closed;
             }
             nesting.flips ^= quotes.count_ones() % 2 == 1;
         }
@@ -276,34 +356,54 @@ impl Nesting {
     }
 }
 
-/// Whether as many brackets open as close outside the strings of `bytes`, which all end.
-/// Long inputs are read in parallel.
-pub(super) fn is_balanced(bytes: &[u8]) -> bool {
+/// Whether the last byte of `bytes` closes the bracket that opens first, outside strings, which
+/// all end, and the lines in between aren't of other values, as [`is_torn`] tells. Long inputs
+/// are read in parallel.
+///
+/// # Returns
+///
+/// `None` if not, or else whether some character that JSON needs no escape for may be written
+/// as one, such as `\u00e9` or `\/`.
+pub(super) fn balanced_escapes(bytes: &[u8]) -> Option<bool> {
     const CHUNK_LEN: usize = profiles::PARALLEL_PASS_CHUNK;
 
-    let nesting_from = |start: usize| {
+    if is_torn(bytes) {
+        return None;
+    }
+    let (_, bytes) = bytes.split_last()?;
+    let chunk_at = |chunk: usize| {
+        let start = chunk * CHUNK_LEN;
         let backslashes = bytes[..start]
             .iter()
             .rev()
             .take_while(|&&byte| byte == b'\\');
         let end = (start + CHUNK_LEN).min(bytes.len());
-        Nesting::of(&bytes[start..end], backslashes.count() % 2 == 1)
+        (&bytes[start..end], backslashes.count() % 2 == 1)
     };
     let chunk_count = bytes.len().div_ceil(CHUNK_LEN);
-    let chunks = if bytes.len() < profiles::PARALLEL_PASS_LEN || !profiles::has_parallel_workers() {
-        (0..chunk_count)
-            .map(|chunk| nesting_from(chunk * CHUNK_LEN))
-            .collect()
-    } else {
-        map_chunks(chunk_count, |chunk| nesting_from(chunk * CHUNK_LEN))
-    };
-    let (depth, in_string) = chunks.iter().fold((0, false), |(depth, in_string), chunk| {
-        (
-            depth + chunk.changes[usize::from(in_string)],
-            in_string ^ chunk.flips,
-        )
+    if bytes.len() < profiles::PARALLEL_PASS_LEN || !profiles::has_parallel_workers() {
+        let whole = (0..chunk_count).fold(Nesting::FIRST, |nesting, chunk| {
+            let (bytes, escaped) = chunk_at(chunk);
+            nesting.read::<1>(bytes, escaped)
+        });
+        let is_one = whole.changes[0] == 1 && whole.lowest[0] == 1 && !whole.flips;
+        return is_one.then_some(whole.escapes_text);
+    }
+    let chunks = map_chunks(chunk_count, |chunk| {
+        let (bytes, escaped) = chunk_at(chunk);
+        Nesting::UNKNOWN.read::<2>(bytes, escaped)
     });
-    depth == 0 && !in_string
+    let (mut depth, mut in_string, mut escapes_text) = (0_i64, false, false);
+    for chunk in chunks {
+        let state = usize::from(in_string);
+        if depth.saturating_add(chunk.lowest[state]) < 1 {
+            return None;
+        }
+        depth += chunk.changes[state];
+        in_string ^= chunk.flips;
+        escapes_text |= chunk.escapes_text;
+    }
+    (depth == 1 && !in_string).then_some(escapes_text)
 }
 
 impl ContainerScan {
@@ -393,6 +493,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn brackets_and_lines_tell_one_value_from_several() {
+        let record = r#"{"id": [1, {"a": "}{ ]["}, [], "x"], "b": {}}"#;
+        // Borders of blocks fall between every two tokens.
+        for blank in ["", " ", "\n", &" ".repeat(63), &"\n".repeat(130)] {
+            for padding in 0..BLOCK_LEN {
+                let start = format!("[{}", " ".repeat(padding));
+                let is_whole = |parts: &[&str]| {
+                    let text = format!("{start}{}]", parts.join(blank));
+                    balanced_escapes(text.as_bytes()).is_some()
+                };
+
+                assert!(is_whole(&[record, ",", record, ",", "[", "]"]));
+                assert!(is_whole(&["{", r#""k""#, ":", record, "}"]));
+                for several in [
+                    &["]", "["][..],
+                    &["]", record, "["],
+                    &[record, "]", "null", "[", record],
+                ] {
+                    assert!(!is_whole(several), "{padding} {blank:?} {several:?}");
+                }
+                for torn in [
+                    &[r#"{"a":1"#, record, r#","b":2}"#][..],
+                    &[r#"{"a":"#, record, r#""b":2}"#],
+                    &[r#"{"a":"b"#, record, record, r#"c"}"#],
+                ] {
+                    assert!(blank != "\n" || !is_whole(torn), "{padding} {torn:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn balance_ignores_strings_however_long_the_input() {
         for (padding, copies) in [(0, 1), (61, 1), (70, 40_000)] {
             let item = format!(
@@ -401,13 +533,29 @@ mod tests {
             );
             let whole = format!("[{}]", vec![item.as_str(); copies].join(","));
 
-            assert!(is_balanced(whole.as_bytes()), "{padding}");
+            assert_eq!(balanced_escapes(whole.as_bytes()), Some(false), "{padding}");
             assert!(
-                !is_balanced(&whole.as_bytes()[..whole.len() - 1]),
+                balanced_escapes(&whole.as_bytes()[..whole.len() - 1]).is_none(),
                 "{padding}"
             );
-            assert!(!is_balanced(format!("{whole}}}").as_bytes()), "{padding}");
-            assert!(!is_balanced(format!("{whole}\"").as_bytes()), "{padding}");
+            assert!(
+                balanced_escapes(format!("{whole}}}").as_bytes()).is_none(),
+                "{padding}"
+            );
+            assert!(
+                balanced_escapes(format!("{whole}\"").as_bytes()).is_none(),
+                "{padding}"
+            );
+        }
+        for padding in 0..130 {
+            let has_escape = |escape: &str| {
+                let text = format!(r#"["{}{escape}"]"#, "a".repeat(padding));
+                balanced_escapes(text.as_bytes())
+            };
+
+            assert_eq!(has_escape(r"\u00e9"), Some(true), "{padding}");
+            assert_eq!(has_escape(r"\/"), Some(true), "{padding}");
+            assert_eq!(has_escape(r"\nu/"), Some(false), "{padding}");
         }
     }
 }

@@ -7,7 +7,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use libyaml_safer::{NodeData as YamlNodeData, ScalarStyle as YamlScalarStyle};
+use libyaml_safer::ScalarStyle as YamlScalarStyle;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -18,10 +18,10 @@ use toml_spanner::{
 };
 
 use super::predicate::parse_numeric_text;
-use super::value::{
-    PlainYamlScalarKind, classify_yaml_plain_scalar, load_yaml_document, yaml_mapping_entries,
-};
+use super::tree::{NodeData, Tree};
+use super::value::{PlainYamlScalarKind, classify_yaml_plain_scalar, mapping_entries};
 use super::with_stack_room;
+use super::yaml_stream::read_yaml;
 use crate::json_scanner::{PathSegment, parse_path_pattern};
 use crate::structured_predicate::Number;
 use crate::{SearchError, StructuredMode};
@@ -62,7 +62,9 @@ pub(crate) enum NodeContext {
     /// The text reads as a value by itself.
     Standalone,
     /// A YAML node spanning lines whose first line starts this many characters into its
-    /// line. The lines after it keep their indentation, so the first line needs it back.
+    /// line. The lines after it keep their indentation, so the first line needs it back. For
+    /// a block scalar, it is where the key or the list item that the scalar belongs to
+    /// starts, which its indentation counts from.
     YamlColumn(u32),
     /// A TOML node, with the document it was found in.
     Toml {
@@ -82,12 +84,20 @@ impl NodeContext {
         node_text: &str,
         toml_source: impl FnOnce() -> TomlSource,
     ) -> Self {
-        let before = &haystack.as_bytes()[..start];
+        let before = &haystack[..start];
+        // A byte order mark takes no column.
+        let before = before.strip_prefix('\u{feff}').unwrap_or(before);
         match mode {
             StructuredMode::Json => Self::Standalone,
             StructuredMode::Yaml if memchr::memchr(b'\n', node_text.as_bytes()).is_some() => {
-                let line_start = memchr::memrchr(b'\n', before).map_or(0, |newline| newline + 1);
-                match haystack[line_start..start].chars().count() {
+                let line_start = before.rfind('\n').map_or(0, |newline| newline + 1);
+                let line = &before[line_start..];
+                let column = if is_block_scalar(node_text) {
+                    owner_column(line)
+                } else {
+                    line.chars().count()
+                };
+                match column {
                     0 => Self::Standalone,
                     column => u32::try_from(column).map_or(Self::Standalone, Self::YamlColumn),
                 }
@@ -96,10 +106,10 @@ impl NodeContext {
             StructuredMode::Toml => Self::Toml {
                 source: toml_source(),
                 starts_line: before
-                    .iter()
-                    .rev()
-                    .find(|&&byte| !matches!(byte, b' ' | b'\t'))
-                    .is_none_or(|&byte| byte == b'\n'),
+                    .trim_end_matches([' ', '\t'])
+                    .bytes()
+                    .next_back()
+                    .is_none_or(|byte| byte == b'\n'),
             },
         }
     }
@@ -193,6 +203,33 @@ pub(crate) fn node_value<'py>(
             unreadable(StructuredMode::Toml, "the searched document is unavailable"),
         ),
     })
+}
+
+fn is_block_scalar(yaml: &str) -> bool {
+    let mut words = yaml.split_whitespace();
+    let first = words.find(|word| !word.starts_with(['!', '&']));
+    first.is_some_and(|word| word.starts_with(['|', '>']))
+}
+
+/// The column of the key or the list item that the block scalar after `line` is the value of.
+fn owner_column(line: &str) -> usize {
+    let mut column = 0;
+    let mut item = 0;
+    let mut rest = line;
+    loop {
+        let trimmed = rest.trim_start_matches(' ');
+        column += rest.len() - trimmed.len();
+        let Some(after) = trimmed
+            .strip_prefix(['-', '?'])
+            .filter(|after| after.starts_with(' '))
+        else {
+            // Without a key, only a tag or an anchor may come before the scalar.
+            return if trimmed.contains(':') { column } else { item };
+        };
+        item = column;
+        column += 1;
+        rest = after;
+    }
 }
 
 fn unreadable(mode: StructuredMode, reason: impl fmt::Display) -> PyErr {
@@ -360,33 +397,34 @@ impl<'de, 'py> Visitor<'de> for PythonValue<'py> {
 }
 
 fn yaml_value<'py>(py: Python<'py>, text: &str, column: u32) -> PyResult<Bound<'py, PyAny>> {
-    let indented = format!("{:width$}{text}", "", width = column as usize);
-    let mut parser = libyaml_safer::Parser::new();
-    let mut bytes = indented.as_bytes();
-    parser.set_input_string(&mut bytes);
-    // Loading checks nesting depth and alias expansion, which bound the values built here.
-    let document = load_yaml_document(&mut parser).map_err(|error| match error {
-        SearchError::StructuredParse { message, .. } => unreadable(StructuredMode::Yaml, message),
-        other => unreadable(StructuredMode::Yaml, other),
-    })?;
-    let Some(root) = document.nodes.first() else {
-        return Ok(py.None().into_bound(py));
+    // A block scalar needs an owner to be indented from.
+    let is_block = is_block_scalar(text) && column > 0;
+    let owner = if is_block { "- " } else { "" };
+    let indented = format!("{:width$}{owner}{text}", "", width = column as usize);
+    // Reading checks nesting depth and alias expansion, which bound the values built here.
+    let (documents, error) = read_yaml(&indented);
+    let Some(root) = documents.first().and_then(Tree::root) else {
+        return match error {
+            None => Ok(py.None().into_bound(py)),
+            Some(SearchError::StructuredParse { message, .. }) => {
+                Err(unreadable(StructuredMode::Yaml, message))
+            }
+            Some(other) => Err(unreadable(StructuredMode::Yaml, other)),
+        };
     };
-    build_python(py, root, |node| {
-        Ok(match &node.data {
-            YamlNodeData::Scalar { value, style } => {
-                Expanded::Value(yaml_scalar(py, value, *style)?)
+    let item = is_block.then(|| root.items().next()).flatten();
+    build_python(py, item.unwrap_or(root), |node| {
+        Ok(match node.data() {
+            NodeData::Sequence => Expanded::List(node.items().collect()),
+            NodeData::Mapping => Expanded::Dict(mapping_entries(node, &indented, false).collect()),
+            NodeData::Written(_) | NodeData::Read(..) | NodeData::Alias(_) => {
+                Expanded::Value(match node.scalar() {
+                    // A key without a value has null.
+                    Some(("", YamlScalarStyle::Plain)) => py.None().into_bound(py),
+                    Some((value, style)) => yaml_scalar(py, value, style)?,
+                    None => py.None().into_bound(py),
+                })
             }
-            YamlNodeData::Sequence { items, .. } => Expanded::List(
-                items
-                    .iter()
-                    .filter_map(|&id| document.get_node(id))
-                    .collect(),
-            ),
-            YamlNodeData::Mapping { pairs, .. } => {
-                Expanded::Dict(yaml_mapping_entries(&document, pairs, &indented).collect())
-            }
-            YamlNodeData::NoNode => Expanded::Value(py.None().into_bound(py)),
         })
     })
 }
@@ -539,6 +577,41 @@ mod tests {
         assert_eq!(column("ключ: 1\n    b: 2\n"), Some(4));
         assert_eq!(column("1"), None);
         assert_eq!(column("spec:\n  - ключ"), None);
+    }
+
+    #[test]
+    fn byte_order_marks_take_no_column() {
+        let yaml = context_at(
+            StructuredMode::Yaml,
+            "\u{feff}- a: 1\n  b: 2\n",
+            "a: 1\n  b: 2\n",
+        );
+        let toml = context_at(StructuredMode::Toml, "\u{feff}[a]\nb = 1\n", "[a]\nb = 1\n");
+
+        assert!(matches!(yaml, NodeContext::YamlColumn(2)), "{yaml:?}");
+        assert_eq!(starts_line(&toml), Some(true));
+    }
+
+    #[test]
+    fn yaml_block_scalars_keep_the_column_of_their_key_or_item() {
+        for (line, column) in [
+            ("  key: ", 2),
+            ("  - ", 2),
+            ("  - key: ", 4),
+            (" - - ", 3),
+            ("  - &a ", 2),
+            ("  ключ: !!str ", 2),
+        ] {
+            let haystack = format!("{line}|2\n        x\n");
+
+            let context = context_at(StructuredMode::Yaml, &haystack, "|2\n        x\n");
+
+            assert!(
+                matches!(context, NodeContext::YamlColumn(found) if found == column),
+                "{line}"
+            );
+        }
+        assert!(is_block_scalar("&a !!str |2\n  x\n") && !is_block_scalar("a: |\n  x\n"));
     }
 
     #[test]

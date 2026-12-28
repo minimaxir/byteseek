@@ -15,6 +15,7 @@ use regex_syntax::hir::HirKind;
 
 use crate::CaseMode;
 use crate::cli::args::Args;
+use crate::regex::required_texts;
 
 /// Reads the paths listed in the file at `path`, or stdin for `-`, each ended by `terminator`.
 fn listed_paths(path: &Path, terminator: u8) -> Result<Vec<OsString>> {
@@ -179,6 +180,53 @@ impl Inputs {
     }
 }
 
+/// Most texts that tell files apart; with more, few files have none of them.
+const MOST_TEXTS: usize = 64;
+
+impl Inputs {
+    /// Texts of which every selected line has one, in some case, if there are such texts and
+    /// they are few.
+    pub fn required_texts(&self, args: &Args) -> Option<Vec<Vec<u8>>> {
+        if self.infers_format || args.query() || args.structured_mode().is_some() {
+            return None;
+        }
+        let texts = if let Some(expressions) = &self.expressions {
+            required_texts(expressions, self.case_mode)?
+        } else {
+            // Each error changes one part of a pattern, so one of these parts has none. Within a
+            // longer character, it may change two.
+            let parts = args.max_errors().unwrap_or(0).saturating_add(1);
+            if parts > MOST_TEXTS
+                || (parts > 1 && !self.patterns.iter().all(|pattern| pattern.is_ascii()))
+            {
+                return None;
+            }
+            let folds = self.case_mode == CaseMode::AsciiInsensitive;
+            let part = |pattern: &[u8], part: usize| {
+                let len = pattern.len();
+                let part = &pattern[len * part / parts..len * (part + 1) / parts];
+                if folds {
+                    longest_with_ascii_cases(part).to_vec()
+                } else {
+                    part.to_vec()
+                }
+            };
+            (self.patterns.iter())
+                .flat_map(|pattern| (0..parts).map(move |index| part(pattern.as_bytes(), index)))
+                .collect()
+        };
+        (texts.len() <= MOST_TEXTS).then_some(texts)
+    }
+}
+
+/// The longest part of `text` whose characters have no other case outside of ASCII, as `k` has
+/// the Kelvin sign and `s` the long s, which some searches take for them.
+fn longest_with_ascii_cases(text: &[u8]) -> &[u8] {
+    (text.split(|byte| !byte.is_ascii() || matches!(byte, b'k' | b'K' | b's' | b'S')))
+        .max_by_key(|part| part.len())
+        .unwrap_or_default()
+}
+
 /// Whether stdin is a file, pipe, or socket, which ripgrep searches when no path is given.
 /// A terminal, `/dev/null`, or a closed descriptor means the current directory is searched.
 fn stdin_is_readable() -> bool {
@@ -250,8 +298,13 @@ fn expressions(
     case_mode: CaseMode,
     patterns: &mut Vec<String>,
 ) -> Result<Option<Vec<String>>> {
+    // Flags in a pattern may turn case folding off, which literal text would lose.
+    let sets_case =
+        |pattern: &String| case_mode == CaseMode::AsciiInsensitive && pattern.contains("(?");
     let literals = if args.literal_patterns() {
         Some(patterns.clone())
+    } else if patterns.iter().any(sets_case) {
+        None
     } else {
         patterns
             .iter()
@@ -386,5 +439,21 @@ mod tests {
         assert_eq!(expressions(&["--query", "a AND (b OR c)", "-"]), None);
         assert!(inputs(&["-k", "1", "a+b", "-"]).is_err());
         assert!(inputs(&["-k", "1", "-F", "a+b", "-"]).is_ok());
+    }
+
+    #[test]
+    fn required_texts_leave_out_letters_with_cases_outside_of_ascii() {
+        let texts = |arguments: &[&str]| {
+            let found = inputs(&[arguments, &["-"]].concat()).expect("arguments should parse");
+            let args =
+                Args::from_line(std::iter::once("byteseek").chain(arguments.iter().copied()))
+                    .expect("arguments should parse");
+            let texts = found.required_texts(&args).expect("there are texts");
+            texts.concat()
+        };
+
+        assert_eq!(texts(&["mutex_lock"]), b"mutex_lock");
+        assert_eq!(texts(&["-i", "mutex_lock"]), b"mutex_loc");
+        assert_eq!(texts(&["-i", "mask"]), b"ma");
     }
 }

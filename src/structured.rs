@@ -1,18 +1,24 @@
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use hashbrown::HashMap;
-use json_spanned_value::spanned as json_spanned;
 use smallvec::SmallVec;
 
 use self::collector::MatchCollector;
 #[cfg(feature = "cli")]
 pub(crate) use self::compact::one_line_value;
+use self::fast::{append_task_matches, document_tasks};
+use self::json_parser::read_json;
 pub(crate) use self::loose::LoosePath;
 pub(crate) use self::path::format_path_from_segments;
 #[cfg(feature = "cli")]
 pub(crate) use self::resolved::Documents;
+use self::yaml_parser::parse_yaml_document;
+use self::yaml_stream::{YamlStream, read_with_libyaml};
 use crate::exact::{MultiPatternEngine, SinglePatternEngine};
 use crate::json_scanner::{
-    HitPath, JsonPathBatch, ParsedPathQuery, PathSegment, has_wildcard, is_whole_json,
-    json_stream_extent, parse_path_pattern,
+    HitPath, JsonPathBatch, ParsedPathQuery, PathSegment, has_wildcard, json_stream_extent,
+    json_stream_of, parse_path_pattern, whole_json_escapes,
 };
 use crate::occurrences::Needle;
 use crate::structured_predicate::{
@@ -20,15 +26,18 @@ use crate::structured_predicate::{
     parse_predicate_pattern,
 };
 use crate::toml_scanner::TomlPath;
+use crate::yaml_scanner::ItemText;
 use crate::{
-    BYTE_ORDER_MARK, CaseMode, SearchConfig, SearchError, StructuredMatch, StructuredMode,
-    normalize_pattern,
+    BYTE_ORDER_MARK, CaseMode, SearchConfig, SearchError, StructuredMatch, StructuredMatchKind,
+    StructuredMode, normalize_pattern,
 };
 
 mod collector;
 #[cfg(feature = "cli")]
 mod compact;
 mod fast;
+mod json_parser;
+mod json_parts;
 mod loose;
 mod objects;
 mod path;
@@ -37,7 +46,10 @@ mod predicate;
 pub(crate) mod python_value;
 #[cfg(feature = "cli")]
 mod resolved;
+mod tree;
 mod value;
+mod yaml_parser;
+mod yaml_stream;
 
 /// Pattern indexes keyed by the node text (path, or `path=value`) they name. Most node texts
 /// have a length no name has, which rejects them before hashing.
@@ -101,8 +113,8 @@ pub(crate) struct StructuredEngine {
     /// Whether some predicate clause's path suffix ends with the index byte; one lookup
     /// rejects most scalar paths.
     predicate_suffix_last_bytes: [bool; 256],
-    /// Text every sequence item holding a predicate match must contain.
-    predicate_item_needle: Option<Needle>,
+    /// Text every YAML sequence item holding a predicate match must hold.
+    predicate_item_text: Option<ItemText>,
     /// Path queries for direct navigation without a full parse.
     parsed_path_queries: Vec<ParsedPathQuery>,
     json_path_batch: Option<JsonPathBatch>,
@@ -124,13 +136,24 @@ struct PatternMatcher {
     /// Whole-document finder for a single pattern, used to skip regions without it. Built
     /// once, since building it per search dominated first-match searches.
     prefilter_needle: Option<Needle>,
-    pattern_lengths: Vec<usize>,
+    /// The same for the items of YAML sequences.
+    yaml_item_text: Option<ItemText>,
     pattern_indexes: Vec<usize>,
 }
 
 struct CompiledPredicatePattern {
     pattern_index: usize,
     clauses: Vec<CompiledPredicateClause>,
+}
+
+impl CompiledPredicatePattern {
+    /// Whether its paths start in a sequence rather than in an object.
+    fn starts_with_index(&self) -> bool {
+        matches!(
+            self.clauses[0].segments.first(),
+            Some(PathSegment::Index(_))
+        )
+    }
 }
 
 struct CompiledPredicateClause {
@@ -173,11 +196,12 @@ fn compile_predicate_pattern(predicate: PredicatePattern) -> CompiledPredicatePa
     }
 }
 
-/// Returns the longest string the only predicate pattern requires some value to equal.
+/// Returns the string the only predicate pattern requires some value to equal that has the
+/// longest part for items to be searched for.
 ///
 /// Only applies when no clause indexes a sequence, so all clauses read one object, and any
 /// sequence item lacking the string cannot match.
-fn predicate_item_needle(predicates: &[CompiledPredicatePattern]) -> Option<Needle> {
+fn predicate_item_text(predicates: &[CompiledPredicatePattern]) -> Option<ItemText> {
     // Slice pattern: matches exactly one element.
     let [pattern] = predicates else {
         return None;
@@ -214,16 +238,16 @@ fn predicate_item_needle(predicates: &[CompiledPredicatePattern]) -> Option<Need
             | PredicateOperator::Between { .. }
             | PredicateOperator::Matches { .. } => None,
         })
-        // Documents may write these characters as escapes.
-        .filter(|(text, _)| text.len() >= 2 && !text.contains(['\n', '\t', '"', '\'', '\\']))
-        .max_by_key(|(text, _)| text.len())
-        .map(|(text, ignores_case)| {
-            if ignores_case {
-                Needle::new(text.to_ascii_lowercase().as_bytes(), true)
+        .filter(|(text, _)| text.len() >= 2)
+        .filter_map(|(text, ignores_case)| {
+            let text = if ignores_case {
+                Cow::Owned(text.to_ascii_lowercase())
             } else {
-                Needle::new(text.as_bytes(), false)
-            }
+                Cow::Borrowed(text)
+            };
+            ItemText::new(text.as_bytes(), ignores_case, true)
         })
+        .max_by_key(|text| text.part().len())
 }
 
 /// Stack kept free below each document search and each container visit. Scanners and
@@ -316,7 +340,7 @@ impl StructuredEngine {
             nodes_by_path,
             nodes_by_path_value,
             json_path_batch,
-            predicate_item_needle: predicate_item_needle(&compiled_predicates),
+            predicate_item_text: predicate_item_text(&compiled_predicates),
             predicate_suffix_last_bytes,
             loose_paths,
             value_matcher: PatternMatcher::new(value_patterns, config)?,
@@ -390,7 +414,14 @@ impl StructuredEngine {
         {
             return self.search_json_stream::<P>(haystack, extent, config, limit);
         }
-        self.search_one_document::<P>(haystack, config, limit)
+        let searched = self.search_one_document::<P>(haystack, config, limit);
+        if mode == StructuredMode::Json
+            && matches!(searched, Err(SearchError::StructuredParse { .. }))
+            && let Some(extent) = json_stream_of(haystack.as_bytes())
+        {
+            return self.search_json_stream::<P>(haystack, extent, config, limit);
+        }
+        searched
     }
 
     /// Searches `haystack` as one document of its format, or a stream of YAML documents,
@@ -412,47 +443,175 @@ impl StructuredEngine {
                 None
             }
         };
+        let has_scan = if self.compiled_predicates.is_empty() {
+            self.fast_query_kind().is_some()
+        } else {
+            self.can_use_fast_predicates(config)
+        };
         // The scanners assume valid JSON; one cut short, say, is the parser's to report.
-        let scans = mode != StructuredMode::Json || is_whole_json(haystack.as_bytes());
+        let scans = has_scan
+            && match mode {
+                StructuredMode::Json => match whole_json_escapes(haystack.as_bytes()) {
+                    Some(escapes) => !self.escapes_hide_value(haystack, escapes, config),
+                    None => {
+                        if let Some(extent) = json_stream_of(haystack.as_bytes()) {
+                            return self.search_json_stream::<P>(haystack, extent, config, limit);
+                        }
+                        false
+                    }
+                },
+                StructuredMode::Yaml => true,
+                StructuredMode::Toml => !self.escapes_hide_value(haystack, true, config),
+            };
         let scanned = scans.then(scan).flatten();
         if let Some(result) = scanned {
             return Ok(truncate_structured_matches(result?, limit));
         }
+        if mode == StructuredMode::Json
+            && let Some(result) = self.search_json_parts(haystack, config, limit)
+        {
+            return result;
+        }
 
-        // An object's predicates are evaluated before the nodes ahead of the match are read.
-        let collector_limit = if self.compiled_predicates.is_empty() {
+        if mode == StructuredMode::Yaml {
+            return self.search_yaml_stream(haystack, config, limit);
+        }
+        let mut collector = MatchCollector::new(
+            self,
+            (haystack, 0..haystack.len()),
+            config,
+            self.most(limit),
+        );
+        if mode == StructuredMode::Json {
+            collector.visit_document(&read_json(haystack)?, None)?;
+        } else {
+            let arena = toml_spanner::Arena::new();
+            let document = toml_spanner::parse(haystack, &arena).map_err(|error| {
+                SearchError::StructuredParse {
+                    mode: StructuredMode::Toml,
+                    message: error.to_string(),
+                }
+            })?;
+            collector.visit_toml(document.table().as_item())?;
+        }
+        Ok(collector.finish(limit))
+    }
+
+    /// The most matches to collect for a search of up to `limit`. An object's predicates are
+    /// evaluated before the nodes ahead of the match are read.
+    fn most(&self, limit: usize) -> usize {
+        if self.compiled_predicates.is_empty() {
             limit
         } else {
             usize::MAX
-        };
-        let mut collector = MatchCollector::new(self, haystack, config, collector_limit);
-
-        match mode {
-            StructuredMode::Json => {
-                let root: json_spanned::Value =
-                    json_spanned_value::from_str(haystack).map_err(|error| {
-                        SearchError::StructuredParse {
-                            mode: StructuredMode::Json,
-                            message: error.to_string(),
-                        }
-                    })?;
-                collector.visit_json(&root)?;
-            }
-            StructuredMode::Yaml => {
-                collector.visit_yaml_stream(haystack)?;
-            }
-            StructuredMode::Toml => {
-                let arena = toml_spanner::Arena::new();
-                let document = toml_spanner::parse(haystack, &arena).map_err(|error| {
-                    SearchError::StructuredParse {
-                        mode: StructuredMode::Toml,
-                        message: error.to_string(),
-                    }
-                })?;
-                collector.visit_toml(document.table().as_item())?;
-            }
         }
+    }
 
+    /// Searches the documents of the YAML stream `haystack`, each read whole: in parallel, or
+    /// one after another until `limit` matches are found.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the first document that doesn't parse or whose search fails.
+    fn search_yaml_stream<'a>(
+        &self,
+        haystack: &'a str,
+        config: SearchConfig,
+        limit: usize,
+    ) -> Result<Vec<StructuredMatch<'a>>, SearchError> {
+        let stream = YamlStream::new(haystack);
+        let Some(spans) = stream.spans() else {
+            return self.search_yaml_in_order(haystack, config, limit);
+        };
+        let is_stream = spans.len() > 1;
+        // Only values are searched where a stream of one document has them, not at aliases.
+        let skips_aliases = !is_stream
+            && !haystack.starts_with("---")
+            && self.fast_query_kind() == Some(StructuredMatchKind::Value);
+        // Set when a document can't be read on its own.
+        let unread = AtomicBool::new(false);
+        let search = |index: usize, room: usize| {
+            let span = spans[index].clone();
+            let alone = skips_aliases
+                .then(|| parse_yaml_document(haystack, span.clone()))
+                .flatten()
+                .filter(|tree| tree.has_loose_names() && !tree.has_special_keys());
+            let skips_aliases = alone.is_some();
+            let Some(tree) = alone.or_else(|| stream.document(span.clone())) else {
+                unread.store(true, Ordering::Relaxed);
+                return Ok(Vec::new());
+            };
+            let mut collector =
+                MatchCollector::new(self, (haystack, span), config, self.most(room));
+            collector.skips_aliases = skips_aliases;
+            collector.visit_document(&tree, is_stream.then_some(index))?;
+            Ok(collector.finish(room))
+        };
+
+        let mut matches = Vec::new();
+        let searched = if limit == usize::MAX && is_stream {
+            let tasks = document_tasks(&spans);
+            let search_task = |task: usize| {
+                let mut found = Vec::new();
+                for index in tasks[task].clone() {
+                    if unread.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    found.append(&mut with_stack_room(|| search(index, usize::MAX))?);
+                }
+                Ok(found)
+            };
+            append_task_matches(tasks.len(), search_task, &mut matches)
+        } else {
+            (0..spans.len()).try_for_each(|index| {
+                if matches.len() < limit {
+                    matches.append(&mut search(index, limit - matches.len())?);
+                }
+                Ok(())
+            })
+        };
+        // libyaml tells what is wrong with the first such document.
+        if unread.into_inner() {
+            return self.search_yaml_in_order(haystack, config, limit);
+        }
+        searched.map(|()| matches)
+    }
+
+    /// Searches the documents of the YAML stream `haystack` as libyaml reads them in order.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the first document that doesn't parse or whose search fails.
+    fn search_yaml_in_order<'a>(
+        &self,
+        haystack: &'a str,
+        config: SearchConfig,
+        limit: usize,
+    ) -> Result<Vec<StructuredMatch<'a>>, SearchError> {
+        let mut collector = MatchCollector::new(
+            self,
+            (haystack, 0..haystack.len()),
+            config,
+            self.most(limit),
+        );
+        // Whether there are several documents, which paths tell, is known at the second.
+        let mut first = None;
+        let mut count = 0;
+        read_with_libyaml(haystack, 0..haystack.len(), |document| {
+            count += 1;
+            if count == 1 {
+                first = Some(document);
+                return Ok(true);
+            }
+            if let Some(first) = first.take() {
+                collector.visit_document(&first, Some(0))?;
+            }
+            collector.visit_document(&document, Some(count - 1))?;
+            Ok(!collector.is_full())
+        })?;
+        if let Some(only) = first {
+            collector.visit_document(&only, None)?;
+        }
         Ok(collector.finish(limit))
     }
 }
@@ -466,7 +625,6 @@ impl PatternMatcher {
             return Ok(None);
         }
 
-        let pattern_lengths = patterns.iter().map(|(_, pattern)| pattern.len()).collect();
         let pattern_indexes = patterns.iter().map(|(index, _)| *index).collect::<Vec<_>>();
         let owned_patterns = patterns
             .into_iter()
@@ -482,18 +640,21 @@ impl PatternMatcher {
             )?))
         };
 
-        let prefilter_needle = match &engine {
-            ExactStructuredEngine::Single(engine) => Some(Needle::new(
-                engine.pattern_bytes(),
-                config.case_mode() == CaseMode::AsciiInsensitive,
-            )),
+        let folds = config.case_mode() == CaseMode::AsciiInsensitive;
+        let pattern = match &engine {
+            ExactStructuredEngine::Single(engine) => Some(engine.pattern_bytes()),
             ExactStructuredEngine::Multi(_) => None,
         };
+        let prefilter_needle = pattern.map(|pattern| Needle::new(pattern, folds));
+        // Text is found where it is written, not at aliases.
+        let yaml_item_text = pattern
+            .filter(|_| config.structured_mode() == Some(StructuredMode::Yaml))
+            .and_then(|pattern| ItemText::new(pattern, folds, false));
 
         Ok(Some(Self {
             engine,
             prefilter_needle,
-            pattern_lengths,
+            yaml_item_text,
             pattern_indexes,
         }))
     }
@@ -502,7 +663,7 @@ impl PatternMatcher {
         match &self.engine {
             ExactStructuredEngine::Single(engine) => engine.contains(haystack, config),
             ExactStructuredEngine::Multi(engine) => {
-                let matches = engine.search(haystack, config, &self.pattern_lengths, 1);
+                let matches = engine.search(haystack, config, 1);
                 !matches.is_empty()
             }
         }
@@ -526,7 +687,7 @@ impl PatternMatcher {
                 }
             }
             ExactStructuredEngine::Multi(engine) => {
-                let matches = engine.search(haystack, config, &self.pattern_lengths, usize::MAX);
+                let matches = engine.search(haystack, config, usize::MAX);
                 let mut matched_patterns = SmallVec::<[usize; 4]>::new();
 
                 for matched in matches {
@@ -615,7 +776,6 @@ fn truncate_structured_matches<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::StructuredMatchKind;
     use crate::json_scanner::json_value_stream;
 
     #[test]
@@ -827,7 +987,7 @@ mod tests {
 
                 let unlimited = pool.install(|| engine.search(stream, config, usize::MAX));
 
-                assert_eq!(unlimited, alone, "{patterns:?}");
+                assert_eq!(unlimited.ok(), alone.clone().ok(), "{patterns:?}");
                 let Ok(alone) = alone else {
                     assert!(
                         std::ptr::eq(stream, &cut_short),
@@ -899,7 +1059,7 @@ mod tests {
     }
 
     #[test]
-    fn predicate_item_needles_are_the_longest_string_one_object_must_hold() {
+    fn predicate_items_are_told_by_the_longest_string_one_object_must_hold() {
         let needle = |patterns: &[&str]| {
             let patterns: Vec<Vec<u8>> = patterns
                 .iter()
@@ -910,13 +1070,14 @@ mod tests {
                 .build();
             StructuredEngine::new(&patterns, config)
                 .expect("patterns should compile")
-                .predicate_item_needle
-                .map(|needle| needle.as_bytes().to_vec())
+                .predicate_item_text
+                .map(|text| text.part().to_vec())
         };
 
         let longest_string = needle(&["$.code=\"E1\" AND $.status=\"failed\" AND $.retries>3"]);
         let numbers_only = needle(&["$.retries>3 AND $.status=500"]);
         let one_byte_string = needle(&["$.retries>3 AND $.code=\"E\""]);
+        let spaced_strings = needle(&["$.note=\"in the red\" AND $.status=\"failed\""]);
         let indexed_path = needle(&["$.tags[0]=\"failed\" AND $.code=\"E1\""]);
         let two_patterns = needle(&[
             "$.status=\"failed\" AND $.retries>3",
@@ -926,6 +1087,7 @@ mod tests {
         assert_eq!(longest_string, Some(b"failed".to_vec()));
         assert_eq!(numbers_only, None);
         assert_eq!(one_byte_string, None);
+        assert_eq!(spaced_strings, Some(b"failed".to_vec()));
         assert_eq!(indexed_path, None);
         assert_eq!(two_patterns, None);
     }

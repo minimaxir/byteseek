@@ -1,9 +1,11 @@
 use std::borrow::Cow;
 
-use bytes::{container_end_within, is_balanced, skip_string, skip_value, skip_ws};
-use memchr::{memchr, memrchr};
+use bytes::{balanced_escapes, container_end_within, skip_string, skip_value, skip_ws};
+use memchr::{memchr, memchr_iter, memrchr};
 
+use crate::chunks::map_chunks;
 use crate::jq_path::unquote;
+use crate::profiles;
 
 mod batch;
 /// Shared JSON-compatible double-quoted string scanning.
@@ -14,7 +16,7 @@ mod parallel;
 mod traversal;
 
 pub(crate) use batch::JsonPathBatch;
-pub(crate) use parallel::PARALLEL_SCAN_LEN as JSON_PARALLEL_SCAN_LEN;
+pub(crate) use parallel::{PARALLEL_SCAN_LEN as JSON_PARALLEL_SCAN_LEN, SplitScan, split_array};
 pub(crate) use traversal::{
     json_fold_small_document, json_fold_values_with_paths, json_scan_values,
     json_scan_values_prefiltered, json_scan_values_with_paths,
@@ -26,8 +28,9 @@ mod tests;
 pub(crate) use tests::json_value_stream;
 
 /// How far from each end of a document the JSON Lines probes look for a line break, which
-/// bounds their cost however large the document is.
-const STREAM_PROBE_LEN: usize = 4096;
+/// bounds their cost however large the document is. A document on one line takes far longer to
+/// parse than to look through for a line break.
+pub(crate) const STREAM_PROBE_LEN: usize = 4 * 1024 * 1024;
 
 /// Where the values of a stream of JSON values, such as JSON Lines, lie.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,22 +44,50 @@ pub(crate) struct JsonStream {
 /// Returns the extent of a stream of JSON values, such as JSON Lines, or `None` for a single
 /// document. A stream is recognized when its first or last line, found within
 /// [`STREAM_PROBE_LEN`] bytes of its end of the document, holds a whole value with more
-/// beside it, which no single document does.
+/// beside it, which no single document does. Others, such as the indented values that `jq`
+/// writes, turn out to be one when they are searched as a document: see [`json_stream_of`].
 pub(crate) fn json_stream_extent(bytes: &[u8]) -> Option<JsonStream> {
+    let end = content_end(bytes)?;
+    let content = &bytes[..end];
+    if !first_line_holds_value(content) && !last_line_holds_value(content) {
+        return None;
+    }
+    json_stream_of(content)
+}
+
+/// Returns the extent of the JSON values in `bytes`, or `None` if nothing follows the first.
+pub(crate) fn json_stream_of(bytes: &[u8]) -> Option<JsonStream> {
+    let end = content_end(bytes)?;
     let start = skip_ws(bytes, 0);
-    let end = bytes.iter().rposition(|byte| !byte.is_ascii_whitespace())? + 1;
-    let first_line_holds_value = || {
-        let probe = &bytes[start..end.min(start + STREAM_PROBE_LEN)];
-        value_end_within(bytes, start, start + memchr(b'\n', probe)?)
-    };
-    let last_line_holds_value = || {
-        let probe_start = end.saturating_sub(STREAM_PROBE_LEN).max(start);
-        let line_start = probe_start + memrchr(b'\n', &bytes[probe_start..end])? + 1;
-        value_end_within(bytes, skip_ws(bytes, line_start), end)
-    };
-    first_line_holds_value().or_else(last_line_holds_value)?;
     let (first, second) = json_stream_value(bytes, start, end)?;
     (second < end).then_some(JsonStream { first, end })
+}
+
+/// Where the content of `bytes` ends, without the whitespace after it.
+fn content_end(bytes: &[u8]) -> Option<usize> {
+    Some((bytes.iter()).rposition(|byte| !byte.is_ascii_whitespace())? + 1)
+}
+
+/// Whether the first line of a document that starts with `head` holds a whole value and ends
+/// within the [`STREAM_PROBE_LEN`] bytes that [`json_stream_extent`] reads.
+pub(crate) fn first_line_holds_value(head: &[u8]) -> bool {
+    let start = skip_ws(head, 0);
+    let probe = &head[start..head.len().min(start + STREAM_PROBE_LEN)];
+    memchr(b'\n', probe)
+        .is_some_and(|line_len| value_end_within(head, start, start + line_len).is_some())
+}
+
+/// Whether the last line of a document that ends with `tail` holds a whole value and starts
+/// within the [`STREAM_PROBE_LEN`] bytes that [`json_stream_extent`] reads.
+pub(crate) fn last_line_holds_value(tail: &[u8]) -> bool {
+    let Some(end) = content_end(tail) else {
+        return false;
+    };
+    let probe_start = end.saturating_sub(STREAM_PROBE_LEN);
+    memrchr(b'\n', &tail[probe_start..end]).is_some_and(|line_feed| {
+        let line_start = skip_ws(tail, probe_start + line_feed + 1);
+        value_end_within(tail, line_start, end).is_some()
+    })
 }
 
 /// Returns the span of the value at `start` in a stream of JSON values whose last one ends at
@@ -107,13 +138,45 @@ fn value_end_within(bytes: &[u8], start: usize, limit: usize) -> Option<usize> {
 }
 
 /// Whether `bytes` starts and ends like a JSON object or array, with only whitespace around it
-/// and every bracket and string in it closed.
+/// and every bracket and string in it closed and in place, so that it holds one value.
 pub(crate) fn is_whole_json(bytes: &[u8]) -> bool {
+    whole_json_escapes(bytes).is_some()
+}
+
+/// Whether text in the JSON that [`is_whole_json`] may have escapes that JSON doesn't need,
+/// such as `\u00e9` or `\/`, or `None` if it is not whole.
+pub(crate) fn whole_json_escapes(bytes: &[u8]) -> Option<bool> {
     let bytes = bytes.trim_ascii();
-    matches!(
+    let has_ends = matches!(
         (bytes.first(), bytes.last()),
         (Some(b'{'), Some(b'}')) | (Some(b'['), Some(b']'))
-    ) && is_balanced(bytes)
+    );
+    has_ends.then(|| balanced_escapes(bytes)).flatten()
+}
+
+/// Whether an escape in `bytes` may stand for a character that `is_sought`.
+pub(crate) fn has_escaped(bytes: &[u8], is_sought: impl Fn(char) -> bool + Sync) -> bool {
+    let has_escaped = |chunk: usize| {
+        let start = chunk * profiles::PARALLEL_PASS_CHUNK;
+        let searched = &bytes[start..];
+        let len = searched.len().min(profiles::PARALLEL_PASS_CHUNK);
+        memchr_iter(b'\\', &searched[..len]).any(|at| match searched.get(at + 1) {
+            Some(b'/') => is_sought('/'),
+            Some(b'u') => {
+                let digits = searched.get(at + 2..at + 6);
+                let digits = digits.and_then(|digits| std::str::from_utf8(digits).ok());
+                let unit = digits.and_then(|digits| u32::from_str_radix(digits, 16).ok());
+                // Half of a pair stands for any character that takes two.
+                unit.is_some_and(|unit| is_sought(char::from_u32(unit).unwrap_or(char::MAX)))
+            }
+            _ => false,
+        })
+    };
+    let chunks = bytes.len().div_ceil(profiles::PARALLEL_PASS_CHUNK);
+    if chunks < 2 || !profiles::has_parallel_workers() {
+        return (0..chunks).any(has_escaped);
+    }
+    map_chunks(chunks, has_escaped).contains(&true)
 }
 
 /// Returns `(key_start, key_end, value_start)` for the object member at `position`.

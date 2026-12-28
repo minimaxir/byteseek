@@ -31,6 +31,12 @@ pub struct FilterArgs {
         hide_short_help = true
     )]
     pub encoding: Option<String>,
+    /// Remember which text files hold, to skip files without a match in later searches with
+    /// --index. The first search reads every file; later ones read those that may match or have
+    /// changed. Fingerprints of files, about 7% of their size, are kept per repository in the
+    /// user's cache directory.
+    #[arg(long, help_heading = "Filter")]
+    pub index: bool,
     /// Search the paths listed in a file, one per line; "-" reads the list from stdin.
     #[arg(
         long = "in",
@@ -134,6 +140,9 @@ pub struct DetailArgs {
     /// Let `.` match line ends with -U.
     #[arg(long, help_heading = "Search", hide_short_help = true)]
     pub multiline_dotall: bool,
+    /// Keep `.` from matching the `\r` of CRLF line ends with -U. `$` always matches before it.
+    #[arg(long, hide = true)]
+    pub crlf: bool,
 
     /// Print results as JSON Lines, in ripgrep's format.
     #[arg(long, overrides_with_all = SUMMARIES, help_heading = "Output modes")]
@@ -282,9 +291,6 @@ pub struct AcceptedArgs {
         hide_short_help = true
     )]
     pub block_buffered: bool,
-    /// Accepted; `$` always matches before the `\r` of a CRLF line end.
-    #[arg(long, hide = true)]
-    pub crlf: bool,
     /// Accepted; byteseek reads files its own way.
     #[arg(long, hide = true, overrides_with = "no_mmap")]
     pub mmap: bool,

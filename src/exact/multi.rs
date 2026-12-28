@@ -1,17 +1,14 @@
-use std::ops::Range;
 use std::sync::OnceLock;
 
 use aho_corasick::{AhoCorasick, Match as AhoMatch, packed};
 use grep_regex::RegexMatcher;
-use memchr::{memchr, memmem, memrchr};
-use smallvec::SmallVec;
+use memchr::{memchr, memmem};
 
 use super::{BlockPlan, LiteralScanner, STOP, collect_up_to, count_up_to};
 use crate::profiles;
 use crate::{
-    CaseMode, Match, SearchConfig, SearchError, build_automaton, build_line_matcher,
-    flush_multi_group, fold_ascii_bytes, is_word_boundary, line_end_from,
-    select_best_pending_match,
+    CaseMode, Match, SearchConfig, SearchError, WholeWords, build_automaton, build_line_matcher,
+    fold_ascii_bytes, is_word_boundary,
 };
 
 /// Bytes folded per chunk for ASCII-insensitive packed search; chunks extend to a line end.
@@ -29,9 +26,12 @@ const MAX_AUTOMATON_INDEX: usize = i32::MAX as usize - 1;
 #[cfg(target_pointer_width = "16")]
 const MAX_AUTOMATON_INDEX: usize = isize::MAX as usize - 1;
 
-/// Bytes per line-aligned block over which whole-word search chooses between searching only
-/// the matching lines and searching the block whole.
-const WORD_BLOCK_LEN: usize = 32 * 1024;
+/// Fewest patterns whose words an automaton finds faster than packed search in text shorter than
+/// [`SHORT_TEXT_LEN`]. Many patterns share few starts in packed search, which then stops often.
+const MANY_WORDS: usize = 16;
+const SHORT_TEXT_LEN: usize = 512;
+/// Shortest haystack searched for the start that all patterns share.
+const MIN_PREFIXED_LEN: usize = 512;
 
 /// Compares per position at which the block scan costs about as much as packed search's
 /// table lookups.
@@ -39,27 +39,6 @@ const PACKED_PARITY_COMPARES: usize = 8;
 /// Largest average match spacing at which the block scan beats packed search regardless
 /// of its compares.
 const DENSE_MATCH_SPACING: usize = 32;
-
-/// The content of the line around `at`, without its line feed.
-#[inline]
-fn line_around(haystack: &[u8], at: usize) -> Range<usize> {
-    memrchr(b'\n', &haystack[..at]).map_or(0, |end| end + 1)..line_end_from(haystack, at)
-}
-
-/// Bytes of content on the lines of `haystack` that hold `matches`, which are in order and
-/// span no line feed.
-fn matching_line_bytes(haystack: &[u8], matches: &[Match]) -> usize {
-    let mut line_end = 0;
-    let mut bytes = 0;
-    for found in matches {
-        if found.start >= line_end {
-            let line = line_around(haystack, found.start);
-            line_end = line.end;
-            bytes += line.len();
-        }
-    }
-    bytes
-}
 
 #[inline]
 fn next_line_start(haystack: &[u8], match_end: usize) -> usize {
@@ -102,8 +81,12 @@ pub(crate) struct MultiPatternEngine {
     /// The patterns `packed_leftmost_longest` searches for, folded like it when needed.
     packed_patterns: Vec<Vec<u8>>,
     fold_haystack: bool,
+    /// Picks the matches of whole-word search, unless they may overlap.
+    words: Option<WholeWords>,
     /// Block scanner over `packed_patterns` for small sets; folds without copying.
     scanner: Option<LiteralScanner>,
+    /// Finds patterns that all start alike by their shared start.
+    prefixed: Option<PrefixedPatterns>,
     config: SearchConfig,
     /// Literal line matcher for line counting without a packed searcher.
     line_matcher: Option<RegexMatcher>,
@@ -111,6 +94,7 @@ pub(crate) struct MultiPatternEngine {
     folded_line_automaton: Option<AhoCorasick>,
     /// Direct finders for a small set of long, line-local literals.
     literal_line_search: Option<LiteralLineSearch>,
+    min_pattern_len: usize,
 }
 
 /// Returns whether the standard automaton can be built lazily. If the conservative bound is
@@ -196,11 +180,12 @@ impl MultiPatternEngine {
                 patterns,
                 config,
                 aho_corasick::MatchKind::Standard,
+                true,
             )?)
         };
         let (standard, leftmost_longest, line_matcher, automaton_patterns) =
             if packed_leftmost_longest.is_some() {
-                (standard, OnceLock::from(None), None, Vec::new())
+                (standard, OnceLock::new(), None, Vec::new())
             } else {
                 (
                     standard,
@@ -227,6 +212,7 @@ impl MultiPatternEngine {
                 &folded_patterns,
                 SearchConfig::default(),
                 aho_corasick::MatchKind::Standard,
+                true,
             )?)
         } else {
             None
@@ -244,8 +230,13 @@ impl MultiPatternEngine {
             .as_ref()
             .and_then(|_| LiteralScanner::new(&packed_patterns, config.case_mode()));
 
+        let words = (config.whole_word() && !config.overlapping())
+            .then(|| WholeWords::new(patterns, config.case_mode(), config.earliest_word_wins));
+
         Ok(Self {
             scanner,
+            prefixed: PrefixedPatterns::new(patterns, config),
+            words,
             packed_patterns,
             standard,
             leftmost_longest,
@@ -257,6 +248,7 @@ impl MultiPatternEngine {
             line_matcher,
             folded_line_automaton,
             literal_line_search,
+            min_pattern_len: patterns.iter().map(Vec::len).min().unwrap_or(1),
         })
     }
 
@@ -276,18 +268,27 @@ impl MultiPatternEngine {
         .then_some((scanner, plan))
     }
 
-    #[inline]
-    fn standard(&self) -> &AhoCorasick {
+    /// The patterns as automata are built from them.
+    fn patterns(&self) -> &[Vec<u8>] {
         // Packed-eligible pattern sets are a few short literals, far below automaton limits,
         // and case folding commutes with ASCII-insensitive automaton construction.
-        let patterns = if self.packed_leftmost_longest.is_some() {
+        if self.packed_leftmost_longest.is_some() {
             &self.packed_patterns
         } else {
             &self.automaton_patterns
-        };
+        }
+    }
+
+    #[inline]
+    fn standard(&self) -> &AhoCorasick {
         self.standard.get_or_init(|| {
-            build_automaton(patterns, self.config, aho_corasick::MatchKind::Standard)
-                .expect("pattern sets always fit a standard automaton")
+            build_automaton(
+                self.patterns(),
+                self.config,
+                aho_corasick::MatchKind::Standard,
+                true,
+            )
+            .expect("pattern sets always fit a standard automaton")
         })
     }
 
@@ -295,113 +296,64 @@ impl MultiPatternEngine {
     fn leftmost_longest(&self) -> &AhoCorasick {
         self.leftmost_longest
             .get_or_init(|| {
-                if self.packed_leftmost_longest.is_some() {
-                    None
-                } else {
-                    build_automaton(
-                        &self.automaton_patterns,
-                        self.config,
-                        aho_corasick::MatchKind::LeftmostLongest,
-                    )
-                    .ok()
-                }
+                build_automaton(
+                    self.patterns(),
+                    self.config,
+                    aho_corasick::MatchKind::LeftmostLongest,
+                    // It serves patterns that suit packed search only where that is slower,
+                    // and so would be a prefilter, which is packed search again.
+                    self.packed_leftmost_longest.is_none(),
+                )
+                .ok()
             })
             .as_ref()
             .unwrap_or_else(|| self.standard())
     }
 
-    pub(crate) fn search(
-        &self,
-        haystack: &[u8],
-        config: SearchConfig,
-        pattern_lengths: &[usize],
-        limit: usize,
-    ) -> Vec<Match> {
+    pub(crate) fn search(&self, haystack: &[u8], config: SearchConfig, limit: usize) -> Vec<Match> {
         if limit == 0 || haystack.is_empty() {
             return Vec::new();
         }
 
-        if !config.overlapping() && !config.whole_word() {
+        if !config.overlapping() && self.words.is_none() {
             let planned = self.block_plan(haystack, config);
-            return self.search_non_overlapping(haystack, pattern_lengths, limit, planned);
+            return self.search_non_overlapping(haystack, limit, planned);
         }
 
-        let min_pattern_len = pattern_lengths.iter().copied().min().unwrap_or(1);
         let mut matches = Vec::with_capacity(profiles::multi_initial_capacity(
             haystack.len(),
-            min_pattern_len,
+            self.min_pattern_len,
             limit,
         ));
-        let mut last_end = 0_usize;
-        // Offsets `pending` from a slice starting at `offset` into the haystack, then keeps
-        // the group's choice.
-        let mut flush = |pending: &mut SmallVec<[Match; 4]>, offset, matches: &mut Vec<Match>| {
-            for found in pending.iter_mut() {
-                found.start += offset;
-                found.end += offset;
-            }
-            !flush_multi_group(
-                pending,
-                haystack,
-                config,
-                pattern_lengths,
-                matches,
-                &mut last_end,
-                limit,
-            )
-        };
-        let crosses_lines = self
-            .packed_patterns
-            .iter()
-            .any(|pattern| pattern.contains(&b'\n'));
-        if config.overlapping()
-            || crosses_lines
-            || self.packed_leftmost_longest.is_none()
-            || limit != usize::MAX
-        {
-            self.visit_groups(haystack, |pending| flush(pending, 0, &mut matches));
+        if let Some(words) = &self.words {
+            self.visit_words(words, haystack, |word| {
+                matches.push(word);
+                (matches.len() < limit).then_some(word.end)
+            });
             return matches;
         }
-
-        // Whole-word matches lie on lines that hold some pattern as a word, and groups never
-        // span lines, so a block is searched only on those lines while they are sparse.
-        // Finding them costs a good part of a whole search, and each line adds a search's
-        // setup, so once they fill a quarter of a block the next is searched whole.
-        let mut sparse = true;
-        let mut block_start = 0;
-        while block_start < haystack.len() {
-            let block_end =
-                next_line_start(haystack, (block_start + WORD_BLOCK_LEN).min(haystack.len()));
-            let block = &haystack[block_start..block_end];
-            let first = matches.len();
-            let line_bytes = if sparse {
-                let mut line_bytes = 0;
-                self.visit_matching_lines(block, config, pattern_lengths, |at| {
-                    let line = line_around(block, at);
-                    line_bytes += line.len();
-                    self.visit_groups(&block[line.clone()], |pending| {
-                        flush(pending, block_start + line.start, &mut matches)
-                    });
-                });
-                line_bytes
-            } else {
-                self.visit_groups(block, |pending| flush(pending, block_start, &mut matches));
-                matching_line_bytes(haystack, &matches[first..])
-            };
-            sparse = 4 * line_bytes < block.len();
-            block_start = block_end;
-        }
+        self.visit_groups(haystack, |pending| {
+            if config.whole_word() {
+                pending.retain(|found| is_word_boundary(haystack, found.start, found.end));
+            }
+            pending.sort_unstable_by_key(|found| (found.start, found.pattern_index));
+            matches.extend(pending.iter().copied().take(limit - matches.len()));
+            matches.len() < limit
+        });
         matches
     }
 
-    pub(crate) fn find_first(
-        &self,
-        haystack: &[u8],
-        config: SearchConfig,
-        pattern_lengths: &[usize],
-    ) -> Option<Match> {
+    pub(crate) fn find_first(&self, haystack: &[u8], config: SearchConfig) -> Option<Match> {
         if haystack.is_empty() {
             return None;
+        }
+        if let Some(words) = &self.words {
+            let mut first = None;
+            self.visit_words(words, haystack, |word| {
+                first = Some(word);
+                None
+            });
+            return first;
         }
 
         if !config.whole_word() {
@@ -427,30 +379,21 @@ impl MultiPatternEngine {
             return candidate.map(candidate_match);
         }
 
-        if config.overlapping() {
-            return self
-                .standard()
-                .find_overlapping_iter(haystack)
-                .find_map(|candidate| {
-                    let matched = candidate_match(candidate);
-                    is_word_boundary(haystack, matched.start, matched.end).then_some(matched)
-                });
-        }
-
-        let mut first = None;
-        self.visit_groups(haystack, |pending| {
-            first = select_best_pending_match(pending, haystack, config, pattern_lengths);
-            first.is_none()
-        });
-        first
+        self.standard()
+            .find_overlapping_iter(haystack)
+            .map(candidate_match)
+            .find(|found| is_word_boundary(haystack, found.start, found.end))
     }
 
-    pub(crate) fn contains(
-        &self,
-        haystack: &[u8],
-        config: SearchConfig,
-        pattern_lengths: &[usize],
-    ) -> bool {
+    pub(crate) fn contains(&self, haystack: &[u8], config: SearchConfig) -> bool {
+        if let Some(prefixed) = self.prefixed(haystack.len()) {
+            let mut found = false;
+            prefixed.scan(self.patterns(), haystack, |_| {
+                found = true;
+                STOP
+            });
+            return found;
+        }
         if !config.whole_word()
             && !config.overlapping()
             && let Some(searcher) = &self.packed_leftmost_longest
@@ -466,15 +409,14 @@ impl MultiPatternEngine {
             return found;
         }
         if config.whole_word() || self.packed_leftmost_longest.is_some() {
-            self.find_first(haystack, config, pattern_lengths).is_some()
+            self.find_first(haystack, config).is_some()
         } else {
             self.leftmost_longest().is_match(haystack)
         }
     }
 
     /// Counts up to `limit` leftmost-longest matches, block-scanning with `planned` (from
-    /// [`Self::block_plan`]) as far as it goes. Returns `None` for overlapping or whole-word
-    /// search.
+    /// [`Self::block_plan`]) as far as it goes. Returns `None` for overlapping search.
     pub(crate) fn count_planned(
         &self,
         haystack: &[u8],
@@ -485,12 +427,19 @@ impl MultiPatternEngine {
         if limit == 0 || haystack.is_empty() {
             return Some(0);
         }
-        if config.overlapping() || config.whole_word() {
+        if config.overlapping() {
             return None;
         }
 
         let mut count = 0_usize;
-        let Some(resume) = scan_planned(haystack, planned, |matched| {
+        if let Some(words) = &self.words {
+            self.visit_words(words, haystack, |word| {
+                count += 1;
+                (count < limit).then_some(word.end)
+            });
+            return Some(count);
+        }
+        let Some(resume) = self.scan_planned(haystack, planned, |matched| {
             count += 1;
             if count == limit { STOP } else { matched.end }
         }) else {
@@ -512,8 +461,8 @@ impl MultiPatternEngine {
         Some(count)
     }
 
-    /// Visits leftmost-longest matches in order until `visit` returns `false`, block-scanning
-    /// with `planned` as far as it goes and searching the rest normally.
+    /// Visits leftmost-longest matches, or whole words, in order until `visit` returns `false`,
+    /// block-scanning with `planned` as far as it goes and searching the rest normally.
     #[inline]
     pub(crate) fn visit_planned(
         &self,
@@ -521,7 +470,11 @@ impl MultiPatternEngine {
         planned: BlockPlan<'_>,
         mut visit: impl FnMut(Match) -> bool,
     ) {
-        let Some(resume) = scan_planned(haystack, planned, |matched| {
+        if let Some(words) = &self.words {
+            self.visit_words(words, haystack, |word| visit(word).then_some(word.end));
+            return;
+        }
+        let Some(resume) = self.scan_planned(haystack, planned, |matched| {
             if visit(matched) { matched.end } else { STOP }
         }) else {
             return;
@@ -543,6 +496,34 @@ impl MultiPatternEngine {
         }
     }
 
+    /// The search for the start that all patterns share, if it suits a haystack of `len` bytes.
+    fn prefixed(&self, len: usize) -> Option<&PrefixedPatterns> {
+        (self.prefixed.as_ref()).filter(|_| len >= MIN_PREFIXED_LEN)
+    }
+
+    /// Scans `haystack` in blocks with `planned`, or else for the start that patterns share,
+    /// handing matches to `visit` (which returns the next start or [`STOP`]). Returns where
+    /// the other searchers must resume: zero if neither suits, the give-up offset, or `None`
+    /// if nothing is left.
+    #[inline]
+    fn scan_planned(
+        &self,
+        haystack: &[u8],
+        planned: BlockPlan<'_>,
+        visit: impl FnMut(Match) -> usize,
+    ) -> Option<usize> {
+        if let Some((scanner, plan)) = planned {
+            return scanner.scan(&plan, haystack, visit);
+        }
+        let Some(prefixed) = self.prefixed(haystack.len()) else {
+            return Some(0);
+        };
+        prefixed.scan(self.patterns(), haystack, visit);
+        None
+    }
+
+    /// Whether no pattern occurrence crosses `boundary` or, for whole words, which depend on
+    /// the text after them, ends there.
     pub(crate) fn boundary_is_safe(
         &self,
         haystack: &[u8],
@@ -553,7 +534,8 @@ impl MultiPatternEngine {
             return true;
         }
 
-        let overlap = max_pattern_len.saturating_sub(1);
+        let whole_word = self.config.whole_word();
+        let overlap = max_pattern_len.saturating_sub(usize::from(!whole_word));
         let window_start = boundary.saturating_sub(overlap);
         let window_end = boundary.saturating_add(overlap).min(haystack.len());
         self.standard()
@@ -561,32 +543,31 @@ impl MultiPatternEngine {
             .all(|candidate| {
                 let start = window_start + candidate.start();
                 let end = window_start + candidate.end();
-                start >= boundary || end <= boundary
+                start >= boundary || end < boundary + usize::from(!whole_word)
             })
     }
 
     /// Collects up to `limit` leftmost-longest matches in order, block-scanning with
-    /// `planned` as far as it goes. `pattern_lengths` sizes the initial reservation.
+    /// `planned` as far as it goes.
     pub(crate) fn search_non_overlapping(
         &self,
         haystack: &[u8],
-        pattern_lengths: &[usize],
         limit: usize,
         planned: BlockPlan<'_>,
     ) -> Vec<Match> {
         if limit == 0 || haystack.is_empty() {
             return Vec::new();
         }
-        let min_pattern_len = pattern_lengths.iter().copied().min().unwrap_or(1);
-        let capacity = profiles::multi_initial_capacity(haystack.len(), min_pattern_len, limit);
+        let capacity =
+            profiles::multi_initial_capacity(haystack.len(), self.min_pattern_len, limit);
         let mut matches = Vec::new();
         if let Some((_, plan)) = &planned {
             // The sampled density sizes the result better than lengths alone can.
             let expected = plan.expected_occurrences(haystack.len());
-            let most = haystack.len() / min_pattern_len.max(1);
+            let most = haystack.len() / self.min_pattern_len.max(1);
             matches.reserve(expected.min(most).max(capacity).min(limit));
         }
-        let Some(resume) = scan_planned(haystack, planned, |matched| {
+        let Some(resume) = self.scan_planned(haystack, planned, |matched| {
             matches.push(matched);
             if matches.len() == limit {
                 STOP
@@ -630,26 +611,13 @@ impl MultiPatternEngine {
     }
 }
 
-/// Block-scans `haystack` with `planned`, handing matches to `visit` (which returns the
-/// next start or [`STOP`]). Returns where the other searchers must resume: zero without a
-/// plan, the give-up offset, or `None` if nothing is left.
-#[inline]
-fn scan_planned(
-    haystack: &[u8],
-    planned: BlockPlan<'_>,
-    visit: impl FnMut(Match) -> usize,
-) -> Option<usize> {
-    let Some((scanner, plan)) = planned else {
-        return Some(0);
-    };
-    scanner.scan(&plan, haystack, visit)
-}
-
 mod anchors;
 mod lines;
+mod prefix;
 mod scan;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use lines::LineCountPlan;
+use prefix::PrefixedPatterns;
 use scan::{build_packed_searcher, extend_up_to};

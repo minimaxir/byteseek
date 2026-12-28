@@ -31,6 +31,7 @@
 
 mod approx;
 mod boolean_query;
+mod candidate_lines;
 mod chunks;
 #[cfg(feature = "cli")]
 pub mod cli;
@@ -51,6 +52,7 @@ mod structured;
 mod structured_predicate;
 mod toml_scanner;
 mod watch;
+mod whole_words;
 mod yaml_scanner;
 
 pub use config::{
@@ -67,16 +69,19 @@ pub use reporting::{
 };
 pub use searcher::Searcher;
 
-pub(crate) use matcher::count_lines;
 pub(crate) use matcher::{
     BYTE_ORDER_MARK, LineCounter, append_span, build_automaton, build_line_matcher,
-    effective_limit, flush_multi_group, fold_ascii, fold_ascii_bytes, is_word_boundary,
-    line_end_from, normalize_haystack, normalize_pattern, select_anchor, select_best_pending_match,
-    short_bytes_eq, unfold_ascii, window_matches_ascii_insensitive, word_run_len,
+    effective_limit, fold_ascii, fold_ascii_bytes, is_word_boundary, line_end_from,
+    normalize_pattern, select_anchor, short_bytes_eq, touches_ascii_word, unfold_ascii,
+    window_matches_ascii_insensitive, word_run_len,
 };
+pub(crate) use matcher::{count_lines, lossy_text};
 pub(crate) use searcher::ScannedTextFile;
 #[cfg(feature = "cli")]
 pub(crate) use searcher::{LineVisit, MatchedLine};
 #[cfg(feature = "cli")]
 pub(crate) use watch::Watch;
 pub(crate) use watch::{Watched, Watcher};
+pub(crate) use whole_words::WholeWords;
+#[cfg(feature = "cli")]
+pub(crate) use whole_words::unshadowed;

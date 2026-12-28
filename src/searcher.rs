@@ -7,6 +7,7 @@ mod tests;
 
 #[cfg(feature = "cli")]
 pub(crate) use lines::{LineVisit, MatchedLine};
+pub(crate) use parallel::line_split_points;
 pub(crate) use paths::ScannedTextFile;
 
 use crate::approx::ApproximateEngine;
@@ -22,9 +23,11 @@ use crate::{
 ///
 /// The matcher operates on bytes, so offsets are byte-based rather than char-indexed.
 pub struct Searcher {
+    /// How to search. Case may be told apart where that makes no difference to the patterns.
     config: SearchConfig,
+    given_case_mode: CaseMode,
     pub(crate) pattern_labels: Vec<Box<str>>,
-    pattern_lengths: Vec<usize>,
+    pattern_count: usize,
     max_pattern_len: usize,
     has_newline_patterns: bool,
     engine: Engine,
@@ -37,7 +40,7 @@ impl std::fmt::Debug for Searcher {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("Searcher")
-            .field("config", &self.config)
+            .field("config", &self.config())
             .field("patterns", &self.pattern_labels)
             .finish_non_exhaustive()
     }
@@ -102,12 +105,42 @@ impl Searcher {
         if raw_patterns.is_empty() {
             return Err(SearchError::EmptyPatternSet);
         }
+        Self::compile(raw_patterns, pattern_labels, config)
+    }
 
+    /// Compiles literal patterns that need not be UTF-8, and aren't empty, under `config`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::new`] for patterns that don't compile.
+    pub(crate) fn from_bytes(
+        patterns: Vec<Vec<u8>>,
+        config: SearchConfig,
+    ) -> Result<Self, SearchError> {
+        let labels = patterns
+            .iter()
+            .map(|pattern| String::from_utf8_lossy(pattern).into())
+            .collect();
+        Self::compile(patterns, labels, config)
+    }
+
+    fn compile(
+        raw_patterns: Vec<Vec<u8>>,
+        pattern_labels: Vec<Box<str>>,
+        mut config: SearchConfig,
+    ) -> Result<Self, SearchError> {
+        let given_case_mode = config.case_mode();
+        let is_literal =
+            !config.regex() && !config.boolean_queries() && config.structured_mode().is_none();
+        let has_letters = || raw_patterns.iter().flatten().any(u8::is_ascii_alphabetic);
+        // Only ASCII letters are matched in either case.
+        if is_literal && !has_letters() {
+            config.case_mode = CaseMode::Sensitive;
+        }
         let has_newline_patterns = raw_patterns
             .iter()
             .any(|pattern| pattern.iter().any(|&byte| byte == b'\n' || byte == b'\r'));
-        let pattern_lengths = raw_patterns.iter().map(Vec::len).collect::<Vec<_>>();
-        let max_pattern_len = pattern_lengths.iter().copied().max().unwrap_or(1);
+        let max_pattern_len = raw_patterns.iter().map(Vec::len).max().unwrap_or(1);
 
         let engine = if config.regex() {
             let conflicts = [
@@ -161,8 +194,9 @@ impl Searcher {
 
         Ok(Self {
             config,
+            given_case_mode,
             pattern_labels,
-            pattern_lengths,
+            pattern_count: raw_patterns.len(),
             max_pattern_len,
             has_newline_patterns,
             engine,
@@ -177,7 +211,10 @@ impl Searcher {
     /// The configuration the searcher was built with.
     #[must_use]
     pub fn config(&self) -> SearchConfig {
-        self.config
+        SearchConfig {
+            case_mode: self.given_case_mode,
+            ..self.config
+        }
     }
 
     /// Returns the number of compiled patterns.
@@ -187,7 +224,7 @@ impl Searcher {
     /// How many patterns were supplied to [`Searcher::new`].
     #[must_use]
     pub fn pattern_count(&self) -> usize {
-        self.pattern_lengths.len()
+        self.pattern_count
     }
 
     /// Finds all matches in `haystack` according to the configured semantics.
@@ -276,9 +313,7 @@ impl Searcher {
     fn find_first_in_bytes(&self, haystack: &[u8]) -> Option<Match> {
         match &self.engine {
             Engine::Single(engine) => engine.find_first(haystack, self.config),
-            Engine::Multi(engine) => {
-                engine.find_first(haystack, self.config, &self.pattern_lengths)
-            }
+            Engine::Multi(engine) => engine.find_first(haystack, self.config),
             Engine::Approximate(engine) => engine.find_first(haystack, self.config),
             Engine::Boolean(engine) => engine.find_first(haystack, self.config),
             Engine::Regex(engine) => engine.search(haystack, 1).into_iter().next(),
@@ -295,12 +330,39 @@ impl Searcher {
     pub(crate) fn contains_in_bytes(&self, haystack: &[u8]) -> bool {
         match &self.engine {
             Engine::Single(engine) => engine.contains(haystack, self.config),
-            Engine::Multi(engine) => engine.contains(haystack, self.config, &self.pattern_lengths),
+            Engine::Multi(engine) => engine.contains(haystack, self.config),
             Engine::Regex(engine) => engine.contains(haystack),
-            Engine::Approximate(_) | Engine::Boolean(_) | Engine::Structured(_) => {
-                self.find_first_in_bytes(haystack).is_some()
-            }
+            Engine::Approximate(engine) => engine.contains(haystack, self.config),
+            Engine::Boolean(engine) => engine.contains(haystack, self.config),
+            Engine::Structured(_) => self.find_first_in_bytes(haystack).is_some(),
         }
+    }
+
+    /// Whether a line of `haystack` has a match. Only fuzzy matches can span lines when patterns
+    /// don't.
+    #[cfg(feature = "cli")]
+    pub(crate) fn contains_in_lines(&self, haystack: &str) -> bool {
+        match &self.engine {
+            Engine::Approximate(engine) if engine.supports_line_local_search() => {
+                engine.contains_in_lines(haystack.as_bytes(), self.config)
+            }
+            Engine::Approximate(_) => !self.find_lines(haystack).is_empty(),
+            Engine::Single(_)
+            | Engine::Multi(_)
+            | Engine::Boolean(_)
+            | Engine::Regex(_)
+            | Engine::Structured(_) => self.contains(haystack),
+        }
+    }
+
+    /// Counts the matches in the lines of `haystack`, like [`Self::contains_in_lines`].
+    #[cfg(feature = "cli")]
+    pub(crate) fn count_in_lines(&self, haystack: &str) -> usize {
+        if !matches!(self.engine, Engine::Approximate(_)) {
+            return self.count(haystack);
+        }
+        let lines = self.find_lines(haystack);
+        lines.iter().map(|line| line.matches.len()).sum()
     }
 
     /// Counts matches in bytes when raw-byte matching is equivalent to text matching.
@@ -428,6 +490,30 @@ impl Searcher {
         }
     }
 
+    /// Finds up to `limit` structured matches in `lines`, whole lines of longer JSON Lines, on
+    /// this thread. Their paths are left empty unless `with_paths`.
+    ///
+    /// # Returns
+    ///
+    /// The matches, or `None` if only a search of all the JSON Lines tells what they are: see
+    /// [`StructuredEngine::search_json_lines`].
+    #[cfg(feature = "cli")]
+    pub(crate) fn find_in_json_lines<'a>(
+        &self,
+        lines: &'a str,
+        limit: usize,
+        with_paths: bool,
+    ) -> Option<Vec<StructuredMatch<'a>>> {
+        let Engine::Structured(engine) = &self.engine else {
+            return None;
+        };
+        if with_paths {
+            engine.search_json_lines::<String>(lines, self.config, limit)
+        } else {
+            engine.search_json_lines::<()>(lines, self.config, limit)
+        }
+    }
+
     #[inline]
     fn find_with_limit(&self, haystack: &str, limit_override: Option<usize>) -> Vec<Match> {
         self.try_find_with_limit(haystack, limit_override)
@@ -451,7 +537,16 @@ impl Searcher {
     fn find_bytes_with_limit(&self, haystack: &[u8], limit_override: Option<usize>) -> Vec<Match> {
         let limit = effective_limit(self.config.max_matches(), limit_override);
 
-        if matches!(self.engine, Engine::Regex(_)) && self.should_parallelize(haystack.len()) {
+        let searches_within_lines = match &self.engine {
+            Engine::Regex(_) => true,
+            // The first few matches of a query are found sooner on one thread.
+            Engine::Boolean(_) => limit == usize::MAX,
+            Engine::Single(_)
+            | Engine::Multi(_)
+            | Engine::Approximate(_)
+            | Engine::Structured(_) => false,
+        };
+        if searches_within_lines && self.should_parallelize(haystack.len()) {
             // Matches lie within lines, so chunks of whole lines search apart.
             let splits =
                 parallel::line_split_points(haystack, self.exact_chunk_count(haystack.len()));
@@ -462,8 +557,10 @@ impl Searcher {
         // Approximate engines split their own work, since each piece needs context from the
         // text before it.
         if !self.should_parallelize(haystack.len())
-            || self.config.whole_word()
-            || matches!(self.engine, Engine::Approximate(_) | Engine::Regex(_))
+            || matches!(
+                self.engine,
+                Engine::Approximate(_) | Engine::Boolean(_) | Engine::Regex(_)
+            )
         {
             return self.find_sequential(haystack, limit);
         }
@@ -471,7 +568,7 @@ impl Searcher {
         // Plan once from the whole input so short chunks scan like the input they came from.
         let planned = self.block_plan(haystack);
         let search = |chunk: &[u8]| self.find_planned(chunk, limit, planned);
-        if self.config.overlapping() {
+        if self.config.overlapping() && !self.config.whole_word() {
             return self.find_parallel_chunks(haystack, limit, search);
         }
         match self.exact_split_points(haystack) {
@@ -499,7 +596,7 @@ impl Searcher {
         match &self.engine {
             Engine::Single(engine) => engine.search_planned(piece, self.config, limit, planned),
             Engine::Multi(engine) if !self.config.overlapping() && !self.config.whole_word() => {
-                engine.search_non_overlapping(piece, &self.pattern_lengths, limit, planned)
+                engine.search_non_overlapping(piece, limit, planned)
             }
             Engine::Multi(_)
             | Engine::Approximate(_)
@@ -513,9 +610,7 @@ impl Searcher {
     fn find_sequential(&self, haystack: &[u8], limit: usize) -> Vec<Match> {
         match &self.engine {
             Engine::Single(engine) => engine.search(haystack, self.config, limit),
-            Engine::Multi(engine) => {
-                engine.search(haystack, self.config, &self.pattern_lengths, limit)
-            }
+            Engine::Multi(engine) => engine.search(haystack, self.config, limit),
             Engine::Approximate(engine) => engine.search(haystack, self.config, limit),
             Engine::Boolean(engine) => engine.search(haystack, self.config, limit),
             Engine::Regex(engine) => engine.search(haystack, limit),

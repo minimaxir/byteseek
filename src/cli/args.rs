@@ -1,5 +1,6 @@
 //! Command-line flags, named and defaulted as ripgrep names and defaults them.
 
+use std::convert::Infallible;
 use std::ffi::OsString;
 use std::io::{self, IsTerminal};
 use std::num::NonZeroUsize;
@@ -9,6 +10,7 @@ use std::str::FromStr;
 use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::error::ErrorKind;
 use clap::{ArgAction, CommandFactory, FromArgMatches, Parser, ValueEnum};
+use regex_syntax::ast::{self, Ast, ClassSetItem, Visitor};
 
 pub use self::extra::DetailArgs;
 use self::extra::{AcceptedArgs, FilterArgs};
@@ -184,7 +186,7 @@ pub struct Args {
     #[arg(short = 'j', long, value_name = "NUM", help_heading = "Search")]
     threads: Option<usize>,
 
-    /// Also match text within N insertions, deletions, or substitutions.
+    /// Also match text within N insertions, deletions, or substitutions of a byte.
     #[arg(short = 'k', long, value_name = "N", help_heading = "Extended search")]
     max_errors: Option<usize>,
     /// Treat each pattern as a boolean query, e.g. 'ERROR AND status=500 AND NOT ignored'.
@@ -530,6 +532,46 @@ pub struct Selection {
     pub binary: bool,
 }
 
+/// The literal characters of regular expressions, which decide smart case.
+#[derive(Debug, Default)]
+struct Literals {
+    any: bool,
+    uppercase: bool,
+}
+
+impl Literals {
+    fn add(&mut self, literal: char) {
+        self.any = true;
+        self.uppercase |= literal.is_uppercase();
+    }
+}
+
+impl Visitor for Literals {
+    type Output = Self;
+    type Err = Infallible;
+
+    fn finish(self) -> Result<Self, Infallible> {
+        Ok(self)
+    }
+
+    fn visit_pre(&mut self, ast: &Ast) -> Result<(), Infallible> {
+        if let Ast::Literal(literal) = ast {
+            self.add(literal.c);
+        }
+        Ok(())
+    }
+
+    fn visit_class_set_item_pre(&mut self, item: &ClassSetItem) -> Result<(), Infallible> {
+        if let ClassSetItem::Literal(literal) = item {
+            self.add(literal.c);
+        } else if let ClassSetItem::Range(range) = item {
+            self.add(range.start.c);
+            self.add(range.end.c);
+        }
+        Ok(())
+    }
+}
+
 impl Args {
     /// Positional arguments, patterns given with `-e`, and pattern files, in that order.
     pub fn pattern_sources(&self) -> (&[OsString], &[String], &[PathBuf]) {
@@ -553,23 +595,24 @@ impl Args {
                 .any(|pattern| pattern.starts_with("$.") || pattern.starts_with("$["))
     }
 
-    /// The case mode for `patterns`, applying smart case. In regular expressions, escapes
-    /// such as `\W` don't count as uppercase letters.
+    /// The case mode for `patterns`, applying smart case: in regular expressions, only literal
+    /// characters count, as in ripgrep, so case folds for neither `Foo` nor `\pL`.
     pub fn case_mode(&self, patterns: &[String]) -> CaseMode {
-        let regex = !self.literal_patterns();
-        let has_uppercase = |pattern: &String| {
-            let mut characters = pattern.chars();
-            while let Some(character) = characters.next() {
-                if regex && character == '\\' {
-                    characters.next();
-                } else if character.is_uppercase() {
-                    return true;
+        let folds = || {
+            let mut literals = Literals::default();
+            for pattern in patterns {
+                // What doesn't parse is a structured pattern, or fails when it is compiled.
+                let regex = (!self.literal_patterns())
+                    .then(|| ast::parse::Parser::new().parse(pattern).ok())
+                    .flatten();
+                match regex {
+                    Some(regex) => literals = ast::visit(&regex, literals).unwrap_or_default(),
+                    None => pattern.chars().for_each(|literal| literals.add(literal)),
                 }
             }
-            false
+            literals.any && !literals.uppercase
         };
-        let fold = self.ignore_case || (self.smart_case && !patterns.iter().any(has_uppercase));
-        if fold {
+        if self.ignore_case || (self.smart_case && folds()) {
             CaseMode::AsciiInsensitive
         } else {
             CaseMode::Sensitive
@@ -892,6 +935,31 @@ mod tests {
             CaseMode::AsciiInsensitive
         );
         assert_eq!(parse(&["-S"]).case_mode(&mixed), CaseMode::Sensitive);
+        let smart = |flags: &[&str], pattern: &str| parse(flags).case_mode(&[pattern.to_owned()]);
+        for folded in [
+            r"(?P<Name>foo)",
+            r"foo\pL",
+            r"foo\p{Ll}\W",
+            r"[a-z\D]",
+            "(?U)a+",
+        ] {
+            assert_eq!(
+                smart(&["-S"], folded),
+                CaseMode::AsciiInsensitive,
+                "{folded}"
+            );
+        }
+        for exact in [
+            r"\pL",
+            "[[:upper:]]",
+            "[A-z]",
+            r"\x41",
+            "a|(b[^C])",
+            "$.a[Foo",
+        ] {
+            assert_eq!(smart(&["-S"], exact), CaseMode::Sensitive, "{exact}");
+        }
+        assert_eq!(smart(&["-S", "-F"], r"foo\pL"), CaseMode::Sensitive);
     }
 
     #[test]

@@ -1,28 +1,33 @@
 use super::{Engine, Searcher};
 use crate::chunks::{concat_chunks, map_chunks, release_unused_capacity};
-use crate::{CaseMode, Match, profiles, window_matches_ascii_insensitive};
+use crate::matcher::{follows_word, is_continuation_byte};
+use crate::{
+    CaseMode, Match, SearchConfig, line_end_from, profiles, window_matches_ascii_insensitive,
+};
 
-/// Returns whether no exact pattern occurrence crosses `boundary`.
+/// Returns whether no exact pattern occurrence crosses `boundary` or, for whole words, which
+/// depend on the text after them, ends there.
 pub(super) fn boundary_is_safe(
     haystack: &[u8],
     pattern: &[u8],
     boundary: usize,
-    case_mode: CaseMode,
+    config: SearchConfig,
 ) -> bool {
     if boundary == 0 || boundary == haystack.len() {
         return true;
     }
 
-    let first_start = boundary.saturating_sub(pattern.len().saturating_sub(1));
+    let least_past = usize::from(!config.whole_word());
+    let first_start = boundary.saturating_sub(pattern.len().saturating_sub(least_past));
     for start in first_start..boundary {
         let Some(end) = start.checked_add(pattern.len()) else {
             return false;
         };
-        if end <= boundary || end > haystack.len() {
+        if end < boundary + least_past || end > haystack.len() {
             continue;
         }
         let candidate = &haystack[start..end];
-        let crosses = match case_mode {
+        let crosses = match config.case_mode() {
             CaseMode::Sensitive => candidate == pattern,
             CaseMode::AsciiInsensitive => window_matches_ascii_insensitive(candidate, pattern),
         };
@@ -41,7 +46,9 @@ impl Searcher {
         let threshold = match &self.engine {
             Engine::Single(_) => profiles::PARALLEL_SINGLE_THRESHOLD,
             Engine::Multi(_) | Engine::Regex(_) => profiles::PARALLEL_MULTI_THRESHOLD,
-            Engine::Approximate(_) | Engine::Boolean(_) | Engine::Structured(_) => usize::MAX,
+            Engine::Boolean(engine) if engine.skips_lines() => profiles::PARALLEL_SINGLE_THRESHOLD,
+            Engine::Boolean(_) => profiles::PARALLEL_MULTI_THRESHOLD,
+            Engine::Approximate(_) | Engine::Structured(_) => usize::MAX,
         };
         haystack_len >= threshold && profiles::has_parallel_workers()
     }
@@ -125,7 +132,7 @@ impl Searcher {
             return None;
         }
         // Overlapping chunks would double count, so overlapping search counts in one piece.
-        if !self.should_parallelize(haystack.len()) || self.config.whole_word() {
+        if !self.should_parallelize(haystack.len()) {
             return count_sequential(haystack);
         }
         if self.config.overlapping() {
@@ -149,6 +156,12 @@ impl Searcher {
             return None;
         }
 
+        let whole_word = self.config.whole_word();
+        let farthest = if whole_word {
+            MAX_SPLIT_PATTERN_LEN
+        } else {
+            self.max_pattern_len
+        };
         let num_chunks = self.exact_chunk_count(haystack.len());
         let base_chunk_size = haystack.len() / num_chunks;
         let mut splits = Vec::with_capacity(num_chunks + 1);
@@ -157,7 +170,7 @@ impl Searcher {
         for chunk_index in 1..num_chunks {
             let target = chunk_index * base_chunk_size;
             let mut safe_split = None;
-            for distance in 0..=self.max_pattern_len {
+            for distance in 0..=farthest {
                 for candidate in [target.checked_add(distance), target.checked_sub(distance)]
                     .into_iter()
                     .flatten()
@@ -165,12 +178,19 @@ impl Searcher {
                     if candidate <= *splits.last().unwrap_or(&0) || candidate >= haystack.len() {
                         continue;
                     }
+                    // The text after a split doesn't tell that a word began before it.
+                    if whole_word
+                        && (follows_word(haystack, candidate)
+                            || is_continuation_byte(haystack[candidate]))
+                    {
+                        continue;
+                    }
                     let is_safe = match &self.engine {
                         Engine::Single(engine) => boundary_is_safe(
                             haystack,
                             engine.pattern_bytes(),
                             candidate,
-                            self.config.case_mode(),
+                            self.config,
                         ),
                         Engine::Multi(engine) => {
                             engine.boundary_is_safe(haystack, candidate, self.max_pattern_len)
@@ -215,17 +235,21 @@ pub(super) fn search_disjoint_chunks(
     })
 }
 
-pub(super) fn line_split_points(haystack: &[u8], num_chunks: usize) -> Vec<usize> {
+pub(crate) fn line_split_points(haystack: &[u8], num_chunks: usize) -> Vec<usize> {
     let chunk_size = haystack.len() / num_chunks;
     let mut splits = Vec::with_capacity(num_chunks + 1);
     splits.push(0);
     for chunk_index in 1..num_chunks {
         let target = chunk_index * chunk_size;
-        let split = memchr::memchr(b'\n', &haystack[target..])
-            .map_or(haystack.len(), |offset| target + offset + 1);
-        if split < haystack.len() && split != *splits.last().unwrap_or(&0) {
-            splits.push(split);
+        // The line at the last split may go on past the target.
+        if target < splits[splits.len() - 1] {
+            continue;
         }
+        let split = line_end_from(haystack, target) + 1;
+        if split >= haystack.len() {
+            break;
+        }
+        splits.push(split);
     }
     splits.push(haystack.len());
     splits

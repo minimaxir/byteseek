@@ -2,9 +2,12 @@ use libyaml_safer::{
     EventData as YamlEventData, Parser as YamlParser, ScalarStyle as YamlScalarStyle,
 };
 
+use super::tree::{NodeData, Tree};
+use super::value::{call_libyaml, is_yaml_merge_key};
+use super::yaml_stream::libyaml_input;
+use crate::SearchError;
 use crate::jq_path::{append_array_segment, append_key_segment};
 use crate::json_scanner::PathSegment;
-use crate::{SearchError, StructuredMode};
 
 /// The innermost open collection on the way to the target.
 enum YamlCursor {
@@ -18,6 +21,43 @@ enum YamlCursor {
     },
 }
 
+/// Finds the span of the value at `segments` in `tree`, as [`yaml_event_navigate`] does.
+pub(super) fn yaml_tree_navigate(
+    tree: &Tree,
+    segments: &[PathSegment],
+) -> Option<Option<(usize, usize)>> {
+    let Some(mut node) = tree.root() else {
+        return Some(None);
+    };
+    for segment in segments {
+        let child = match (node.data(), segment) {
+            (NodeData::Mapping, segment) => {
+                let mut on_path = None;
+                for (key, value) in node.written_pairs() {
+                    if is_yaml_merge_key(key) {
+                        return None;
+                    }
+                    let is_key = |(text, _): (&str, _)| matches!(segment, PathSegment::Key(key) if key == text);
+                    if key.scalar().is_some_and(is_key) {
+                        on_path = Some(value);
+                        break;
+                    }
+                }
+                on_path
+            }
+            (NodeData::Sequence, PathSegment::Index(index)) => node.children().nth(*index),
+            (NodeData::Alias(_), _) => return None,
+            (NodeData::Sequence, PathSegment::Key(_))
+            | (NodeData::Written(_) | NodeData::Read(..), _) => None,
+        };
+        let Some(child) = child else {
+            return Some(None);
+        };
+        node = child;
+    }
+    Some(Some(node.span()))
+}
+
 /// Walks libyaml events of the first document to find the span of the value at `segments`.
 /// Subtrees off the path are skipped by depth, and the walk ends once the collection holding
 /// the next segment closes without it. Returns `None` at a merge key or an alias on the
@@ -27,7 +67,8 @@ pub(super) fn yaml_event_navigate(
     segments: &[PathSegment],
 ) -> Option<Result<Option<(usize, usize)>, SearchError>> {
     let mut parser = YamlParser::new();
-    let mut bytes = haystack.as_bytes();
+    let input = libyaml_input(haystack);
+    let mut bytes = input.as_bytes();
     parser.set_input_string(&mut bytes);
 
     let mut cursor: Option<YamlCursor> = None;
@@ -37,17 +78,13 @@ pub(super) fn yaml_event_navigate(
     let mut target: Option<(usize, usize)> = None;
 
     loop {
-        let event = match parser.parse() {
+        let event = match call_libyaml(|| parser.parse()) {
             Ok(event) => event,
-            Err(error) => {
-                return Some(Err(SearchError::StructuredParse {
-                    mode: StructuredMode::Yaml,
-                    message: error.to_string(),
-                }));
-            }
+            Err(error) => return Some(Err(error)),
         };
-        let start = usize::try_from(event.start_mark.index).unwrap_or(0);
-        let end = usize::try_from(event.end_mark.index).unwrap_or(start);
+        let mark =
+            |index: u64| usize::try_from(index).map_or(haystack.len(), |at| at.min(haystack.len()));
+        let (start, end) = (mark(event.start_mark.index), mark(event.end_mark.index));
         let opens = match &event.data {
             YamlEventData::MappingStart { .. } | YamlEventData::SequenceStart { .. } => true,
             YamlEventData::MappingEnd | YamlEventData::SequenceEnd => {
@@ -131,7 +168,7 @@ pub(super) fn yaml_event_navigate(
 }
 
 /// Whether a key event is YAML's merge key, a plain `<<`.
-pub(super) fn is_yaml_merge_event(data: &YamlEventData) -> bool {
+fn is_yaml_merge_event(data: &YamlEventData) -> bool {
     matches!(data, YamlEventData::Scalar { value, style: YamlScalarStyle::Plain, .. } if value == "<<")
 }
 

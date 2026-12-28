@@ -14,8 +14,9 @@ use crate::cli::layout::{
 };
 use crate::cli::pieces::{Binary, Nuls, Piece};
 use crate::cli::pretty::{Limit, Totals, flow, grouped, legend, sentence, shown_pattern};
-use crate::cli::search::{FileSearcher, lossy_text};
+use crate::cli::search::FileSearcher;
 use crate::cli::style::{Ink, Theme};
+use crate::lossy_text;
 use crate::structured::{Documents, LoosePath};
 use crate::{StructuredMatch, StructuredMatchKind};
 
@@ -623,7 +624,7 @@ impl FileSearcher<'_> {
     ) -> Result<bool> {
         let mut nuls = Nuls::new(binary);
         nuls.scan(bytes, 0);
-        let piece = Piece::new(bytes, (0, 0), 0, nuls.first());
+        let piece = Piece::new(bytes, (0, 0), 0, &nuls);
         if piece.nul.is_some() && binary.stops() {
             return Ok(false);
         }

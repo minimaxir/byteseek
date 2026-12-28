@@ -1,19 +1,14 @@
 use std::borrow::Cow;
+use std::ops::Range;
 
-use json_spanned_value::spanned as json_spanned;
-use libyaml_safer::{
-    Document as YamlDocument, Node as YamlNode, NodeData as YamlNodeData, Parser as YamlParser,
-};
 use smallvec::SmallVec;
 use toml_spanner::{Item as TomlItem, Value as TomlValue};
 
 use super::fast::make_structured_match;
 use super::path::format_path_with_base;
-use super::predicate::{AstPredicateResolver, PredicateResolver, evaluate_compiled_predicate};
-use super::value::{
-    json_scalar_text, load_yaml_document, toml_item_span, toml_scalar_text,
-    yaml_document_byte_range, yaml_document_scalar_text, yaml_mapping_entries,
-};
+use super::predicate::{PredicateNode, evaluate_compiled_predicate};
+use super::tree::{NodeData, NodeRef, Tree};
+use super::value::{mapping_entries, scalar_text, toml_item_span, toml_scalar_text};
 use super::{PatternMatcher, StructuredEngine, with_stack_room};
 use crate::jq_path::{append_array_segment, append_key_segment};
 use crate::json_scanner::PathSegment;
@@ -25,24 +20,21 @@ use crate::{
 
 // Generates the same traversal for each parser's AST without type erasure.
 macro_rules! visit_ast {
-    ($method:ident($collector:ident, [$($context:ident: $context_type:ty)?],
-        $node:ident: $node_type:ty) {
+    ($method:ident($collector:ident, $node:ident: $node_type:ty) {
         span: $span:expr, full_span: $full_span:expr, scalar: $scalar:path,
-        context: $resolver_context:expr,
         value: $value:expr,
         sequence: $sequence:pat => $children:expr,
         mapping: $mapping:pat => $entries:expr,
         key: $key:ident => $key_segment:expr,
         leaf: $leaf:pat $(,)?
     }) => {
-        pub(super) fn $method(&mut $collector, $($context: $context_type,)? $node: $node_type)
-            -> Result<(), SearchError>
-        {
+        pub(super) fn $method(&mut $collector, $node: $node_type) -> Result<(), SearchError> {
             if $collector.is_full() {
                 return Ok(());
             }
             $collector.charge(NODE_WORK + $collector.path.len())?;
-            if $collector.record_nodes && let Some((start, end)) = $span {
+            let (start, end) = $span;
+            if $collector.record_nodes {
                 let text = &$collector.haystack[start..end];
                 $collector.record_node((start, end), $full_span, $scalar($node, text));
                 if $collector.is_full() {
@@ -50,26 +42,12 @@ macro_rules! visit_ast {
                 }
             }
             match $value {
-                $sequence => with_stack_room(|| {
-                    for (index, child) in $children {
-                        $collector.with_array_index(index, |collector| {
-                            collector.$method($($context,)? child)
-                        })?;
-                        if $collector.is_full() {
-                            break;
-                        }
-                    }
-                    Ok::<_, SearchError>(())
-                })?,
-                $mapping => {
-                    let resolver = AstPredicateResolver::new(
-                        $resolver_context, $node, $collector.haystack,
-                    );
-                    $collector.evaluate_predicates_at_object(&resolver)?;
+                $sequence => {
+                    $collector.evaluate_predicates_at::<true>($node)?;
                     with_stack_room(|| {
-                        for ($key, child) in $entries {
-                            $collector.with_key($key_segment, |collector| {
-                                collector.$method($($context,)? child)
+                        for (index, child) in $children {
+                            $collector.with_array_index(index, |collector| {
+                                collector.$method(child)
                             })?;
                             if $collector.is_full() {
                                 break;
@@ -78,11 +56,21 @@ macro_rules! visit_ast {
                         Ok::<_, SearchError>(())
                     })?;
                 }
-                $leaf => {
-                    if let Some((start, end)) = $span {
-                        $collector.charge(end - start)?;
-                    }
+                $mapping => {
+                    $collector.evaluate_predicates_at::<false>($node)?;
+                    with_stack_room(|| {
+                        for ($key, child) in $entries {
+                            $collector.with_key($key_segment, |collector| {
+                                collector.$method(child)
+                            })?;
+                            if $collector.is_full() {
+                                break;
+                            }
+                        }
+                        Ok::<_, SearchError>(())
+                    })?;
                 }
+                $leaf => $collector.charge(end - start)?,
             }
             Ok(())
         }
@@ -112,7 +100,9 @@ pub(super) struct MatchCollector<'engine, 'haystack> {
     /// Path and scalar bytes handled so far, plus [`NODE_WORK`] per node.
     work: usize,
     work_budget: usize,
-    value_occurrences: Option<ValueOccurrences>,
+    /// Values that aliases stand for are only searched where they are written.
+    pub(super) skips_aliases: bool,
+    value_occurrences: Option<ValueOccurrences<'haystack>>,
 }
 
 /// Where a single value pattern occurs in the searched text, found in one pass up front. A
@@ -120,7 +110,8 @@ pub(super) struct MatchCollector<'engine, 'haystack> {
 /// pattern only if one of those occurrences lies inside it, which spares most values their
 /// own search. Values that may contain it are still searched, so whole-word and folded
 /// matching keep their rules.
-struct ValueOccurrences {
+struct ValueOccurrences<'t> {
+    text: &'t str,
     /// Starts of every occurrence, overlapping ones included, in order.
     starts: Vec<usize>,
     needle_len: usize,
@@ -129,11 +120,11 @@ struct ValueOccurrences {
     next: usize,
 }
 
-impl ValueOccurrences {
+impl<'t> ValueOccurrences<'t> {
     /// Text bytes per occurrence below which the pattern is too common to be worth indexing.
     const MIN_SPACING: usize = 32;
 
-    fn find(needle: &Needle, haystack: &str) -> Option<Self> {
+    fn find(needle: &Needle, haystack: &'t str) -> Option<Self> {
         let bytes = haystack.as_bytes();
         let most = bytes.len() / Self::MIN_SPACING;
         let mut starts = Vec::new();
@@ -146,18 +137,19 @@ impl ValueOccurrences {
             from += found + 1;
         }
         Some(Self {
+            text: haystack,
             starts,
             needle_len: needle.as_bytes().len(),
             next: 0,
         })
     }
 
-    /// Whether the pattern may occur in `value`: false only for a value lying in `haystack`
-    /// with no occurrence inside it.
-    fn may_occur_in(&mut self, haystack: &str, value: &str) -> bool {
+    /// Whether the pattern may occur in `value`: false only for a value lying in the text with
+    /// no occurrence inside it.
+    fn may_occur_in(&mut self, value: &str) -> bool {
         let Some(offset) = (value.as_ptr() as usize)
-            .checked_sub(haystack.as_ptr() as usize)
-            .filter(|offset| offset + value.len() <= haystack.len())
+            .checked_sub(self.text.as_ptr() as usize)
+            .filter(|offset| offset + value.len() <= self.text.len())
         else {
             return true;
         };
@@ -177,9 +169,11 @@ impl ValueOccurrences {
 }
 
 impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
+    /// A collector for the document at `span` of `haystack`, in which values are looked for
+    /// ahead of the visit.
     pub(super) fn new(
         engine: &'engine StructuredEngine,
-        haystack: &'haystack str,
+        (haystack, span): (&'haystack str, Range<usize>),
         config: SearchConfig,
         limit: usize,
     ) -> Self {
@@ -189,7 +183,8 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
             .value_matcher
             .as_ref()
             .and_then(PatternMatcher::prefilter_needle)
-            .and_then(|needle| ValueOccurrences::find(needle, haystack));
+            .filter(|_| !span.is_empty())
+            .and_then(|needle| ValueOccurrences::find(needle, &haystack[span]));
 
         Self {
             engine,
@@ -209,6 +204,7 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
                 .len()
                 .saturating_mul(WORK_PER_BYTE)
                 .saturating_add(MIN_WORK),
+            skips_aliases: false,
             value_occurrences,
         }
     }
@@ -217,7 +213,7 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
     /// it exceeds the budget.
     fn charge(&mut self, work: usize) -> Result<(), SearchError> {
         self.work = self.work.saturating_add(work);
-        if self.work <= self.work_budget {
+        if self.is_within_budget() {
             return Ok(());
         }
         Err(SearchError::StructuredParse {
@@ -242,7 +238,17 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
         self.matches
     }
 
-    fn is_full(&self) -> bool {
+    /// Adds what `other` found in a later part of the document.
+    pub(super) fn append(&mut self, mut other: Self) {
+        self.matches.append(&mut other.matches);
+        self.work = self.work.saturating_add(other.work);
+    }
+
+    pub(super) fn is_within_budget(&self) -> bool {
+        self.work <= self.work_budget
+    }
+
+    pub(super) fn is_full(&self) -> bool {
         self.matches.len() >= self.limit
     }
 
@@ -276,7 +282,7 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
                 }
                 (StructuredMatchKind::Value, Some(value)) => {
                     let may_occur = (self.value_occurrences.as_mut())
-                        .is_none_or(|found| found.may_occur_in(haystack, value));
+                        .is_none_or(|found| found.may_occur_in(value));
                     if let Some(matcher) = engine.value_matcher.as_ref().filter(|_| may_occur) {
                         matcher.for_each_match(value.as_bytes(), self.config, |index| {
                             matched_patterns.push(index);
@@ -417,15 +423,23 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
         }
     }
 
-    fn evaluate_predicates_at_object(
+    /// Evaluates the predicates whose paths start in containers such as `node`: with an index
+    /// if it is a `SEQUENCE`, or else with a key.
+    fn evaluate_predicates_at<'value, const SEQUENCE: bool>(
         &mut self,
-        resolver: &impl PredicateResolver,
-    ) -> Result<(), SearchError> {
+        node: impl PredicateNode<'value>,
+    ) -> Result<(), SearchError>
+    where
+        'haystack: 'value,
+    {
         for predicate in &self.engine.compiled_predicates {
             if self.is_full() {
                 break;
             }
-            match evaluate_compiled_predicate(resolver, predicate) {
+            if predicate.starts_with_index() != SEQUENCE {
+                continue;
+            }
+            match evaluate_compiled_predicate(node, self.haystack, predicate) {
                 Ok(Some((start, end))) => {
                     let path = self.predicate_path_string(&predicate.clauses[0].segments);
                     self.matches.push(make_structured_match(
@@ -446,82 +460,78 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
         Ok(())
     }
 
-    visit_ast!(visit_json(self, [], node: &json_spanned::Value) {
-        span: Some(node.span()), full_span: |span, _| span, scalar: json_scalar_text,
-        context: &(),
-        value: node.get_ref(),
-        sequence: json_spanned_value::Value::Array(values) => values.iter().enumerate(),
-        mapping: json_spanned_value::Value::Object(entries) => {
-            let mut ordered = entries.iter().collect::<Vec<_>>();
-            ordered.sort_unstable_by_key(|(_, child)| child.start());
-            ordered
-        },
-        key: key => key.as_str(),
-        leaf: json_spanned_value::Value::Null | json_spanned_value::Value::Bool(_)
-            | json_spanned_value::Value::Number(_) | json_spanned_value::Value::String(_),
-    });
-
-    pub(super) fn visit_yaml_stream(&mut self, haystack: &str) -> Result<(), SearchError> {
-        let mut parser = YamlParser::new();
-        let mut bytes = haystack.as_bytes();
-        parser.set_input_string(&mut bytes);
-
-        let first = load_yaml_document(&mut parser)?;
-        if first.nodes.is_empty() {
+    /// Visits the document `tree`, at `index` among those of its stream if there are several.
+    pub(super) fn visit_document(
+        &mut self,
+        tree: &Tree,
+        index: Option<usize>,
+    ) -> Result<(), SearchError> {
+        let Some(root) = tree.root() else {
             return Ok(());
-        }
-
-        let second = load_yaml_document(&mut parser)?;
-        if second.nodes.is_empty() {
-            self.visit_yaml_document(&first)?;
-            return Ok(());
-        }
-
-        // Load later documents lazily so a match limit never parses more than needed.
-        let documents = [Ok(first), Ok(second)]
-            .into_iter()
-            .chain(std::iter::repeat_with(|| load_yaml_document(&mut parser)));
-        for (index, document) in documents.enumerate() {
-            let document = document?;
-            if document.nodes.is_empty() {
-                break;
-            }
-            self.with_array_index(index, |collector| {
+        };
+        match index {
+            None => self.visit_node(root),
+            Some(index) => self.with_array_index(index, |collector| {
                 collector.document_path_len = collector.path.len();
-                collector.visit_yaml_document(&document)
-            })?;
-            if self.is_full() {
-                break;
-            }
+                collector.visit_node(root)
+            }),
         }
-
-        Ok(())
     }
 
-    fn visit_yaml_document(&mut self, document: &YamlDocument) -> Result<(), SearchError> {
-        if let Some(root) = document.nodes.first() {
-            self.visit_yaml_node(document, root)?;
-        }
-        Ok(())
+    /// Visits a value of the document, read into `tree` alone, that `path` leads to.
+    pub(super) fn visit_part(
+        &mut self,
+        tree: &Tree,
+        path: &mut Vec<u8>,
+    ) -> Result<(), SearchError> {
+        std::mem::swap(&mut self.path, path);
+        let visited = tree.root().map_or(Ok(()), |root| self.visit_node(root));
+        std::mem::swap(&mut self.path, path);
+        visited
     }
 
-    visit_ast!(visit_yaml_node(self, [document: &YamlDocument], node: &YamlNode) {
-        span: yaml_document_byte_range(node), full_span: |span, _| span,
-        scalar: yaml_document_scalar_text, context: document, value: &node.data,
-        sequence: YamlNodeData::Sequence { items, .. } => items.iter().enumerate()
-            .filter_map(|(index, &id)| document.get_node(id).map(|child| (index, child))),
-        mapping: YamlNodeData::Mapping { pairs, .. } =>
-            yaml_mapping_entries(document, pairs, self.haystack),
+    /// Visits the container at `span`, which `path` leads to, but nothing in it.
+    pub(super) fn visit_container_part(&mut self, span: (usize, usize), path: &mut Vec<u8>) {
+        std::mem::swap(&mut self.path, path);
+        self.visit_container(span);
+        std::mem::swap(&mut self.path, path);
+    }
+
+    fn visit_container(&mut self, span: (usize, usize)) {
+        self.work = self.work.saturating_add(NODE_WORK + self.path.len());
+        if self.record_nodes {
+            self.record_node(span, |span, _| span, None);
+        }
+    }
+
+    /// Visits the object that is the root of `tree`, if there is one, but nothing in it.
+    pub(super) fn visit_root_object(&mut self, tree: &Tree) -> Result<(), SearchError> {
+        let Some(root) = tree.root() else {
+            return Ok(());
+        };
+        self.visit_container(root.span());
+        self.evaluate_predicates_at::<false>(root)
+    }
+
+    visit_ast!(visit_node(self, node: NodeRef<'_, '_>) {
+        span: node.span(), full_span: |span, _| span, scalar: scalar_text,
+        value: node.data(),
+        sequence: NodeData::Sequence => {
+            let skips_aliases = self.skips_aliases;
+            let children = node.children().enumerate();
+            let visited = children.filter(move |(_, child)| !skips_aliases || !child.is_alias());
+            visited.map(|(index, child)| (index, child.resolved()))
+        },
+        mapping: NodeData::Mapping => mapping_entries(node, self.haystack, self.skips_aliases),
         key: key => key,
-        leaf: YamlNodeData::Scalar { .. } | YamlNodeData::NoNode,
+        leaf: NodeData::Written(_) | NodeData::Read(..) | NodeData::Alias(_),
     });
 
     // toml-spanner keeps entries in source order, so they need no sorting. A table's text
     // can span its subtables, which takes a walk over them, so only matches find it.
-    visit_ast!(visit_toml(self, [], node: &TomlItem<'_>) {
-        span: Some((node.span().start as usize, node.span().end as usize)),
+    visit_ast!(visit_toml(self, node: &TomlItem<'_>) {
+        span: (node.span().start as usize, node.span().end as usize),
         full_span: |_, haystack| toml_item_span(node, haystack), scalar: toml_scalar_text,
-        context: &(),
         value: node.value(),
         sequence: TomlValue::Array(values) => values.iter().enumerate(),
         mapping: TomlValue::Table(entries) => entries,
@@ -559,11 +569,11 @@ mod tests {
         let owned = String::from("cat");
 
         // In order, backwards, then outside the text, which is always searched.
-        assert!(found.may_occur_in(&haystack, value("cat\"\ny")));
-        assert!(!found.may_occur_in(&haystack, value("dog")));
-        assert!(found.may_occur_in(&haystack, value("cat\"\n")));
-        assert!(!found.may_occur_in(&haystack, value("ca")));
-        assert!(!found.may_occur_in(&haystack, value("dog")));
-        assert!(found.may_occur_in(&haystack, &owned));
+        assert!(found.may_occur_in(value("cat\"\ny")));
+        assert!(!found.may_occur_in(value("dog")));
+        assert!(found.may_occur_in(value("cat\"\n")));
+        assert!(!found.may_occur_in(value("ca")));
+        assert!(!found.may_occur_in(value("dog")));
+        assert!(found.may_occur_in(&owned));
     }
 }

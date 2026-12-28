@@ -55,16 +55,22 @@ fn read_text_file(path: &Path) -> Result<String, TextReadError> {
 
 /// Reads all of `reader` as UTF-8 text.
 ///
-/// The first read goes through `Take`, whose missing size hint skips the `fstat` and `lseek`
-/// that `File::read_to_end` makes, so small files cost only their reads. Inputs with invalid
-/// UTF-8 in the first read fail without being read in full.
+/// The first read goes into bytes already there, which `Read::read_to_end` would ask for the
+/// length of the file and then read in steps, so small files cost only their reads. Inputs with
+/// invalid UTF-8 in the first read fail without being read in full.
 fn read_text(mut reader: impl Read) -> Result<String, TextReadError> {
-    let mut bytes = Vec::with_capacity(FIRST_READ_LEN);
-    reader
-        .by_ref()
-        .take(FIRST_READ_LEN as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() == FIRST_READ_LEN {
+    let mut bytes = vec![0; FIRST_READ_LEN];
+    let mut filled = 0;
+    while filled < FIRST_READ_LEN {
+        match reader.read(&mut bytes[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    bytes.truncate(filled);
+    if filled == FIRST_READ_LEN {
         // An invalid sequence here fails the full check with the same error. `error_len` is
         // `None` only for a character cut off by the end of the read.
         if let Err(error) = std::str::from_utf8(&bytes)

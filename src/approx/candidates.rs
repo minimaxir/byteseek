@@ -229,6 +229,9 @@ struct UnmarkedHalf<'a> {
     choices: SmallVec<[MarkChoice; MARK_CHOICES]>,
 }
 
+/// Most halves whose marks are counted to tell how often a pass stops.
+const MAX_SAMPLED_HALVES: usize = 16;
+
 impl MarkPlan {
     /// Chooses a mark for every half: among its first [`MARK_CHOICES`] byte pairs, the one
     /// rarest in `sample` (or the first, without a sample).
@@ -352,14 +355,16 @@ impl MarkPlan {
             .sum()
     }
 
-    /// Whether the mark pass would stop more than once per `spacing` bytes of `sample`,
+    /// Whether the mark pass would stop more than `count` times per `spacing` bytes of `sample`,
     /// counting each half's mark separately.
-    pub(super) fn stops_within(&self, spacing: usize, sample: &PairSample) -> bool {
+    pub(super) fn stops_within(&self, count: usize, spacing: usize, sample: &PairSample) -> bool {
         let halves = self.groups.iter().flatten();
-        let stops = halves
+        // Of many halves, some tell about how often all stop.
+        let step = halves.clone().count().div_ceil(MAX_SAMPLED_HALVES).max(1);
+        let stops = (halves.step_by(step))
             .map(|half| sample.occurrences(half.mark))
             .sum::<usize>();
-        stops * spacing > sample.counted_positions()
+        stops * step * spacing > count * sample.counted_positions()
     }
 }
 
@@ -1132,12 +1137,18 @@ mod tests {
         let sample = PairSample::new(&dense, false).expect("the text is long enough to sample");
 
         let stops_often = MarkPlan::new(&patterns(&["abxy"]), Some(&sample));
+        let each_often = MarkPlan::new(&patterns(&["abxy"; 200]), Some(&sample));
         let stops_never = MarkPlan::new(&patterns(&["xyzw"]), None);
         let none = MarkPlan::new(&patterns(&["abc"]), Some(&sample));
 
-        assert!(stops_often.stops_within(4, &sample) && !stops_often.stops_within(3, &sample));
-        assert!(!stops_never.stops_within(usize::MAX, &sample));
-        assert!(!none.stops_within(usize::MAX, &sample));
+        assert!(
+            stops_often.stops_within(1, 4, &sample) && !stops_often.stops_within(1, 3, &sample)
+        );
+        assert!(
+            each_often.stops_within(200, 4, &sample) && !each_often.stops_within(200, 2, &sample)
+        );
+        assert!(!stops_never.stops_within(1, usize::MAX, &sample));
+        assert!(!none.stops_within(1, usize::MAX, &sample));
     }
 
     #[test]

@@ -136,14 +136,21 @@ impl<'t> Found<'_, 't> {
                 None => split_leaf(&item.path),
             };
             let place = lines.place(item.start);
-            let before = &self.text[item.start + 1 - place.1..item.start];
-            let indent = before.chars().count();
+            let text = documents.node_text(item);
+            // Counting back to the start of a line for every match in it adds up in minified
+            // JSON.
+            let column = if self.mode == StructuredMode::Yaml && text.contains('\n') {
+                let before = &self.text[item.start + 1 - place.1..item.start];
+                before.chars().count()
+            } else {
+                0
+            };
             Cell {
                 start: item.start,
                 place,
                 object: object.to_owned(),
                 field: leaf.strip_prefix('.').unwrap_or(leaf).to_owned(),
-                value: one_line_value(self.mode, documents.node_text(item), &item.path, indent),
+                value: one_line_value(self.mode, text, &item.path, column),
                 kind: item.match_kind,
                 pattern,
                 clause: compared.map_or(0, |(_, clause)| clause),

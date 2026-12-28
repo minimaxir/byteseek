@@ -703,6 +703,20 @@ fn stream_values_report_their_span_and_the_next_value() {
 }
 
 #[test]
+fn streams_of_long_lines_are_told_from_long_documents() {
+    let long = format!("{{\"a\":\"{}\"}}", "x".repeat(100_000));
+
+    let stream = json_value_stream(format!("{long}\n{long}\n{long}\n").as_bytes());
+
+    assert_eq!(stream.map(|values| values.len()), Some(3));
+    assert_eq!(json_stream_extent(long.as_bytes()), None);
+    assert_eq!(
+        json_stream_extent(format!("[{long},\n{long}]").as_bytes()),
+        None
+    );
+}
+
+#[test]
 fn line_value_starts_skip_to_the_next_line_with_content() {
     let stream = b"{\"a\":1}\n\n  {\"a\":2}\n \n";
 

@@ -453,6 +453,14 @@ def values_at(mode: StructuredMode, document: str, paths: list[str]) -> dict[str
     return {match.path: match.value() for match in searcher.find_structured(document)}
 
 
+def test_yaml_values_keep_nulls_and_indentation() -> None:
+    document = "p:\n  a: |2\n      x\n     y\n  b:\n    c:\n    d: \"\"\n  e: !!str |1\n    z\n"
+
+    values = values_at(StructuredMode.YAML, document, ["$.p.a", "$.p.b", "$.p.e"])
+
+    assert values == {"$.p.a": "  x\n y\n", "$.p.b": {"c": None, "d": ""}, "$.p.e": " z\n"}
+
+
 def test_structured_values_read_json_in_document_order() -> None:
     document = '{"z": {"b": [true, null, 2.5, "e\\u0041"], "a": 18446744073709551615}}'
 
@@ -560,6 +568,14 @@ def test_structured_values_of_file_matches_keep_their_indentation(tmp_path: Path
     assert [match.value() for match in result.matches] == [
         {"replicas": 2, "template": {"image": "web:1.4"}}
     ]
+
+
+def test_structured_values_are_whole_after_a_byte_order_mark() -> None:
+    searcher = Searcher("$[0]", SearchConfig(structured_mode="yaml"))
+
+    matches = searcher.find_structured("\ufeff- a: 1\n  b: 2\n- c: 3\n")
+
+    assert [match.value() for match in matches] == [{"a": 1, "b": 2}]
 
 
 def test_structured_values_raise_when_text_needs_the_rest_of_its_document() -> None:

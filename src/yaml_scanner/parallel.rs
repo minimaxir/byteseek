@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use memchr::{memmem, memrchr};
 
-use super::lines::{count_indent, sequence_item_prefix};
+use super::lines::{count_indent, previous_content_line, sequence_item_prefix};
 use super::{YamlScanState, close_yaml_frames, update_yaml_sequence_path, yaml_traverse_values};
 use crate::chunks::map_chunks_deferred;
 use crate::profiles;
@@ -207,7 +207,7 @@ fn sequence_item_state(
         opening.root_line..opening.item_line,
         &mut state,
         |_, _, _, _| {},
-        |_, _, _| None,
+        |_, _| None,
         || false,
     )?;
     if reached != opening.item_line {
@@ -259,17 +259,8 @@ impl ItemLines {
 /// Returns the start of the previous content line if it is root-level: unindented and not a
 /// sequence item.
 pub(super) fn root_line_before(bytes: &[u8], line_start: usize) -> Option<usize> {
-    let mut end = line_start;
-    while end > 0 {
-        let start = memrchr(b'\n', &bytes[..end - 1]).map_or(0, |newline| newline + 1);
-        let content_start = start + count_indent(bytes, start);
-        match bytes.get(content_start) {
-            Some(b'\n' | b'#') => end = start,
-            _ if content_start > start || bytes[start..].starts_with(b"- ") => return None,
-            _ => return Some(start),
-        }
-    }
-    None
+    previous_content_line(bytes, line_start)
+        .filter(|&start| bytes[start] != b' ' && !bytes[start..].starts_with(b"- "))
 }
 
 /// Returns the start of the first line whose content starts with `- `.

@@ -206,7 +206,7 @@ class SearchConfig:
         """The most matches found in each text or file, or `None` for no limit."""
     @property
     def max_edit_distance(self) -> int | None:
-        """The edit distance fuzzy matching allows, or `None` for exact matching."""
+        """The edits in UTF-8 bytes that fuzzy matching allows, or `None` for exact matching."""
     @property
     def structured_mode(self) -> StructuredMode | None:
         """The format structured searches parse, or `None` when they are off."""

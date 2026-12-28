@@ -7,7 +7,9 @@ mod decode;
 mod detail;
 mod diagnostics;
 mod fit;
+mod index;
 mod inputs;
+mod json_lines;
 mod layout;
 mod pieces;
 mod pretty;
@@ -40,6 +42,7 @@ use crate::cli::style::Theme;
 use crate::cli::walk::Walker;
 use crate::{
     CaseMode, SearchConfig, SearchError, Searcher, StructuredMode, StructuredPredicateHandling,
+    unshadowed,
 };
 
 /// Exit status when a line was selected, or for `--help` and `--version`.
@@ -196,6 +199,19 @@ fn search(args: &Args) -> Result<u8> {
         .overlapping(args.overlapping())
         .structured_mode(args.structured_mode())
         .structured_predicate_handling(args.predicate_handling());
+    // As in ripgrep, the pattern given first wins among matches that start together, but any
+    // pattern that spans a whole line selects it.
+    let earliest_wins = inputs.expressions.is_none()
+        && !inputs.infers_format
+        && args.structured_mode().is_none()
+        && !args.query()
+        && !args.overlapping()
+        && args.max_errors().is_none()
+        && !args.selection().whole_line;
+    let config = SearchConfig {
+        earliest_word_wins: earliest_wins,
+        ..builder.build()
+    };
     let any_line = [String::new()];
     let searched = match &inputs.expressions {
         // Only detailed output has matches that span lines, and it finds them itself.
@@ -212,7 +228,12 @@ fn search(args: &Args) -> Result<u8> {
         }
         error => anyhow::Error::new(error).context("invalid pattern"),
     };
-    let searcher = Searcher::new(searched, builder.build()).map_err(invalid)?;
+    let searcher = if earliest_wins && !args.word() {
+        Searcher::new(unshadowed(searched, inputs.case_mode), config)
+    } else {
+        Searcher::new(searched, config)
+    }
+    .map_err(invalid)?;
     let formats = inputs
         .infers_format
         .then(|| {
@@ -250,7 +271,10 @@ fn search(args: &Args) -> Result<u8> {
     let names: Vec<String> = (inputs.typed.iter())
         .map(|pattern| shown_pattern(pattern).into_owned())
         .collect();
+    // Counts and paths have no more detail, unless matches differ or totals follow.
+    let prints_lines = matches!(printing.mode, Mode::Lines | Mode::OnlyMatching);
     let detail = (args.detail())
+        .filter(|detail| prints_lines || detail.multiline || detail.json || detail.stats)
         .map(|detail| {
             // Only the searcher finds fuzzy matches and boolean queries.
             let regex = args.max_errors().is_none() && !args.query();
@@ -339,10 +363,9 @@ fn search(args: &Args) -> Result<u8> {
         formats: formats.as_ref(),
         detail: detail.as_ref(),
         report: report.as_ref(),
-        line_local: args.max_errors().is_none()
-            && !inputs.patterns.iter().any(|pattern| pattern.contains('\n')),
+        line_local: !inputs.patterns.iter().any(|pattern| pattern.contains('\n')),
     };
-    let (matched, errored) = Walker::new(files, args, &inputs)?.run(&inputs.inputs)?;
+    let (matched, errored) = Walker::new(files, args, &inputs)?.run(&inputs)?;
     if let Some(report) = report {
         let mut out = io::BufWriter::new(io::stdout().lock());
         report.print(&mut out)?;

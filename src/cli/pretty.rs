@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use memchr::memchr_iter;
+use rayon::prelude::*;
 
 use crate::cli::args::Mode;
 use crate::cli::changed::LastChange;
@@ -41,6 +42,11 @@ const CUT_LINE: usize = WHOLE_LINE / 2;
 const COUNT_WIDTH: usize = 7;
 /// Searches that take less say nothing about it.
 const LONG_SEARCH: Duration = Duration::from_secs(1);
+
+/// Lines of a file that one thread lays out at a time.
+const PART_LINES: usize = 1 << 12;
+/// Parts of a file's lines that wait to be written at a time.
+const PARTS: usize = 64;
 
 /// Totals of a search, shared by the threads that search files.
 #[derive(Debug, Default)]
@@ -138,20 +144,6 @@ impl<'a> Line<'a> {
     fn first_column(&self) -> Option<usize> {
         let starts = self.matches.iter().map(|found| found.start + 1);
         self.column.or_else(|| starts.min())
-    }
-
-    /// The line with what `changed` has, if anything, in place of its text and matches. Its
-    /// column stays the one in the file.
-    fn with(self, changed: &'a Option<(String, Vec<Match>)>) -> Self {
-        match changed {
-            Some((text, matches)) => Self {
-                text,
-                matches,
-                column: self.first_column(),
-                ..self
-            },
-            None => self,
-        }
     }
 }
 
@@ -402,18 +394,6 @@ impl LineStarts {
         Self(iter::once(0).chain(after_breaks).collect())
     }
 
-    /// The number of each line of `text`, counted from 1, and its span without its line feed.
-    pub fn spans<'t>(self, text: &'t str) -> impl Iterator<Item = (usize, Range<usize>)> + 't {
-        let mut starts = self.0.into_iter().peekable();
-        let mut number = 0;
-        iter::from_fn(move || {
-            let start = starts.next()?;
-            number += 1;
-            let end = starts.peek().map_or(text.len(), |next| next - 1);
-            Some((number, start..end))
-        })
-    }
-
     /// The line that holds the byte at `offset`, and the byte's column, both counted from 1.
     pub fn place(&self, offset: usize) -> (usize, usize) {
         let line = self.0.partition_point(|&start| start <= offset);
@@ -499,6 +479,39 @@ pub fn match_spans(matches: &[Match]) -> Vec<(Range<usize>, Ink)> {
     spans
 }
 
+/// What `work` makes of each part of `lines` lines, in order. Parts are worked on by several
+/// threads when there are enough lines to outweigh handing them out, but never with `-j1`,
+/// whose only worker may be the thread that waits for this one's output.
+fn in_parts<T: Send>(lines: usize, work: impl Fn(Range<usize>) -> T + Sync) -> Vec<T> {
+    let part = |start| work(start..lines.min(start + PART_LINES));
+    if lines <= PART_LINES {
+        return vec![part(0)];
+    }
+    if rayon::current_num_threads() == 1 {
+        return (0..lines).step_by(PART_LINES).map(part).collect();
+    }
+    let parts = (0..lines.div_ceil(PART_LINES)).into_par_iter();
+    parts.map(|index| part(index * PART_LINES)).collect()
+}
+
+/// Writes each of `lines` lines to `out` with `write`, which gets its index, as [`in_parts`]
+/// works on them.
+fn write_in_parts(out: &mut Vec<u8>, lines: usize, write: impl Fn(&mut Vec<u8>, usize) + Sync) {
+    // Few parts at a time, so that little is held twice.
+    for start in (0..lines).step_by(PART_LINES * PARTS) {
+        let parts = in_parts((lines - start).min(PART_LINES * PARTS), |part| {
+            let mut rows = Vec::new();
+            for index in part {
+                write(&mut rows, start + index);
+            }
+            rows
+        });
+        for rows in parts {
+            out.extend_from_slice(&rows);
+        }
+    }
+}
+
 impl Pretty<'_> {
     /// Writes `text` in `ink`.
     pub fn paint(&self, out: &mut Vec<u8>, ink: Ink, text: &str) {
@@ -572,20 +585,30 @@ impl Pretty<'_> {
         }
     }
 
-    /// What the number column shows for `line`.
-    fn place(&self, line: &Line) -> String {
+    /// The number, column, and offset of `line`, as far as they are shown.
+    fn marks(&self, line: &Line) -> [Option<usize>; 3] {
         let column = line
             .first_column()
             .filter(|_| self.columns && line.selected);
         let number = self.numbers.then_some(line.number);
-        let parts = [number, column, line.offset];
-        let parts = parts.into_iter().flatten().map(|part| part.to_string());
-        parts.collect::<Vec<_>>().join(":")
+        [number, column, line.offset]
+    }
+
+    /// What the number column shows for `line`.
+    fn place(&self, line: &Line) -> String {
+        let mut place = String::new();
+        for mark in self.marks(line).into_iter().flatten() {
+            if !place.is_empty() {
+                place.push(':');
+            }
+            place.push_str(itoa::Buffer::new().format(mark));
+        }
+        place
     }
 
     /// The width of a number column with `places`; without any, there is no column.
-    pub fn margin_width<'p>(places: impl Iterator<Item = &'p String>) -> usize {
-        match places.map(String::len).max().unwrap_or(0) {
+    pub fn margin_width(places: impl Iterator<Item = impl AsRef<str>>) -> usize {
+        match places.map(|place| place.as_ref().len()).max().unwrap_or(0) {
             0 => 0,
             width => width.max(NUMBER_WIDTH),
         }
@@ -650,6 +673,9 @@ impl Pretty<'_> {
         base: Ink,
         (lead, room): (&[u8], Option<Room>),
     ) {
+        if self.one_row(out, text, matches, base, room) {
+            return;
+        }
         let mut glyphs = self.glyphs(text, matches, base, room);
         let Some(room) = room else {
             return draw(out, self.theme, &glyphs);
@@ -670,6 +696,45 @@ impl Pretty<'_> {
             }
             draw(out, self.theme, &glyphs[row]);
         }
+    }
+
+    /// Writes `text` as [`Self::text`] does if it surely shows whole on one row and has only
+    /// printable ASCII and tabs, as most lines do: then no character needs a look of its own.
+    ///
+    /// # Returns
+    ///
+    /// Whether it was written.
+    fn one_row(
+        &self,
+        out: &mut Vec<u8>,
+        text: &str,
+        matches: &[Match],
+        base: Ink,
+        room: Option<Room>,
+    ) -> bool {
+        let tabs = memchr_iter(b'\t', text.as_bytes()).count();
+        // Indentation is only cut where it takes more of the row.
+        let most = room.map_or(usize::MAX, |room| room.whole.min(room.columns * 3 / 4));
+        if text.len() + tabs * (TAB_WIDTH - 1) > most
+            || !(text.bytes()).all(|byte| matches!(byte, b'\t' | b' '..=b'~'))
+        {
+            return false;
+        }
+        let mut paint = |ink, piece: &str| {
+            if tabs == 0 {
+                self.paint(out, ink, piece);
+            } else {
+                self.paint(out, ink, &piece.replace('\t', &" ".repeat(TAB_WIDTH)));
+            }
+        };
+        let mut written = 0;
+        for (span, ink) in match_spans(matches) {
+            paint(base, &text[written..span.start]);
+            written = span.end;
+            paint(ink, &text[span]);
+        }
+        paint(base, &text[written..]);
+        true
     }
 
     /// The characters to draw for as much of `text` as `room` has columns for.
@@ -745,60 +810,66 @@ impl Pretty<'_> {
     /// Writes a file's selected lines and their context under a heading, with a row for each
     /// gap between them.
     pub fn lines(&self, out: &mut Vec<u8>, path: &[u8], lines: &[Line]) {
-        let changed: Vec<_> = (lines.iter())
-            .map(|line| self.changed(line.text, line.matches))
-            .collect();
-        let lines: Vec<Line> = (lines.iter().zip(&changed))
-            .map(|(line, changed)| line.with(changed))
-            .collect();
         let selected = || lines.iter().filter(|line| line.selected);
         let matches = selected()
             .map(|line| line.matches.len() - line.carried)
             .sum();
         // With `-o`, a line has a row for each match.
-        let mut numbers: Vec<usize> = selected().map(|line| line.number).collect();
-        numbers.dedup();
-        let found = self.found_in_file(numbers.len(), matches);
+        let mut last = None;
+        let numbers = selected().filter(|line| last.replace(line.number) != Some(line.number));
+        let found = self.found_in_file(numbers.count(), matches);
         self.header(out, path, &found);
 
-        let mut places: Vec<String> = lines.iter().map(|line| self.place(line)).collect();
-        let width = Self::margin_width(places.iter());
-        for index in (1..places.len()).rev() {
-            if places[index] == places[index - 1] {
-                places[index].clear();
-            }
+        let widths = in_parts(lines.len(), |part| {
+            Self::margin_width(lines[part].iter().map(|line| self.place(line)))
+        });
+        let width = widths.into_iter().max().unwrap_or(0);
+        write_in_parts(out, lines.len(), |rows, index| {
+            self.line(rows, lines, index, width);
+        });
+    }
+
+    /// Writes the line at `index` of a file's `lines` after a number column `width` wide,
+    /// under a row for the gap before it, if any.
+    fn line(&self, out: &mut Vec<u8>, lines: &[Line], index: usize, width: usize) {
+        let line = &lines[index];
+        let before = index.checked_sub(1).map(|before| &lines[before]);
+        let skipped = before.map_or(0, |before| line.number.saturating_sub(before.number + 1));
+        // Without context, that lines lie between matches goes without saying.
+        let has_context = || {
+            (lines[index..].chunk_by(|one, other| one.number + 1 >= other.number))
+                .next()
+                .is_some_and(|hunk| hunk.iter().any(|line| !line.selected))
+        };
+        if skipped > 0 && has_context() {
+            self.margin(out, width, "", None);
+            let skipped = plural(skipped, "line", "lines");
+            self.paint(out, Ink::Quiet, &format!("{ELLIPSIS} {skipped}"));
+            out.push(b'\n');
         }
-        let room = self.line_room(width);
-        let mut next_place = places.iter();
-        let mut last: Option<usize> = None;
-        for hunk in lines.chunk_by(|one, other| one.number + 1 >= other.number) {
-            let skipped = last.map_or(0, |last| hunk[0].number.saturating_sub(last + 1));
-            // Without context, that lines lie between matches goes without saying.
-            if skipped > 0 && !hunk.iter().all(|line| line.selected) {
-                self.margin(out, width, "", None);
-                let skipped = plural(skipped, "line", "lines");
-                self.paint(out, Ink::Quiet, &format!("{ELLIPSIS} {skipped}"));
-                out.push(b'\n');
-            }
-            last = hunk.last().map(|line| line.number);
-            for line in hunk {
-                let place = next_place.next().map_or("", String::as_str);
-                let first = line.matches.iter().min_by_key(|found| found.start);
-                let bar = line.selected.then(|| {
-                    // Lines selected by `-v` or `NOT` alone have no match to take a color from.
-                    first.map_or(Ink::Quiet, |found| Ink::Bar(found.pattern_index))
-                });
-                self.margin(out, width, place, bar);
-                let base = if line.selected {
-                    Ink::Plain
-                } else {
-                    Ink::Context
-                };
-                let lead = self.lead(width, bar);
-                self.text(out, line.text, line.matches, base, (&lead, room));
-                out.push(b'\n');
-            }
-        }
+        let repeats = before.is_some_and(|before| self.marks(before) == self.marks(line));
+        let place = if repeats {
+            String::new()
+        } else {
+            self.place(line)
+        };
+        let changed = self.changed(line.text, line.matches);
+        let (text, matches) =
+            (changed.as_ref()).map_or((line.text, line.matches), |(text, matches)| (text, matches));
+        let bar = line.selected.then(|| {
+            let first = matches.iter().min_by_key(|found| found.start);
+            // Lines selected by `-v` or `NOT` alone have no match to take a color from.
+            first.map_or(Ink::Quiet, |found| Ink::Bar(found.pattern_index))
+        });
+        self.margin(out, width, &place, bar);
+        let base = if line.selected {
+            Ink::Plain
+        } else {
+            Ink::Context
+        };
+        let lead = self.lead(width, bar);
+        self.text(out, text, matches, base, (&lead, self.line_room(width)));
+        out.push(b'\n');
     }
 
     /// `text` as it is shown, and `matches` in that, if it isn't shown as it is.
@@ -821,41 +892,46 @@ impl Pretty<'_> {
 
     /// Writes each match on its own row under a heading.
     pub fn only_matches(&self, out: &mut Vec<u8>, path: &[u8], lines: &[Line]) {
-        let mut pieces = Vec::with_capacity(lines.len());
-        for line in lines {
-            for (index, found) in line.matches.iter().enumerate() {
-                let piece = Line {
-                    column: Some(line.column.unwrap_or(found.start + 1)),
-                    ..*line
-                };
-                // Without columns, matches after a line's first have nothing to add.
-                let place = if index == 0 || self.columns {
-                    self.place(&piece)
-                } else {
-                    String::new()
-                };
-                pieces.push((piece, *found, place));
+        // Without columns, matches after a line's first have nothing to add.
+        let place = |line: &Line, index: usize, found: &Match| {
+            if index > 0 && !self.columns {
+                return String::new();
             }
-        }
-        let lines = lines.iter().filter(|line| !line.matches.is_empty()).count();
-        self.header(out, path, &self.found_in_file(lines, pieces.len()));
-        let width = Self::margin_width(pieces.iter().map(|(.., place)| place));
-        for (piece, found, place) in &pieces {
-            let bar = Some(Ink::Bar(found.pattern_index));
-            self.margin(out, width, place, bar);
-            let text = String::from_utf8_lossy(&piece.text.as_bytes()[found.start..found.end]);
-            let whole = vec![Match {
-                start: 0,
-                end: text.len(),
-                pattern_index: found.pattern_index,
-            }];
-            let (text, whole) =
-                unstyled(&text, &whole).unwrap_or_else(|| (text.into_owned(), whole));
-            let room = self.line_room(width);
-            let lead = self.lead(width, bar);
-            self.text(out, &text, &whole, Ink::Plain, (&lead, room));
-            out.push(b'\n');
-        }
+            self.place(&Line {
+                column: Some(line.column.unwrap_or(found.start + 1)),
+                ..*line
+            })
+        };
+        let matched = lines.iter().filter(|line| !line.matches.is_empty()).count();
+        let matches = lines.iter().map(|line| line.matches.len()).sum();
+        self.header(out, path, &self.found_in_file(matched, matches));
+        let widths = in_parts(lines.len(), |part| {
+            Self::margin_width(lines[part].iter().flat_map(|line| {
+                let matches = line.matches.iter().enumerate();
+                matches.map(|(index, found)| place(line, index, found))
+            }))
+        });
+        let width = widths.into_iter().max().unwrap_or(0);
+        let room = self.line_room(width);
+        write_in_parts(out, lines.len(), |rows, line| {
+            let line = &lines[line];
+            for (index, found) in line.matches.iter().enumerate() {
+                let bar = Some(Ink::Bar(found.pattern_index));
+                self.margin(rows, width, &place(line, index, found), bar);
+                let text = String::from_utf8_lossy(&line.text.as_bytes()[found.start..found.end]);
+                let whole = [Match {
+                    start: 0,
+                    end: text.len(),
+                    pattern_index: found.pattern_index,
+                }];
+                let changed = unstyled(&text, &whole);
+                let (text, whole) = (changed.as_ref())
+                    .map_or((&*text, &whole[..]), |(text, matches)| (text, matches));
+                let lead = self.lead(width, bar);
+                self.text(rows, text, whole, Ink::Plain, (&lead, room));
+                rows.push(b'\n');
+            }
+        });
     }
 
     /// Writes a file's count before its path, where counts align.
@@ -1059,6 +1135,49 @@ mod tests {
             output,
             "f  2 matches on 1 line\n  3 \u{258e} hit\n    \u{258e} hit\n"
         );
+    }
+
+    #[test]
+    fn files_laid_out_in_parts_show_every_line_once() {
+        let found = [span(0, 3, 0)];
+        let count = PART_LINES * PARTS + 2;
+        let lines: Vec<Line> = (1..=count)
+            .map(|number| Line::selected(number, "hit", &found))
+            .collect();
+        let expected = |heading: String| {
+            let rows = (1..=count).map(|number| format!("{number:>6} \u{258e} hit\n"));
+            iter::once(heading).chain(rows).collect::<String>()
+        };
+        let matches = grouped(count);
+
+        assert!(
+            render(|out| uncolored().lines(out, b"f", &lines))
+                == expected(format!("f  {matches} matches\n"))
+        );
+        assert!(
+            render(|out| uncolored().only_matches(out, b"f", &lines))
+                == expected(format!("f  {matches} matches\n"))
+        );
+    }
+
+    #[test]
+    fn plain_lines_look_as_their_glyphs_do() {
+        let pretty = Pretty {
+            theme: &MARKED,
+            ..uncolored()
+        };
+        let text = "\ta hit\tand hit";
+        let matches = [span(3, 7, 0), span(11, 14, 1)];
+        let glyphs = pretty.glyphs(text, &matches, Ink::Context, None);
+
+        assert_eq!(
+            render(|out| {
+                let whole = pretty.one_row(out, text, &matches, Ink::Context, None);
+                assert!(whole);
+            }),
+            render(|out| draw(out, pretty.theme, &glyphs))
+        );
+        assert!(!pretty.one_row(&mut Vec::new(), "\u{1}", &[], Ink::Plain, None));
     }
 
     #[test]

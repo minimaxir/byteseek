@@ -1,18 +1,26 @@
 //! Paths that stand for several nodes, such as `$.jobs[*].name` and `$..image`.
 
-use regex_automata::meta::Regex;
-use regex_syntax::escape_into;
+use memchr::memchr2;
 
 use super::path::format_path_from_segments;
 use crate::json_scanner::{ParsedPathQuery, Wildcard, next_wildcard, parse_path_pattern};
 
-/// Matches one key or index of a path as [`crate::jq_path`] writes it.
-const SEGMENT: &str = r#"(?:\.[A-Za-z_][A-Za-z0-9_]*|\["(?:[^"\\]|\\.)*"\]|\[[0-9]+\])"#;
+/// What a stretch of a path must be.
+#[derive(Debug, Clone, PartialEq)]
+enum Stretch {
+    /// These keys and indexes, as [`crate::jq_path`] writes them.
+    Plain(String),
+    /// Any one key or index.
+    One,
+    /// Any number of keys and indexes.
+    Any,
+}
 
 /// A path pattern with wildcards, or with a value whose case doesn't matter.
 #[derive(Debug)]
 pub(crate) struct LoosePath {
-    paths: Regex,
+    /// What follows the `$`.
+    stretches: Vec<Stretch>,
     /// The text of the value a node must have, and whether to ignore its case.
     value: Option<(String, bool)>,
     /// Whether the path may start in a document of a stream, which has a path of its own.
@@ -32,35 +40,38 @@ impl LoosePath {
         pattern_index: usize,
         ignores_case: bool,
     ) -> Result<Self, String> {
-        let mut regex = String::from(r"^\$");
+        let mut stretches = Vec::new();
         let mut value = None;
         let mut rest = text
             .strip_prefix('$')
             .ok_or_else(|| format!("`{text}` is not a path, which starts with `$`"))?;
         // Adds the keys and indexes between wildcards, which are parsed as a path.
-        let mut add_plain = |plain: &str, regex: &mut String| {
+        let mut add_plain = |plain: &str, stretches: &mut Vec<Stretch>| {
             let ParsedPathQuery {
                 segments,
                 expected_value,
                 ..
             } = parse_path_pattern(plain, pattern_index)?;
-            escape_into(&format_path_from_segments(&segments)[1..], regex);
+            if !segments.is_empty() {
+                let path = format_path_from_segments(&segments);
+                stretches.push(Stretch::Plain(path["$".len()..].to_owned()));
+            }
             value = expected_value;
             Ok::<_, String>(())
         };
         while let Some((wildcard, before, after)) = next_wildcard(rest) {
-            add_plain(before, &mut regex)?;
-            regex.push_str(SEGMENT);
+            add_plain(before, &mut stretches)?;
             rest = after;
             if wildcard == Wildcard::Child {
+                stretches.push(Stretch::One);
                 continue;
             }
-            regex.push('*');
+            stretches.push(Stretch::Any);
             // The key after `..` lacks the dot of its own that others start with.
             match after.as_bytes().first() {
                 Some(b'[') => {}
                 Some(b'*') => {
-                    regex.push_str(SEGMENT);
+                    stretches.push(Stretch::One);
                     rest = &after[1..];
                 }
                 None | Some(b'.' | b'=') => {
@@ -68,15 +79,14 @@ impl LoosePath {
                 }
                 Some(_) => {
                     let len = after.find(['.', '[', '=']).unwrap_or(after.len());
-                    add_plain(&format!(".{}", &after[..len]), &mut regex)?;
+                    add_plain(&format!(".{}", &after[..len]), &mut stretches)?;
                     rest = &after[len..];
                 }
             }
         }
-        add_plain(rest, &mut regex)?;
-        regex.push('$');
+        add_plain(rest, &mut stretches)?;
         Ok(Self {
-            paths: Regex::new(&regex).map_err(|error| error.to_string())?,
+            stretches,
             value: value.map(|value| (value, ignores_case)),
             starts_in_document: !text.starts_with("$[")
                 || text.starts_with("$[\"")
@@ -98,11 +108,54 @@ impl LoosePath {
             (Some((expected, false)), Some(value)) => expected == value,
             (Some(_), None) => false,
         };
-        value_matches && self.paths.is_match(path)
+        value_matches
+            && path
+                .strip_prefix(b"$")
+                .is_some_and(|keys| self.matches_keys(keys))
+    }
+
+    /// Whether the keys and indexes of a path match.
+    fn matches_keys(&self, mut keys: &[u8]) -> bool {
+        // How most paths differ.
+        if let Some(Stretch::Plain(last)) = self.stretches.last()
+            && !keys.ends_with(last.as_bytes())
+        {
+            return false;
+        }
+        let mut stretches = self.stretches.as_slice();
+        // Where to go on if the keys after the last `Any` turn out to be more of it.
+        let mut retry = None;
+        loop {
+            let after = match stretches.first() {
+                Some(Stretch::Any) => {
+                    stretches = &stretches[1..];
+                    retry = Some((stretches, keys));
+                    continue;
+                }
+                Some(Stretch::Plain(plain)) => (keys.strip_prefix(plain.as_bytes()))
+                    .filter(|after| matches!(after.first(), None | Some(b'.' | b'['))),
+                Some(Stretch::One) => after_first_key(keys),
+                None if keys.is_empty() => return true,
+                None => None,
+            };
+            if let Some(after) = after {
+                (stretches, keys) = (&stretches[1..], after);
+                continue;
+            }
+            let Some((after_any, from)) = retry else {
+                return false;
+            };
+            let Some(from) = after_first_key(from) else {
+                return false;
+            };
+            (stretches, keys) = (after_any, from);
+            retry = Some((after_any, from));
+        }
     }
 
     /// Whether the node at `path` matches, also from the root of its document, whose index is
     /// the first `index_len` bytes after the `$`.
+    #[cfg(feature = "cli")]
     pub(crate) fn names(&self, path: &str, index_len: usize) -> bool {
         let in_document = || format!("${}", &path["$".len() + index_len..]);
         self.matches(path.as_bytes(), None)
@@ -110,6 +163,30 @@ impl LoosePath {
                 && self.starts_in_document
                 && self.matches(in_document().as_bytes(), None))
     }
+}
+
+/// What follows the first key or index of `keys`, or `None` if there is none.
+fn after_first_key(keys: &[u8]) -> Option<&[u8]> {
+    let len = match keys {
+        [b'[', b'"', quoted @ ..] => {
+            let mut at = 0;
+            loop {
+                at += memchr2(b'"', b'\\', &quoted[at..])?;
+                if quoted[at] == b'"' {
+                    break;
+                }
+                at += 2;
+            }
+            // The quotes and brackets around it.
+            at + 4
+        }
+        [first, rest @ ..] => {
+            let len = memchr2(b'.', b'[', rest).unwrap_or(rest.len());
+            usize::from(matches!(first, b'.' | b'[')) + len
+        }
+        [] => return None,
+    };
+    keys.get(len..)
 }
 
 #[cfg(test)]
@@ -134,6 +211,9 @@ mod tests {
             ("$..*", "$.a.b"),
             ("$.a..my-key[*]", r#"$.a.b["my-key"][3]"#),
             ("$..name=on", "$.a.name"),
+            ("$..a.b..c", "$.a.a.b.a.b.x.c"),
+            ("$..a.*.c", "$.a.a.b.c"),
+            ("$..*..c", r#"$["\\\"].c"].c"#),
         ] {
             assert!(matches(pattern, path), "{pattern} {path}");
         }
@@ -144,6 +224,10 @@ mod tests {
             ("$..*", "$"),
             ("$..name", r#"$.a["x.name"]"#),
             ("$..name=off", "$.a.name"),
+            ("$..a.*.c", "$.a.b.b.c"),
+            ("$.*.name", r#"$["a.name"]"#),
+            ("$.a.*", "$.ab.c"),
+            ("$..*..c", "$.c"),
         ] {
             assert!(!matches(pattern, path), "{pattern} {path}");
         }

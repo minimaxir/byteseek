@@ -3,6 +3,7 @@ use std::io::{self, ErrorKind, Read};
 use memchr::memrchr;
 
 use crate::exact::Extent;
+use crate::lossy_text;
 
 use super::lines::PlannedLineCounter;
 use super::{Engine, Searcher};
@@ -16,7 +17,8 @@ impl Searcher {
     /// For UTF-8 text the count equals [`Searcher::count_matching_lines`] on the whole text.
     /// Non-structured searchers also accept text that is not UTF-8: lines split at line feeds
     /// like `str::lines`, and patterns match byte for byte, so `café` matches UTF-8 but not
-    /// Latin-1. They stream through one reused buffer, holding only the unfinished last line.
+    /// Latin-1. With an edit distance, bytes that are not UTF-8 are searched as replacement
+    /// characters. They stream through one reused buffer, holding only the unfinished last line.
     /// Text already in memory is counted faster by [`Searcher::count_matching_lines`], which
     /// can use more threads. Structured searchers read the whole text into memory first.
     ///
@@ -177,6 +179,14 @@ impl Searcher {
         preceded_by: usize,
         counter: &mut Option<PlannedLineCounter<'s>>,
     ) -> usize {
+        // Edits are counted in the bytes of text, where a replaced byte is several.
+        let decoded;
+        let piece = if matches!(self.engine, Engine::Approximate(_)) {
+            decoded = lossy_text(piece);
+            decoded.as_bytes()
+        } else {
+            piece
+        };
         if self.searches_lines_one_by_one() {
             return self.count_lines_one_by_one(piece);
         }

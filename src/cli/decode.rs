@@ -4,13 +4,19 @@
 use std::fs::File;
 use std::io::{self, Cursor, Read};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::thread::{self, JoinHandle};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use encoding_rs::{Encoding, UTF_8};
+
+use crate::cli::pieces::ReadAt;
 
 /// Bytes of the longest byte order mark.
 const MARK_LEN: usize = 3;
+
+/// A program that writes what its input decompresses to, with its arguments.
+pub type Decompressor = (&'static str, &'static [&'static str]);
 
 /// Commands that write what a file decompresses to, by the extensions of their files.
 const DECOMPRESSORS: [(&[&str], &str, &[&str]); 8] = [
@@ -23,6 +29,79 @@ const DECOMPRESSORS: [(&[&str], &str, &[&str]); 8] = [
     (&["zst", "zstd"], "zstd", &["-q", "-dc"]),
     (&["tzst"], "zstd", &["-q", "-dc"]),
 ];
+
+/// What a compressed file holds, read from the program decompressing it as it writes it.
+#[derive(Debug)]
+pub struct Decompressed {
+    program: &'static str,
+    child: Child,
+    /// Collects what the program says, so that it never waits for a reader.
+    errors: Option<JoinHandle<Vec<u8>>>,
+}
+
+impl Decompressed {
+    /// Starts decompressing `file`. Reading what it holds fails at its end if the program did.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the program can't be run.
+    pub fn new((program, arguments): Decompressor, file: File) -> Result<Self> {
+        let mut child = Command::new(program)
+            .args(arguments)
+            .stdin(file)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("can't run `{program}` to decompress"))?;
+        let errors = child.stderr.take().map(|mut stderr| {
+            thread::spawn(move || {
+                let mut said = Vec::new();
+                // What was said before a failed read still tells the most.
+                let _ = stderr.read_to_end(&mut said);
+                said
+            })
+        });
+        Ok(Self {
+            program,
+            child,
+            errors,
+        })
+    }
+
+    /// Waits for the program, whose output ended, and fails if it did.
+    fn finish(&mut self) -> io::Result<()> {
+        if self.child.wait()?.success() {
+            return Ok(());
+        }
+        let said = self.errors.take().and_then(|errors| errors.join().ok());
+        let said = said.unwrap_or_default();
+        let reason = String::from_utf8_lossy(&said);
+        Err(io::Error::other(format!(
+            "`{}` failed: {}",
+            self.program,
+            reason.trim()
+        )))
+    }
+}
+
+impl Read for Decompressed {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = (self.child.stdout.as_mut()).map_or(Ok(0), |stdout| stdout.read(buffer))?;
+        if read == 0 && !buffer.is_empty() {
+            self.finish()?;
+        }
+        Ok(read)
+    }
+}
+
+impl Drop for Decompressed {
+    /// Ends the program if the search needed only part of its output.
+    fn drop(&mut self) {
+        // Both fail only for a program that has ended.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
 
 /// How the bytes of inputs become the text that is searched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,49 +206,29 @@ impl Decoding {
         })
     }
 
-    /// The text of the file at `path` if its first bytes don't tell how to read it in pieces:
-    /// what a compressed file holds, or a file longer than `most_read` that isn't UTF-8.
+    /// The text of `file` if it isn't UTF-8. Where it is read next only moves if so.
     ///
     /// # Returns
     ///
-    /// The text, or `None` for a file to read through [`Self::reader`].
+    /// The text, or `None` for a file to read as it is.
     ///
     /// # Errors
     ///
-    /// Returns an error if the file can't be read or decompressed.
-    pub fn read_whole(&self, path: &Path, most_read: u64) -> Result<Option<Vec<u8>>> {
-        if let Some((program, arguments)) = self.decompressor(path) {
-            let output = Command::new(program)
-                .args(arguments)
-                .stdin(File::open(path)?)
-                .output()
-                .with_context(|| format!("can't run `{program}` to decompress"))?;
-            if !output.status.success() {
-                let reason = String::from_utf8_lossy(&output.stderr);
-                bail!("`{program}` failed: {}", reason.trim());
-            }
-            let mut text = Vec::new();
-            self.reader(&output.stdout[..]).read_to_end(&mut text)?;
-            return Ok(Some(text));
-        }
-        let mut file = File::open(path)?;
-        if file.metadata()?.len() <= most_read {
-            return Ok(None);
-        }
+    /// Returns an error if the file can't be read.
+    pub fn read_whole(&self, file: &File) -> io::Result<Option<Vec<u8>>> {
         let mut start = Vec::with_capacity(MARK_LEN);
-        file.by_ref()
-            .take(MARK_LEN as u64)
-            .read_to_end(&mut start)?;
+        let mut reader = ReadAt { file, offset: 0 };
+        (reader.by_ref().take(MARK_LEN as u64)).read_to_end(&mut start)?;
         let Some(encoding) = self.encoding_of(&start) else {
             return Ok(None);
         };
-        file.read_to_end(&mut start)?;
+        reader.read_to_end(&mut start)?;
         Ok(Some(decode(encoding, &start)))
     }
 
-    /// Whether [`Self::read_whole`] can give the text of a file at `path` `len` bytes long.
-    pub fn reads_whole(&self, path: &Path, len: u64, most_read: u64) -> bool {
-        len > most_read || self.decompressor(path).is_some()
+    /// Whether files are searched as they are, unless a byte order mark tells otherwise.
+    pub fn reads_plainly(&self) -> bool {
+        self.encoding.is_none() && !self.decompresses
     }
 
     /// Reads `input` as UTF-8, whole if its bytes are anything else.
@@ -191,7 +250,7 @@ impl Decoding {
     }
 
     /// The command that decompresses the file at `path`, if it is to be decompressed.
-    fn decompressor(&self, path: &Path) -> Option<(&'static str, &'static [&'static str])> {
+    pub fn decompressor(&self, path: &Path) -> Option<Decompressor> {
         let extension = path.extension().filter(|_| self.decompresses)?.to_str()?;
         DECOMPRESSORS
             .iter()
@@ -243,7 +302,7 @@ mod tests {
         io::copy(&mut reader, &mut slowly).expect("memory reads");
 
         assert_eq!(slowly, text);
-        let from_file = (decoding.read_whole(file.path(), 0)).expect("the file reads");
+        let from_file = (decoding.read_whole(file.as_file())).expect("the file reads");
         assert_eq!(from_file.unwrap_or_else(|| bytes.to_vec()), text);
         text
     }
@@ -276,6 +335,37 @@ mod tests {
         ] {
             assert_eq!(read_both(AUTO, bytes), bytes);
         }
+    }
+
+    /// Runs `script` in place of a decompressor.
+    #[cfg(unix)]
+    fn decompressed_by(script: &'static [&'static str]) -> Decompressed {
+        let input = File::open("/dev/null").expect("the null device opens");
+        Decompressed::new(("sh", script), input).expect("the shell starts")
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_failed_decompressor_fails_the_read_past_its_output() {
+        let mut text = Vec::new();
+        let error = decompressed_by(&["-c", "echo text; echo ' broken ' >&2; exit 1"])
+            .read_to_end(&mut text)
+            .expect_err("the program failed");
+
+        assert_eq!(text, b"text\n");
+        assert_eq!(error.to_string(), "`sh` failed: broken");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_decompressor_with_unread_output_ends_when_dropped() {
+        let mut endless = decompressed_by(&["-c", "while :; do echo text; done"]);
+        let mut start = [0; 5];
+        endless.read_exact(&mut start).expect("the program writes");
+
+        drop(endless);
+
+        assert_eq!(&start, b"text\n");
     }
 
     #[test]

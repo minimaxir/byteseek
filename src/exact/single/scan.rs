@@ -2,7 +2,7 @@ use memchr::{memchr_iter, memchr2_iter};
 
 use super::{SinglePatternEngine, single_match, visit_single_byte_candidates};
 use crate::{
-    Match, SearchConfig, fold_ascii, is_word_boundary, profiles, unfold_ascii,
+    Match, SearchConfig, fold_ascii, is_word_boundary, profiles, touches_ascii_word, unfold_ascii,
     window_matches_ascii_insensitive, word_run_len,
 };
 
@@ -216,13 +216,14 @@ impl SinglePatternEngine {
         start: usize,
         end: usize,
     ) -> bool {
-        // The cheap two-byte boundary test goes first.
-        (!WHOLE_WORD || is_word_boundary(haystack, start, end))
+        // The cheap two-byte test goes first.
+        !(WHOLE_WORD && touches_ascii_word(haystack, start, end))
             && if INSENSITIVE {
                 window_matches_ascii_insensitive(&haystack[start..end], &self.pattern)
             } else {
                 haystack[start..end] == *self.pattern
             }
+            && (!WHOLE_WORD || is_word_boundary(haystack, start, end))
     }
 
     /// Keeps the single SIMD iterator pass used by overlapping sensitive result collection.
@@ -307,7 +308,7 @@ mod tests {
                     ] {
                         let engine = SinglePatternEngine::new(pattern.to_vec());
                         let pattern_len = pattern.len();
-                        let normalized = crate::normalize_haystack(haystack, case_mode);
+                        let normalized = crate::normalize_pattern(haystack, case_mode);
                         let mut anchored = Vec::new();
                         let collect = |matched| {
                             anchored.push(matched);

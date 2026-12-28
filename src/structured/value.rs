@@ -1,9 +1,9 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use json_spanned_value::spanned as json_spanned;
 use libyaml_safer::{
-    Document as YamlDocument, Node as YamlNode, NodeData as YamlNodeData, NodePair as YamlNodePair,
+    Document as YamlDocument, Error as YamlError, Node as YamlNode, NodeData as YamlNodeData,
     Parser as YamlParser, ScalarStyle as YamlScalarStyle,
 };
 use smallvec::SmallVec;
@@ -12,29 +12,32 @@ use toml_spanner::{
     Value as TomlValue,
 };
 
+use super::tree::{NodeData, NodeRef};
 use crate::structured_predicate::Number;
 use crate::{SearchError, StructuredMode};
 
-pub(super) fn json_scalar_text<'a>(
-    node: &'a json_spanned::Value,
-    raw_text: &'a str,
-) -> Option<Cow<'a, str>> {
-    match node.get_ref() {
-        json_spanned_value::Value::String(value) => Some(Cow::Borrowed(value.as_str())),
-        json_spanned_value::Value::Number(_)
-        | json_spanned_value::Value::Bool(_)
-        | json_spanned_value::Value::Null => Some(Cow::Borrowed(raw_text)),
-        json_spanned_value::Value::Array(_) | json_spanned_value::Value::Object(_) => None,
-    }
+/// Runs a call into libyaml-safer, which panics at some YAML. That is an error like others, as
+/// one file must not end the search of a directory.
+pub(super) fn call_libyaml<T>(
+    call: impl FnOnce() -> Result<T, YamlError>,
+) -> Result<T, SearchError> {
+    // The parser isn't used again after an error.
+    let message = match catch_unwind(AssertUnwindSafe(call)) {
+        Ok(Ok(value)) => return Ok(value),
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => "this YAML can't be read".to_owned(),
+    };
+    Err(SearchError::StructuredParse {
+        mode: StructuredMode::Yaml,
+        message,
+    })
 }
 
+/// Has libyaml read the next document from `parser`; one without nodes is the end of the stream.
 pub(super) fn load_yaml_document(
     parser: &mut YamlParser<&mut &[u8]>,
 ) -> Result<YamlDocument, SearchError> {
-    let document = YamlDocument::load(parser).map_err(|error| SearchError::StructuredParse {
-        mode: StructuredMode::Yaml,
-        message: error.to_string(),
-    })?;
+    let document = call_libyaml(|| YamlDocument::load(parser))?;
     if let Some(fault) = yaml_alias_fault(&document) {
         return Err(SearchError::StructuredParse {
             mode: StructuredMode::Yaml,
@@ -158,129 +161,94 @@ fn yaml_alias_fault(document: &YamlDocument) -> Option<&'static str> {
     None
 }
 
-pub(super) fn yaml_document_scalar_text<'a>(
-    node: &'a YamlNode,
-    raw_text: &'a str,
-) -> Option<Cow<'a, str>> {
-    let YamlNodeData::Scalar { value, style } = &node.data else {
-        return None;
-    };
-
-    match classify_yaml_plain_scalar(raw_text, *style) {
-        PlainYamlScalarKind::Null => Some(Cow::Borrowed("null")),
-        PlainYamlScalarKind::Bool(value) => {
-            Some(Cow::Borrowed(if value { "true" } else { "false" }))
-        }
-        PlainYamlScalarKind::Number => Some(Cow::Borrowed(raw_text)),
-        PlainYamlScalarKind::String => Some(Cow::Borrowed(value.as_str())),
-    }
+/// The text that patterns search a scalar for, given what it is written as.
+pub(super) fn scalar_text<'a>(node: NodeRef<'a, '_>, raw_text: &'a str) -> Option<Cow<'a, str>> {
+    let (value, style) = node.scalar()?;
+    Some(Cow::Borrowed(
+        match classify_yaml_plain_scalar(raw_text, style) {
+            PlainYamlScalarKind::Null => "null",
+            PlainYamlScalarKind::Bool(true) => "true",
+            PlainYamlScalarKind::Bool(false) => "false",
+            PlainYamlScalarKind::Number => raw_text,
+            PlainYamlScalarKind::String => value,
+        },
+    ))
 }
 
 /// Names a mapping key by its text whatever type it resolves to, as patterns spell it, so
 /// `123:` and `on:` are `123` and `on`. A complex key is named by its source text.
-pub(super) fn yaml_document_key_text<'a>(
-    document: &'a YamlDocument,
-    key_id: i32,
-    haystack: &'a str,
-) -> &'a str {
-    let Some(key) = document.get_node(key_id) else {
-        return "";
-    };
-    match &key.data {
-        YamlNodeData::Scalar { value, .. } => value.as_str(),
-        YamlNodeData::Sequence { .. } | YamlNodeData::Mapping { .. } | YamlNodeData::NoNode => {
-            yaml_document_byte_range(key).map_or("", |(start, end)| &haystack[start..end])
+pub(super) fn key_text<'a>(key: NodeRef<'a, '_>, haystack: &'a str) -> &'a str {
+    match key.scalar() {
+        Some((text, _)) => text,
+        None => {
+            let (start, end) = key.span();
+            &haystack[start..end]
         }
     }
 }
 
 /// Whether a mapping key is YAML's merge key, a plain `<<`.
-pub(super) fn is_yaml_merge_key(document: &YamlDocument, key_id: i32) -> bool {
-    matches!(
-        document.get_node(key_id).map(|key| &key.data),
-        Some(YamlNodeData::Scalar { value, style: YamlScalarStyle::Plain }) if value == "<<"
-    )
+#[inline]
+pub(super) fn is_yaml_merge_key(key: NodeRef<'_, '_>) -> bool {
+    key.scalar() == Some(("<<", YamlScalarStyle::Plain))
 }
 
-/// The entries of a YAML mapping as `(key text, value)`, with merge keys applied as YAML 1.1
+/// The entries of a mapping as `(key text, value)`, with YAML's merge keys applied as YAML 1.1
 /// defines them: a merged mapping adds only the keys the mapping lacks, and of the mappings
-/// in a merged sequence, earlier ones win.
-pub(super) fn yaml_mapping_entries<'a>(
-    document: &'a YamlDocument,
-    pairs: &'a [YamlNodePair],
+/// in a merged sequence, earlier ones win. With `skips_aliases`, entries whose value is an alias
+/// are left out.
+pub(super) fn mapping_entries<'a, 't>(
+    mapping: NodeRef<'a, 't>,
     haystack: &'a str,
-) -> impl Iterator<Item = (&'a str, &'a YamlNode)> {
-    let merged = pairs
-        .iter()
-        .any(|pair| is_yaml_merge_key(document, pair.key))
-        .then(|| merged_yaml_entries(document, pairs, haystack));
-    let own = merged
-        .is_none()
-        .then(|| own_yaml_entries(document, pairs, haystack));
+    skips_aliases: bool,
+) -> impl Iterator<Item = (&'a str, NodeRef<'a, 't>)> {
+    let is_merge = |key: NodeRef| is_yaml_merge_key(key.resolved());
+    let merged = (mapping.children().step_by(2))
+        .any(is_merge)
+        .then(|| merged_yaml_entries(mapping, haystack));
+    let own = merged.is_none().then(|| {
+        let pairs = mapping.written_pairs();
+        let visited = pairs.filter(move |(_, value)| !skips_aliases || !value.is_alias());
+        visited.map(|(key, value)| (key_text(key.resolved(), haystack), value.resolved()))
+    });
     own.into_iter()
         .flatten()
         .chain(merged.into_iter().flatten())
 }
 
-fn own_yaml_entries<'a>(
-    document: &'a YamlDocument,
-    pairs: &'a [YamlNodePair],
-    haystack: &'a str,
-) -> impl Iterator<Item = (&'a str, &'a YamlNode)> {
-    pairs.iter().filter_map(move |pair| {
-        let value = document.get_node(pair.value)?;
-        Some((yaml_document_key_text(document, pair.key, haystack), value))
-    })
-}
-
 #[cold]
 #[inline(never)]
-fn merged_yaml_entries<'a>(
-    document: &'a YamlDocument,
-    pairs: &'a [YamlNodePair],
+fn merged_yaml_entries<'a, 't>(
+    mapping: NodeRef<'a, 't>,
     haystack: &'a str,
-) -> Vec<(&'a str, &'a YamlNode)> {
-    let mut entries = Vec::with_capacity(pairs.len());
-    let mut seen = HashSet::with_capacity(pairs.len());
-    collect_yaml_entries(document, pairs, haystack, (&mut entries, &mut seen));
+) -> Vec<(&'a str, NodeRef<'a, 't>)> {
+    let mut entries = Vec::new();
+    collect_yaml_entries(mapping, haystack, (&mut entries, &mut HashSet::new()));
     entries
 }
 
 /// Adds the entries of a mapping whose keys aren't `seen` yet: its own, then those of each
 /// mapping it merges, in order. One pass over the merged mappings keeps chains of merges
 /// linear.
-fn collect_yaml_entries<'a>(
-    document: &'a YamlDocument,
-    pairs: &'a [YamlNodePair],
+fn collect_yaml_entries<'a, 't>(
+    mapping: NodeRef<'a, 't>,
     haystack: &'a str,
-    (entries, seen): (&mut Vec<(&'a str, &'a YamlNode)>, &mut HashSet<&'a str>),
+    (entries, seen): (&mut Vec<(&'a str, NodeRef<'a, 't>)>, &mut HashSet<&'a str>),
 ) {
-    let is_merge = |pair: &&YamlNodePair| is_yaml_merge_key(document, pair.key);
-    for pair in pairs.iter().filter(|pair| !is_merge(pair)) {
-        let key = yaml_document_key_text(document, pair.key, haystack);
-        if let Some(value) = document.get_node(pair.value)
-            && seen.insert(key)
-        {
+    for (key, value) in mapping.pairs().filter(|&(key, _)| !is_yaml_merge_key(key)) {
+        let key = key_text(key, haystack);
+        if seen.insert(key) {
             entries.push((key, value));
         }
     }
-    for pair in pairs.iter().filter(is_merge) {
-        let sources = match document.get_node(pair.value).map(|value| &value.data) {
-            Some(YamlNodeData::Sequence { items, .. }) => items.as_slice(),
-            _ => std::slice::from_ref(&pair.value),
-        };
-        for source in sources.iter().filter_map(|&id| document.get_node(id)) {
-            if let YamlNodeData::Mapping { pairs, .. } = &source.data {
-                collect_yaml_entries(document, pairs, haystack, (&mut *entries, &mut *seen));
-            }
+    for (_, merged) in mapping.pairs().filter(|&(key, _)| is_yaml_merge_key(key)) {
+        let is_sequence = matches!(merged.data(), NodeData::Sequence);
+        let items = is_sequence.then(|| merged.items()).into_iter().flatten();
+        let sources = items.chain((!is_sequence).then_some(merged));
+        for source in sources.filter(|source| matches!(source.data(), NodeData::Mapping)) {
+            collect_yaml_entries(source, haystack, (&mut *entries, &mut *seen));
         }
     }
-}
-
-pub(super) fn yaml_document_byte_range(node: &YamlNode) -> Option<(usize, usize)> {
-    let start = usize::try_from(node.start_mark.index).ok()?;
-    let end = usize::try_from(node.end_mark.index).ok()?;
-    (start <= end).then_some((start, end))
 }
 
 #[derive(Clone, Copy)]

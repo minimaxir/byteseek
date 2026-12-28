@@ -2,19 +2,17 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::iter;
 
 use hashbrown::HashMap;
-use libyaml_safer::{
-    Document as YamlDocument, Node as YamlNode, NodeData as YamlNodeData, Parser as YamlParser,
-};
 
 use super::compact::{
     compact, comparable_json, one_line_value, write_comparable_scalar, write_list, write_quoted,
     write_tag,
 };
-use super::value::{load_yaml_document, yaml_document_byte_range, yaml_mapping_entries};
+use super::tree::{NodeData, NodeRef, Tree};
+use super::value::mapping_entries;
 use super::with_stack_room;
+use super::yaml_stream::read_yaml;
 use crate::{StructuredMatch, StructuredMode};
 
 /// A structured document or a stream of them, parsed when a value can't be told from its own
@@ -29,9 +27,9 @@ pub(crate) struct Documents<'t> {
 
 /// YAML documents and where their nodes are.
 struct Yaml<'t> {
-    documents: Vec<YamlDocument>,
+    documents: Vec<Tree<'t>>,
     /// The start and end of each node, and its document and index there, in order.
-    nodes: Vec<(usize, usize, usize, usize)>,
+    nodes: Vec<(usize, usize, usize, u32)>,
     /// The nodes that have each anchor, in order.
     anchors: HashMap<&'t str, Vec<usize>>,
 }
@@ -39,17 +37,12 @@ struct Yaml<'t> {
 impl<'t> Yaml<'t> {
     /// Reads the documents of `text`, up to one that can't be read.
     fn new(text: &'t str) -> Self {
-        let mut parser = YamlParser::new();
-        let mut bytes = text.as_bytes();
-        parser.set_input_string(&mut bytes);
-        let documents: Vec<_> = iter::from_fn(|| load_yaml_document(&mut parser).ok())
-            .take_while(|document| !document.nodes.is_empty())
-            .collect();
+        let (documents, _) = read_yaml(text);
         let mut nodes: Vec<_> = (documents.iter().enumerate())
             .flat_map(|(document, read)| {
-                (read.nodes.iter().enumerate()).filter_map(move |(index, node)| {
-                    let (start, end) = yaml_document_byte_range(node)?;
-                    Some((start, end, document, index))
+                (read.nodes()).map(move |node| {
+                    let (start, end) = node.span();
+                    (start, end, document, node.index())
                 })
             })
             .collect();
@@ -104,11 +97,11 @@ impl<'t> Documents<'t> {
         if self.mode != StructuredMode::Yaml || !text.starts_with(['*', '&']) {
             return text;
         }
-        let Some((_, node)) = self.node(item) else {
+        let Some(node) = self.node(item) else {
             return text;
         };
-        let text =
-            yaml_document_byte_range(node).map_or(text, |(start, end)| &self.text[start..end]);
+        let (start, end) = node.span();
+        let text = &self.text[start..end];
         text.strip_prefix('&')
             .and_then(|named| named.split_once(' '))
             .filter(|(_, value)| !value.contains('\n'))
@@ -119,9 +112,9 @@ impl<'t> Documents<'t> {
     /// their documents quote them or use aliases. Numbers are as they are written.
     pub(crate) fn comparable(&self, item: &StructuredMatch<'t>) -> Cow<'t, str> {
         let value = match self.mode {
-            StructuredMode::Yaml => self.node(item).map(|(document, node)| {
+            StructuredMode::Yaml => self.node(item).map(|node| {
                 let mut value = String::with_capacity(item.node_text.len());
-                with_stack_room(|| self.write(&mut value, document, node));
+                with_stack_room(|| self.write(&mut value, node));
                 value
             }),
             StructuredMode::Json => Some(comparable_json(item.node_text)),
@@ -132,7 +125,7 @@ impl<'t> Documents<'t> {
     }
 
     /// The YAML node that `item` is, or that its alias stands for.
-    fn node(&self, item: &StructuredMatch) -> Option<(&YamlDocument, &YamlNode)> {
+    fn node(&self, item: &StructuredMatch) -> Option<NodeRef<'_, 't>> {
         let yaml = self.yaml();
         let first = yaml.nodes.partition_point(|node| node.0 < item.start);
         let node = if let Some(alias) = item.node_text.strip_prefix('*') {
@@ -149,41 +142,38 @@ impl<'t> Documents<'t> {
             // A collection starts where its first item does.
             same.max_by_key(|&node| {
                 let (.., document, index) = yaml.nodes[node];
-                let data = &yaml.documents[document].nodes[index].data;
-                !matches!(data, YamlNodeData::Scalar { .. })
+                yaml.documents[document].get(index).scalar().is_none()
             })?
         };
         let (.., document, index) = yaml.nodes[node];
-        let document = &yaml.documents[document];
-        Some((document, &document.nodes[index]))
+        Some(yaml.documents[document].get(index))
     }
 
-    fn write(&self, out: &mut String, document: &YamlDocument, node: &YamlNode) {
+    fn write(&self, out: &mut String, node: NodeRef) {
         // Nodes without a tag have the standard one for what they are.
-        let is_tagged = |tag: &str| {
-            let start = yaml_document_byte_range(node).map_or(0, |(start, _)| start);
-            !tag.starts_with("tag:yaml.org,2002:") || self.text[start..].starts_with('!')
+        let is_tagged = |tag: &&str| {
+            !tag.starts_with("tag:yaml.org,2002:") || self.text[node.span().0..].starts_with('!')
         };
-        write_tag(out, node.tag.as_deref().filter(|tag| is_tagged(tag)));
-        match &node.data {
-            YamlNodeData::NoNode => out.push_str("null"),
-            YamlNodeData::Scalar { value, style } => write_comparable_scalar(out, value, *style),
-            YamlNodeData::Sequence { items, .. } => {
-                let items = items.iter().filter_map(|&item| document.get_node(item));
-                write_list(out, ('[', ']'), items, |out, item| {
-                    self.write(out, document, item);
+        write_tag(out, node.tag().filter(is_tagged));
+        match node.data() {
+            NodeData::Sequence => {
+                write_list(out, ('[', ']'), node.items(), |out, item| {
+                    self.write(out, item);
                 });
             }
-            YamlNodeData::Mapping { pairs, .. } => {
-                let mut entries: Vec<_> =
-                    yaml_mapping_entries(document, pairs, self.text).collect();
+            NodeData::Mapping => {
+                let mut entries: Vec<_> = mapping_entries(node, self.text, false).collect();
                 entries.sort_unstable_by_key(|&(key, _)| key);
                 write_list(out, ('{', '}'), entries.into_iter(), |out, (key, value)| {
                     write_quoted(out, key);
                     out.push_str(": ");
-                    self.write(out, document, value);
+                    self.write(out, value);
                 });
             }
+            NodeData::Written(_) | NodeData::Read(..) | NodeData::Alias(_) => match node.scalar() {
+                Some((value, style)) => write_comparable_scalar(out, value, style),
+                None => out.push_str("null"),
+            },
         }
     }
 }

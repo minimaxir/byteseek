@@ -1,4 +1,4 @@
-use byteseek::{Match, SearchConfig, SearchError, Searcher};
+use byteseek::{CaseMode, Match, SearchConfig, SearchConfigBuilder, SearchError, Searcher};
 
 fn build_searcher(patterns: &[&str], config: SearchConfig) -> Searcher {
     Searcher::new(patterns.iter().copied(), config).expect("searcher should build")
@@ -346,4 +346,362 @@ fn terms_that_share_bytes_are_each_found_where_they_overlap() {
             .collect::<Vec<_>>(),
         [(0, 3), (5, 8), (9, 12)]
     );
+}
+
+/// A small deterministic generator, so that failures reproduce.
+struct Xorshift(u64);
+
+impl Xorshift {
+    fn below(&mut self, bound: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from(self.0 >> 33).expect("31 bits fit") % bound
+    }
+
+    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[self.below(items.len())]
+    }
+}
+
+/// A query as the reference evaluates it, printed with its parentheses.
+enum Query {
+    Term(String),
+    Not(Box<Query>),
+    Binary(&'static str, Box<Query>, Box<Query>),
+}
+
+impl Query {
+    fn random(random: &mut Xorshift, vocabulary: &[&str], depth: usize) -> Self {
+        let operand = |random: &mut Xorshift| Box::new(Self::random(random, vocabulary, depth - 1));
+        match random.below(if depth == 0 { 1 } else { 7 }) {
+            0 => Self::Term(random.pick(vocabulary).to_owned()),
+            1 | 2 => Self::Not(operand(random)),
+            3 | 4 => Self::Binary("AND", operand(random), operand(random)),
+            _ => Self::Binary("OR", operand(random), operand(random)),
+        }
+    }
+
+    /// `(terms)` joined with `OR`, as word lists are written.
+    fn any_of(random: &mut Xorshift, vocabulary: &[&str], count: usize) -> Self {
+        (1..count).fold(Self::random(random, vocabulary, 0), |query, _| {
+            let term = Self::random(random, vocabulary, 0);
+            Self::Binary("OR", Box::new(query), Box::new(term))
+        })
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Self::Term(term) => format!("\"{term}\""),
+            Self::Not(query) => format!("NOT ({})", query.text()),
+            Self::Binary(operator, left, right) => {
+                // A chain needs no parentheses, and long ones would nest too deeply.
+                let left = match left.as_ref() {
+                    Self::Binary(inner, ..) if inner == operator => left.text(),
+                    _ => format!("({})", left.text()),
+                };
+                format!("{left} {operator} ({})", right.text())
+            }
+        }
+    }
+
+    fn holds(&self, has: &impl Fn(&str) -> bool) -> bool {
+        match self {
+            Self::Term(term) => has(term),
+            Self::Not(query) => !query.holds(has),
+            Self::Binary("AND", left, right) => left.holds(has) && right.holds(has),
+            Self::Binary(_, left, right) => left.holds(has) || right.holds(has),
+        }
+    }
+
+    /// Adds the terms under an even number of `NOT`s.
+    fn positive_terms<'a>(&'a self, positive: bool, terms: &mut Vec<&'a str>) {
+        match self {
+            Self::Term(term) if positive => terms.push(term),
+            Self::Term(_) => {}
+            Self::Not(query) => query.positive_terms(!positive, terms),
+            Self::Binary(_, left, right) => {
+                left.positive_terms(positive, terms);
+                right.positive_terms(positive, terms);
+            }
+        }
+    }
+}
+
+/// The spans of `term` in `line`, trying every offset.
+fn occurrences(line: &str, term: &str, config: SearchConfig) -> Vec<(usize, usize)> {
+    let is_word =
+        |byte: Option<&u8>| byte.is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
+    let bytes = line.as_bytes();
+    (0..(bytes.len() + 1).saturating_sub(term.len()))
+        .map(|start| (start, start + term.len()))
+        .filter(|&(start, end)| {
+            let same = match config.case_mode() {
+                CaseMode::Sensitive => &bytes[start..end] == term.as_bytes(),
+                CaseMode::AsciiInsensitive => {
+                    bytes[start..end].eq_ignore_ascii_case(term.as_bytes())
+                }
+            };
+            let bounded = !is_word(start.checked_sub(1).and_then(|before| bytes.get(before)))
+                && !is_word(bytes.get(end));
+            same && (bounded || !config.whole_word())
+        })
+        .collect()
+}
+
+/// The matches of each line of `haystack` some query holds on, by offset from the line.
+fn reference_lines(
+    queries: &[Query],
+    haystack: &str,
+    config: SearchConfig,
+) -> Vec<(usize, Vec<Match>)> {
+    let mut offset = 0;
+    let mut lines = Vec::new();
+    for raw_line in haystack.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches('\n');
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let holding = (0..queries.len())
+            .filter(|&index| {
+                queries[index].holds(&|term| !occurrences(line, term, config).is_empty())
+            })
+            .collect::<Vec<_>>();
+        let mut found = Vec::new();
+        for &pattern_index in &holding {
+            let mut terms = Vec::new();
+            queries[pattern_index].positive_terms(true, &mut terms);
+            for (start, end) in terms
+                .iter()
+                .flat_map(|term| occurrences(line, term, config))
+            {
+                found.push(Match {
+                    start,
+                    end,
+                    pattern_index,
+                });
+            }
+        }
+        found.sort_by_key(|matched| {
+            (
+                matched.start,
+                matched.pattern_index,
+                std::cmp::Reverse(matched.end),
+            )
+        });
+        found.dedup();
+        if !config.overlapping() {
+            let mut last_end = 0;
+            found.retain(|matched| {
+                let kept = matched.start >= last_end;
+                last_end = if kept { matched.end } else { last_end };
+                kept
+            });
+        }
+        if let (true, Some(&pattern_index)) = (found.is_empty(), holding.first()) {
+            found.push(Match {
+                start: 0,
+                end: line.len(),
+                pattern_index,
+            });
+        }
+        if !found.is_empty() {
+            lines.push((offset, found));
+        }
+        offset += raw_line.len();
+    }
+    lines
+}
+
+fn random_haystack(random: &mut Xorshift, vocabulary: &[&str], lines: usize) -> String {
+    let mut haystack = String::new();
+    for index in 0..lines {
+        for _ in 0..random.below(7) {
+            let word = random.pick(vocabulary);
+            haystack.push_str(&match random.below(4) {
+                0 => word.to_uppercase(),
+                _ => word.to_owned(),
+            });
+            haystack.push_str(random.pick(&[" ", " ", ", ", "x", ""]));
+        }
+        let last = index + 1 == lines && random.below(2) == 0;
+        haystack.push_str(if last {
+            ""
+        } else {
+            random.pick(&["\n", "\n", "\r\n"])
+        });
+    }
+    haystack
+}
+
+/// Compares every way to search with the reference.
+fn assert_matches_reference(queries: &[Query], haystack: &str, builder: SearchConfigBuilder) {
+    let config = builder.build();
+    let texts = queries.iter().map(Query::text).collect::<Vec<_>>();
+    let context = || format!("{texts:?} {config:?} {:.300?}", haystack);
+    let searcher = Searcher::new(&texts, config).expect("random queries compile");
+    let lines = reference_lines(queries, haystack, config);
+    let expected = lines
+        .iter()
+        .flat_map(|(offset, found)| {
+            found.iter().map(move |matched| Match {
+                start: offset + matched.start,
+                end: offset + matched.end,
+                ..*matched
+            })
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(searcher.find(haystack), expected, "{}", context());
+    assert_eq!(searcher.count(haystack), expected.len(), "{}", context());
+    assert_eq!(
+        searcher.find_first(haystack),
+        expected.first().copied(),
+        "{}",
+        context()
+    );
+    assert_eq!(
+        searcher.contains(haystack),
+        !expected.is_empty(),
+        "{}",
+        context()
+    );
+    assert_eq!(
+        searcher.count_matching_lines(haystack),
+        lines.len(),
+        "{}",
+        context()
+    );
+    for found in [
+        searcher.find_lines(haystack),
+        searcher.find_lines_parallel(haystack),
+    ] {
+        let found = found
+            .iter()
+            .map(|line| line.matches.to_vec())
+            .collect::<Vec<_>>();
+        let expected = lines.iter().map(|(_, found)| found.clone());
+        assert_eq!(found, expected.collect::<Vec<_>>(), "{}", context());
+    }
+    for limit in [3, 300] {
+        let limited = Searcher::new(&texts, builder.max_matches(Some(limit)).build())
+            .expect("random queries compile");
+        assert_eq!(
+            limited.find(haystack),
+            expected[..expected.len().min(limit)],
+            "{}",
+            context()
+        );
+    }
+}
+
+/// Every combination of case, whole-word and overlapping matching of boolean queries.
+fn boolean_configs() -> impl Iterator<Item = SearchConfigBuilder> {
+    (0..8).map(|flags| {
+        SearchConfig::builder()
+            .boolean_queries(true)
+            .case_mode(if flags & 1 == 0 {
+                CaseMode::Sensitive
+            } else {
+                CaseMode::AsciiInsensitive
+            })
+            .whole_word(flags & 2 != 0)
+            .overlapping(flags & 4 != 0)
+    })
+}
+
+#[test]
+fn negated_negations_select_what_their_terms_do() {
+    let config = SearchConfig::builder().boolean_queries(true).build();
+    let haystack = "apple pie\ncherry tart\nplain\n";
+    let cases = [
+        ("NOT (NOT apple)", "apple", &[1][..]),
+        ("cherry OR NOT (NOT apple)", "cherry OR apple", &[1, 2]),
+        ("NOT (NOT apple AND NOT cherry)", "apple OR cherry", &[1, 2]),
+        ("NOT (NOT apple OR NOT pie)", "apple AND pie", &[1]),
+        ("NOT NOT NOT apple", "NOT apple", &[2, 3]),
+    ];
+
+    for (query, plain, expected) in cases {
+        let searcher = build_searcher(&[query], config);
+        let lines = searcher.find_lines(haystack);
+
+        let numbers = lines.iter().map(|line| line.line_number);
+        assert_eq!(numbers.collect::<Vec<_>>(), expected, "{query}");
+        assert_eq!(
+            lines,
+            build_searcher(&[plain], config).find_lines(haystack),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn random_queries_match_a_naive_evaluation() {
+    // Terms hold, start, and continue one another, and differ only in case.
+    const VOCABULARY: [&str; 12] = [
+        "a", "ab", "aba", "bca", "cab", "cat", "category", "Dog", "dog", "do", "go", "zebra",
+    ];
+    let mut random = Xorshift(0x2545_f491_4f6c_dd1d);
+
+    for builder in boolean_configs() {
+        for round in 0..1_000 {
+            let queries = (0..1 + random.below(3))
+                .map(|_| {
+                    let depth = random.below(5);
+                    Query::random(&mut random, &VOCABULARY, depth)
+                })
+                .collect::<Vec<_>>();
+            // Some texts are long enough for the search to plan by samples of them.
+            let lines = if round % 200 == 0 {
+                6_000
+            } else {
+                random.below(12)
+            };
+            let haystack = random_haystack(&mut random, &VOCABULARY, lines);
+
+            assert_matches_reference(&queries, &haystack, builder);
+        }
+    }
+}
+
+#[test]
+fn random_word_lists_match_a_naive_evaluation() {
+    let syllables = ["ka", "ro", "mi", "tel", "su", "van", "de", "lor"];
+    let words = (0..512)
+        .map(|index| {
+            let [first, second, third] =
+                [index / 64, index / 8 % 8, index % 8].map(|syllable| syllables[syllable]);
+            format!("{first}{second}{third}")
+        })
+        .collect::<Vec<_>>();
+    let vocabulary = words.iter().map(String::as_str).collect::<Vec<_>>();
+    let mut random = Xorshift(0x9e37_79b9_7f4a_7c15);
+
+    for builder in boolean_configs() {
+        // The last haystack is long enough to be searched in parallel.
+        for (count, lines) in [
+            (3, 40),
+            (12, 200),
+            (40, 200),
+            (150, 200),
+            (6, 6_000),
+            (60, 30_000),
+        ] {
+            // Debug builds make the reference slow, so few configurations take the long text.
+            if lines > 10_000 && builder.build().whole_word() {
+                continue;
+            }
+            let wanted = Query::any_of(&mut random, &vocabulary, count);
+            let unwanted = Query::Not(Box::new(Query::any_of(&mut random, &vocabulary, count)));
+            let join =
+                |operator, left, right| Query::Binary(operator, Box::new(left), Box::new(right));
+            let queries = match random.below(3) {
+                0 => vec![join("AND", wanted, unwanted)],
+                1 => vec![join("OR", wanted, unwanted)],
+                _ => vec![wanted, unwanted],
+            };
+            let haystack = random_haystack(&mut random, &vocabulary, lines);
+
+            assert_matches_reference(&queries, &haystack, builder);
+        }
+    }
 }

@@ -749,7 +749,7 @@ python_config! {
     hidden: bool = false => accept;
     /// The most matches found in each text or file, or `None` for no limit.
     max_matches: Option<isize> = None => non_negative;
-    /// The edit distance fuzzy matching allows, or `None` for exact matching.
+    /// The edits in UTF-8 bytes that fuzzy matching allows, or `None` for exact matching.
     max_edit_distance: Option<isize> = None => non_negative;
     /// The format structured searches parse, or `None` when they are off.
     structured_mode: Option<StructuredMode> = None => accept;

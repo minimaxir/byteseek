@@ -3,6 +3,10 @@ use std::mem::size_of;
 use super::parallel::{PARALLEL_SCAN_LEN, YamlChunkPlan, root_line_before};
 use super::*;
 
+fn item_text(text: &[u8], folds: bool) -> ItemText {
+    ItemText::new(text, folds, true).expect("the text has more than separators")
+}
+
 #[test]
 fn yaml_traversal_variants_preserve_paths_and_offsets() {
     assert_eq!(size_of::<LeafKey>(), 2 * size_of::<usize>());
@@ -11,7 +15,7 @@ fn yaml_traversal_variants_preserve_paths_and_offsets() {
         .expect("supported YAML should use the scanner");
     let filtered = yaml_scan_values_prefiltered::<_, String>(
         yaml,
-        &Needle::new(b"svc-001", false),
+        &item_text(b"svc-001", false),
         usize::MAX,
         |value| value == b"svc-001",
     )
@@ -59,7 +63,7 @@ fn yaml_traversal_variants_fall_back_for_unsupported_syntax() {
     assert!(
         yaml_scan_values_prefiltered::<_, String>(
             yaml,
-            &Needle::new(b"one", false),
+            &item_text(b"one", false),
             usize::MAX,
             |_| true
         )
@@ -103,7 +107,7 @@ fn sequential_hits(yaml: &[u8]) -> Option<Vec<PathHit>> {
                 hits.push((path.to_vec(), start, end))
             });
         },
-        |_, _, _| None,
+        |_, _| None,
         || false,
     )?;
     Some(hits)
@@ -150,6 +154,78 @@ fn root_lines_are_found_past_blank_and_comment_lines() {
 }
 
 #[test]
+fn a_line_leaves_its_value_open_after_a_key_or_a_dash() {
+    let is_open = |document: &str| leaves_value_open(document.as_bytes(), document.len());
+
+    for document in [
+        "",
+        "a:\n",
+        "a:   \n",
+        "a: # b\n# c\n\n",
+        "- a:  \n",
+        "- \n",
+        "- - a:\n",
+    ] {
+        assert!(is_open(document), "{document:?}");
+    }
+    for document in [
+        "a: b\n",
+        "a: b # c:d\n",
+        "- b\n# c\n",
+        "- a: b\n\n",
+        "- - b\n",
+    ] {
+        assert!(!is_open(document), "{document:?}");
+    }
+}
+
+#[test]
+fn sequences_at_their_keys_indentation_keep_the_key() {
+    let yaml = b"spec:\n  rules:\n  # both\n\n  - to:\n    - a\n    - b\n    from: c\n  - d\n  \
+                 kind: e\nlast: # f\n- g\n- h:\n  - i\nend: j\n";
+
+    let hits = sequential_hits(yaml).expect("block YAML is supported");
+
+    let found = hits.iter().map(|(path, start, end)| {
+        let text = |bytes| std::str::from_utf8(bytes).expect("the document is UTF-8");
+        (text(path.as_slice()), text(&yaml[*start..*end]))
+    });
+    assert_eq!(
+        found.collect::<Vec<_>>(),
+        [
+            ("$.spec.rules[0].to[0]", "a"),
+            ("$.spec.rules[0].to[1]", "b"),
+            ("$.spec.rules[0].from", "c"),
+            ("$.spec.rules[1]", "d"),
+            ("$.spec.kind", "e"),
+            ("$.last[0]", "g"),
+            ("$.last[1].h[0]", "i"),
+            ("$.end", "j"),
+        ]
+    );
+}
+
+#[test]
+fn items_that_are_no_plain_scalars_or_keys_fall_back() {
+    for yaml in [
+        "- \"a b\": c\n",
+        "- a\"b: c\n",
+        "- a:\tb\n",
+        "- a:\r\n    b: c\r\n",
+        "- ? a\n  : b\n",
+        "- # a: b\n  c: d\n",
+        "- -\n",
+        // The dash is text of the scalar above.
+        "a: b\n  - c\n",
+        "- a\n  - b\n",
+    ] {
+        assert!(sequential_hits(yaml.as_bytes()).is_none(), "{yaml:?}");
+    }
+    let quoted = b"- \"a: b\"\n- -1\n- a:b\n- \"c\" # d\n";
+    assert_eq!(sequential_hits(quoted).map(|hits| hits.len()), Some(4));
+}
+
+#[test]
 fn chunk_plans_assume_true_states_across_root_level_sequences() {
     for indent in ["", "  "] {
         let document = sectioned_document(PARALLEL_SCAN_LEN / 50, indent);
@@ -164,7 +240,7 @@ fn chunk_plans_assume_true_states_across_root_level_sequences() {
                 0..plan.starts[chunk],
                 &mut state,
                 |_, _, _, _| {},
-                |_, _, _| None,
+                |_, _| None,
                 || false,
             );
             assert!(
@@ -221,7 +297,7 @@ fn chunked_prefiltered_scans_match_unfiltered_scans() {
 
     let filtered = yaml_scan_values_prefiltered::<_, String>(
         bytes,
-        &Needle::new(b"7", false),
+        &item_text(b"7", false),
         usize::MAX,
         wanted,
     )
@@ -316,21 +392,13 @@ fn occurrence_skipped_items_match_full_scans() {
     }
     document.push_str("after: n1\n");
     let bytes = document.as_bytes();
-    // The first three occur in values; the rest are in keys, comments, nowhere, or across
-    // item boundaries.
-    let needles = [
-        &b"n1"[..],
-        b"t3",
-        b"",
-        b"tags",
-        b"c4",
-        b"absent",
-        b"n2\n  - id",
-    ];
+    // The first two occur in values; the rest are in keys, comments, nowhere, or across item
+    // boundaries.
+    let needles = [&b"n1"[..], b"t3", b"tags", b"c4", b"absent", b"n2\n  - id"];
     for (needle_index, needle) in needles.into_iter().enumerate() {
         let contains =
             |value: &[u8]| memchr::memmem::find(&value.to_ascii_lowercase(), needle).is_some();
-        let folding = Needle::new(needle, true);
+        let folding = item_text(needle, true);
         for limit in [usize::MAX, 5, 1] {
             let as_tuples = |hits: Option<Vec<YamlScalarHit>>| {
                 hits.expect("block YAML is supported")
@@ -345,7 +413,7 @@ fn occurrence_skipped_items_match_full_scans() {
             ));
 
             assert_eq!(actual, expected, "{needle:?} {limit}");
-            assert_eq!(expected.is_empty(), needle_index >= 3, "{needle:?} {limit}");
+            assert_eq!(expected.is_empty(), needle_index >= 2, "{needle:?} {limit}");
         }
     }
 }
@@ -359,9 +427,8 @@ fn sequence_items_are_skipped_only_without_an_occurrence() {
         let second_item = 4;
         let third_item = bytes.len() - 4;
         let skipped = |needle: &str, item_start: usize| {
-            let finder = Needle::new(needle.as_bytes(), false);
-            let mut cursor = OccurrenceCursor::new(&finder, bytes);
-            skipped_item_end(&mut cursor, bytes, (item_start, item_start + 2), 0)
+            let text = item_text(needle.as_bytes(), false);
+            ItemFilter::new(&text, bytes).skipped_item_end((item_start, item_start + 2), 0)
         };
 
         let before_occurrence = skipped("c", 0);
@@ -369,7 +436,6 @@ fn sequence_items_are_skipped_only_without_an_occurrence() {
         let ending_at_item_end = skipped("y\"\n", second_item);
         let one_past_item_end = skipped("y\"\n-", second_item);
         let last_without_occurrence = skipped("q", third_item);
-        let empty_needle = skipped("", 0);
 
         let context = filler.len();
         assert_eq!(before_occurrence, Some(second_item), "{context}");
@@ -377,7 +443,6 @@ fn sequence_items_are_skipped_only_without_an_occurrence() {
         assert_eq!(ending_at_item_end, None, "{context}");
         assert_eq!(one_past_item_end, Some(third_item), "{context}");
         assert_eq!(last_without_occurrence, Some(bytes.len()), "{context}");
-        assert_eq!(empty_needle, None, "{context}");
     }
 }
 
@@ -439,8 +504,8 @@ fn spaced_values_keep_their_quotes_and_spaced_items_fall_back() {
 #[test]
 fn folds_skip_items_without_the_prefilter_unless_they_hold_an_alias() {
     let yaml = b"events:\n  - name: keep\n    level: 1\n  - name: drop\n    level: 2\nlast: keep\n";
-    let needle = Needle::new(b"keep", false);
-    let values = |document: &[u8], prefilter: Option<&Needle>| {
+    let needle = item_text(b"keep", false);
+    let values = |document: &[u8], prefilter: Option<&ItemText>| {
         yaml_fold_values_with_paths(document, prefilter, Vec::new, |values, path, start, end| {
             values.push((path.to_vec(), start, end));
         })
@@ -466,7 +531,7 @@ fn folds_skip_items_without_the_prefilter_unless_they_hold_an_alias() {
 
 #[test]
 fn a_sequence_item_cut_off_after_its_dash_scans_as_empty() {
-    for yaml in ["- ", "a: 1\n- ", "items:\n  - ", "items:\n  - a\n  - "] {
+    for yaml in ["- ", "a:\n- ", "items:\n  - ", "items:\n  - a\n  - "] {
         let hits = yaml_scan_values::<_, String>(yaml.as_bytes(), usize::MAX, |_| true);
         let through_api = crate::Searcher::new(
             ["zzz"],

@@ -1,16 +1,21 @@
 use std::collections::HashSet;
 
-use triple_accel::levenshtein::levenshtein_naive_k;
+use triple_accel::SearchType;
+use triple_accel::levenshtein::{
+    LEVENSHTEIN_COSTS, levenshtein_naive_k, levenshtein_search_simd_with_opts,
+};
 
-use super::candidates::{dedup_ends_in_start_order, for_each_window_within_one_edit};
+use super::candidates::{
+    approximate_candidate_cmp, dedup_ends_in_start_order, for_each_window_within_one_edit,
+};
 use super::{
     ApproximateCandidate, ApproximateEngine, ApproximatePattern, BitapPrefilter,
     MIN_DENSE_REGION_LEN, MIN_SPARSE_REGION_LEN, MarkPlan, PackedPattern, PrefilterContext,
-    RegionLayout, StartRegion, approximate_candidate_cmp, marked_candidates, merge_sorted_runs,
+    RegionLayout, StartRegion, marked_candidates, merge_sorted_runs, pattern_halves,
     select_approximate_matches, sort_nearly_sorted, stitch_region_selection,
 };
 use crate::exact::PairSample;
-use crate::{CaseMode, SearchConfig};
+use crate::{CaseMode, Match, SearchConfig, normalize_pattern};
 
 /// Deterministic xorshift generator: the next value below `bound`.
 pub(super) fn random_below(state: &mut u64, bound: u64) -> u64 {
@@ -561,7 +566,7 @@ fn text_dense_in_marks_is_left_to_the_bit_parallel_pass_which_finds_the_same_mat
         let searched = engine.search(text, config, usize::MAX);
 
         assert_eq!(
-            marks.stops_within(bitap.stop_spacing(), &sample),
+            marks.stops_within(1, bitap.stop_spacing(), &sample),
             expect_dense
         );
         assert!(!searched.is_empty());
@@ -803,5 +808,204 @@ fn case_is_ignored_as_if_the_haystack_were_lowered_first() {
                 "{patterns:?} in {length} bytes"
             );
         }
+    }
+}
+
+/// The matches in `text`, none if it is empty, by a table of edits for each pattern.
+fn matches_of_tables(patterns: &[Vec<u8>], text: &[u8], config: SearchConfig) -> Vec<Match> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let edits = config.max_edit_distance().expect("the search is fuzzy") as u32;
+    let normalized = |bytes: &[u8]| normalize_pattern(bytes, config.case_mode());
+    let lowered = normalized(text);
+    let mut candidates = Vec::new();
+    for (index, pattern) in patterns.iter().enumerate() {
+        let pattern = ApproximatePattern::new(normalized(pattern), edits);
+        if pattern.halves.is_some() {
+            let best = best_windows_per_end(std::slice::from_ref(&pattern), &lowered, false);
+            candidates.extend(best.into_iter().map(|mut candidate| {
+                candidate.matched.pattern_index = index;
+                candidate
+            }));
+            continue;
+        }
+        let whole = levenshtein_search_simd_with_opts(
+            &pattern.bytes,
+            &lowered,
+            edits,
+            SearchType::All,
+            LEVENSHTEIN_COSTS,
+            false,
+        );
+        candidates.extend(
+            whole.map(|found| ApproximateCandidate::new(found.start, found.end, index, found.k)),
+        );
+    }
+    if config.whole_word() {
+        candidates.retain(|candidate| {
+            crate::is_word_boundary(text, candidate.matched.start, candidate.matched.end)
+        });
+    }
+    candidates.sort_unstable_by(approximate_candidate_cmp);
+    // The windows of a pattern with halves alone may share starts if they may overlap.
+    if patterns.len() > 1 || pattern_halves(&patterns[0], edits).is_none() {
+        candidates = ApproximateCandidate::dedup_starts(candidates);
+    }
+    select_approximate_matches(candidates, config, usize::MAX)
+}
+
+#[test]
+fn text_within_any_number_of_edits_is_what_tables_of_edits_have() {
+    let mut state = 0x5851_f42d_4c95_7f2d_u64;
+    let mut next = |bound| random_below(&mut state, bound);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .expect("a small pool starts");
+    let mut matched = 0;
+    for round in 0..200 {
+        let edits = [1, 2, 2, 3, 4, 5, 7, 9][next(8) as usize];
+        let alphabet: &[u8] = [
+            &b"abC"[..],
+            b"abcdefghijklmnop _",
+            "\u{436}\u{e9}a b\u{65e5}".as_bytes(),
+        ][round % 3];
+        let count = [1, 1, 2, 3, 12, 40][next(6) as usize];
+        let longest = [6, 12, 30, 150][next(4) as usize];
+        let patterns: Vec<Vec<u8>> = (0..count)
+            .map(|_| random_bytes(1 + next(longest), alphabet, &mut next))
+            .collect();
+        // Long enough for several regions and for looking for pieces, at times.
+        let len = [0, 40, 300, 3000, 60_000 / count][next(5) as usize];
+        let one_line = next(4) == 0;
+        let mut text = Vec::new();
+        while text.len() < len as usize {
+            let gap = next(60);
+            text.extend(random_bytes(gap, alphabet, &mut next));
+            if next(4) == 0 {
+                let mut near = patterns[next(count) as usize].clone();
+                for _ in 0..next(edits as u64 + 2) {
+                    let at = next(near.len() as u64) as usize;
+                    match next(3) {
+                        0 => near[at] = b'c',
+                        1 => near.insert(at, b'B'),
+                        _ if near.len() > 1 => drop(near.remove(at)),
+                        _ => {}
+                    }
+                }
+                text.extend(near);
+            }
+            if !one_line {
+                let ending = [&b"\n"[..], b"\r\n", b"\r", b"\n\n", b"\xff"][next(5) as usize];
+                text.extend_from_slice(ending);
+            }
+        }
+        let config = SearchConfig::builder()
+            .max_edit_distance(Some(edits))
+            .overlapping(next(2) == 0)
+            .whole_word(next(4) == 0)
+            .case_mode([CaseMode::Sensitive, CaseMode::AsciiInsensitive][next(2) as usize])
+            .build();
+        let engine = ApproximateEngine::new(&patterns, config).expect("the patterns compile");
+        let case = format!(
+            "{patterns:?} {config:?} {:?}",
+            String::from_utf8_lossy(&text)
+        );
+
+        let expected = matches_of_tables(&patterns, &text, config);
+        let mut expected_in_lines = Vec::new();
+        let mut lines = 0;
+        for line in text.split_inclusive(|&byte| byte == b'\n') {
+            let start = line.as_ptr() as usize - text.as_ptr() as usize;
+            let content = line
+                .strip_suffix(b"\n")
+                .map_or(line, |line| line.strip_suffix(b"\r").unwrap_or(line));
+            let found = matches_of_tables(&patterns, content, config);
+            lines += usize::from(!found.is_empty());
+            expected_in_lines.extend(found.into_iter().map(|found| Match {
+                start: start + found.start,
+                end: start + found.end,
+                ..found
+            }));
+        }
+        matched += expected_in_lines.len();
+
+        pool.install(|| {
+            assert_eq!(engine.search(&text, config, usize::MAX), expected, "{case}");
+            for limit in [1, 3, 200] {
+                let first = &expected[..limit.min(expected.len())];
+                assert_eq!(engine.search(&text, config, limit), first, "{limit} {case}");
+            }
+            assert_eq!(
+                engine.contains(&text, config),
+                !expected.is_empty(),
+                "{case}"
+            );
+            assert_eq!(
+                engine.search_line_local(&text, config),
+                expected_in_lines,
+                "{case}"
+            );
+            assert_eq!(engine.count_searched_lines(&text, config), lines, "{case}");
+        });
+    }
+    assert!(matched > 5_000, "{matched}");
+}
+
+#[test]
+fn patterns_with_a_line_feed_are_not_searched_for_in_lines() {
+    let config = SearchConfig::builder().max_edit_distance(Some(2)).build();
+    let engine = |pattern: &[u8]| {
+        ApproximateEngine::new(&[pattern.to_vec()], config).expect("the pattern compiles")
+    };
+
+    assert!(engine(b"abc\rdef").supports_line_local_search());
+    assert!(!engine(b"abc\ndef").supports_line_local_search());
+    assert_eq!(
+        engine(b"abc\ndef").search(b"--abc\nxef", config, 9).len(),
+        1
+    );
+}
+
+#[test]
+fn the_longest_match_is_taken_for_several_edits_and_the_shortest_for_halves() {
+    let found = |pattern: &str, text: &str, edits| {
+        let config = SearchConfig::builder()
+            .max_edit_distance(Some(edits))
+            .build();
+        let patterns = [pattern.into(), b"unfound unfound".to_vec()];
+        let engine = ApproximateEngine::new(&patterns, config).expect("the patterns compile");
+        let found = engine.search(text.as_bytes(), config, usize::MAX);
+        found
+            .iter()
+            .map(|found| (found.start, found.end))
+            .collect::<Vec<_>>()
+    };
+
+    // A byte in place of the first or without it: as many edits, but not as long.
+    assert_eq!(found("abcdefgh", "--bcdefgh", 2), [(1, 9)]);
+    assert_eq!(found("abcdefgh", "--bcdefgh", 1), [(2, 9)]);
+    assert_eq!(found("ab", "", 2), []);
+    assert_eq!(found("ab", "z", 2), [(0, 1)]);
+}
+
+#[test]
+fn many_pieces_are_not_cut_within_characters() {
+    // Up to 7 * 13 pieces, more than the searches for literals that aren't UTF-8 take.
+    let patterns: Vec<String> = (0..7)
+        .map(|index| "\u{434}a\u{672c}\u{e9}b\u{431}".repeat(5 + index) + &index.to_string())
+        .collect();
+    let mut text = "\u{44f} plain line\n".repeat(5_000);
+    text += &patterns[6].replacen('a', "zz", 3);
+    let patterns: Vec<Vec<u8>> = patterns.into_iter().map(String::into_bytes).collect();
+
+    for edits in 6..=12 {
+        let config = SearchConfig::builder()
+            .max_edit_distance(Some(edits))
+            .build();
+        let engine = ApproximateEngine::new(&patterns, config).expect("the patterns compile");
+
+        assert_eq!(engine.count_searched_lines(text.as_bytes(), config), 1);
     }
 }

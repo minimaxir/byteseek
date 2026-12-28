@@ -33,7 +33,6 @@ cli = [
     "dep:encoding_rs",
     "dep:gethostname",
     "dep:jiff",
-    "dep:serde",
     "dep:simdutf8",
     "dep:rustix",
     "dep:terminal-colorsaurus",
@@ -71,7 +70,6 @@ jiff = { version = "1.0.2", optional = true, default-features = false, features 
     "tz-system",
     "tzdb-zoneinfo",
 ] }
-json-spanned-value = "0.2.2"
 libyaml-safer = "0.3.0"
 memchr = "2.8.3"
 # The stable ABI lets one wheel per platform serve Python 3.11 and newer.
@@ -81,9 +79,9 @@ rayon = "1.12.0"
 # are plain literals, like `foo\.bar`; `grep-regex` already builds both.
 regex-automata = "0.4.19"
 regex-syntax = "0.8.12"
-# Reads JSON values into Python objects in one pass, for `StructuredMatch.value()`, and tells
-# which lines of JSON Lines parse.
-serde = { version = "1.0.229", optional = true }
+# Reads JSON values into Python objects in one pass, for `StructuredMatch.value()`, tells which
+# lines of JSON Lines parse, and what is wrong with the others.
+serde = "1.0.229"
 serde_json = "1.0.154"
 # Checks searched text is UTF-8 with SIMD, many times faster than `std` on ASCII.
 simdutf8 = { version = "0.1.5", optional = true }
@@ -101,7 +99,6 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
     "fmt",
     "std",
 ], optional = true }
-triple_accel = "0.4.0"
 unicode-width = { version = "0.2.3", optional = true }
 
 [target.'cfg(windows)'.dependencies]
@@ -132,6 +129,8 @@ grep-searcher = "0.1.18"
 # Tracks the peak of allocated bytes for the memory comparison benchmark.
 peakmem-alloc = "0.3.0"
 tempfile = "3.27.0"
+# Searches with tables of edits, which fuzzy search is compared with.
+triple_accel = "0.4.0"
 # Reports the peak resident set size of the command-line tools the benchmarks run.
 wait4 = "0.2.0"
 
