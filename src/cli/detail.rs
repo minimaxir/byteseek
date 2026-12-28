@@ -402,6 +402,9 @@ impl Writer<'_> {
                 (text, matches.collect::<Vec<_>>())
             }
         };
+        if text.is_empty() {
+            return;
+        }
         let lines = Document::new(self.document.path, &text);
         let line_of = |at: usize| {
             let line = lines.starts.partition_point(|&start| start <= at).max(1) - 1;
@@ -484,6 +487,11 @@ impl Writer<'_> {
             });
         }
         text.extend_from_slice(&self.document.text[copied..span.end]);
+        // A last line without a line end is still a line if nothing is left of it.
+        let has_end = self.document.text[span.clone()].ends_with(b"\n");
+        if text.is_empty() && block.lines.len() == 1 && !has_end {
+            text.push(b'\n');
+        }
         (Cow::Owned(text), matches)
     }
 

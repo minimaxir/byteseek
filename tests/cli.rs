@@ -393,6 +393,9 @@ fn regexes_and_their_options_follow_ripgrep() {
         found(&[r"(\w+) (\w+)", "-r", "$2 $1", "-m1", "app.log"]),
         "ready INFO\n"
     );
+    fs::write(root.path().join("end.txt"), "abc").expect("text should be written");
+    assert_eq!(found(&["-o", "-r", "", "abc", "end.txt"]), "\n");
+    assert_eq!(found(&["-r", "", "abc", "end.txt"]), "\n");
     assert_eq!(
         found(&["--vimgrep", "ERROR", "app.log"]),
         "app.log:2:1:ERROR failed\n"
