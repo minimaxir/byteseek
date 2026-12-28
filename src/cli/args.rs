@@ -11,8 +11,10 @@ use clap::error::ErrorKind;
 use clap::{ArgAction, CommandFactory, FromArgMatches, Parser, ValueEnum};
 
 pub use self::extra::DetailArgs;
-use self::extra::{AcceptedArgs, FilterArgs};
+use self::extra::{AcceptedArgs, FilterArgs, LookArgs};
 use crate::cli::decode::Decoding;
+use crate::cli::links::LinkFormat;
+use crate::cli::pretty::Limit;
 use crate::cli::style;
 use crate::{CaseMode, StructuredMode, StructuredPredicateHandling};
 
@@ -344,9 +346,9 @@ pub struct Args {
     /// Print the path on every line.
     #[arg(long, overrides_with = "heading", help_heading = "Output")]
     no_heading: bool,
-    /// Lay output out for reading in a terminal: paths head their matches, a gutter shows
-    /// which pattern matched, and a summary closes the search. With --no-heading or flags for
-    /// more detail, such as -U, -r, or --stats, it only turns on colors and line numbers, as in
+    /// Lay output out for reading in a terminal: paths head their matches, which are marked in
+    /// a color per pattern that suits the terminal's own, and a summary closes the search. With
+    /// --no-heading, --json, or --vimgrep, it only turns on colors and line numbers, as in
     /// ripgrep.
     #[arg(short = 'p', long, help_heading = "Output")]
     pretty: bool,
@@ -380,6 +382,8 @@ pub struct Args {
     filter: FilterArgs,
     #[command(flatten)]
     detail: DetailArgs,
+    #[command(flatten)]
+    look: LookArgs,
     #[command(flatten)]
     accepted: AcceptedArgs,
 }
@@ -721,9 +725,9 @@ impl Args {
         }
     }
 
-    /// Whether output uses the `--pretty` layout, which detailed output doesn't.
+    /// Whether output uses the `--pretty` layout, which formats for other programs don't.
     pub fn pretty(&self) -> bool {
-        self.pretty && !self.no_heading && self.detail.first().is_none()
+        self.pretty && !self.no_heading && !self.detail.json && !self.detail.vimgrep
     }
 
     /// Flags that choose which files are searched, besides the common ones.
@@ -733,7 +737,13 @@ impl Args {
 
     /// Flags for detailed output, if one is given.
     pub fn detail(&self) -> Option<&DetailArgs> {
-        self.detail.first().map(|_| &self.detail)
+        // `--pretty` limits and trims lines itself.
+        let needs_detail = if self.pretty() {
+            self.detail.finds_more()
+        } else {
+            self.detail.first().is_some()
+        };
+        needs_detail.then_some(&self.detail)
     }
 
     /// Whether to print each line as soon as it is found.
@@ -756,6 +766,21 @@ impl Args {
     /// Whether PCRE2, which isn't included, is asked for.
     pub fn wants_pcre2(&self) -> bool {
         self.accepted.pcre2 || (self.accepted.engine.as_ref()).is_some_and(|name| name == "pcre2")
+    }
+
+    /// How `--pretty` shows long lines, and whether without the whitespace that starts them.
+    pub fn line_look(&self) -> (Limit, bool) {
+        let limit = match self.detail.max_columns {
+            None => Limit::Rows,
+            Some(0) => Limit::None,
+            Some(most) => Limit::Columns(most),
+        };
+        (limit, self.detail.trim)
+    }
+
+    /// Where paths and line numbers link to.
+    pub fn link_format(&self) -> &LinkFormat {
+        &self.look.hyperlink_format
     }
 
     /// When to color output.

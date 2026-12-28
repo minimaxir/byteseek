@@ -1,44 +1,55 @@
-//! `--pretty`: a terminal layout where weight and color carry meaning. Paths head their
-//! matches, selected lines have a gutter in the color of the pattern that matched, context
-//! and metadata are faint, and a footer sums up the search.
+//! `--pretty`: a terminal layout for reading. Paths head their matches, which are marked in the
+//! color of the pattern that matched, long lines wrap or are cut between matches instead of
+//! through them, and a sentence sums up the search.
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::iter;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use memchr::memchr_iter;
-use unicode_width::UnicodeWidthChar;
 
+use crate::cli::args::Mode;
 use crate::cli::changed::LastChange;
-use crate::cli::style::{
-    self, AMBER, BOLD, Depth, FAINT, GRADIENT, Ink, PALETTE, PLAIN, RED, colored, gradient_at,
-};
+use crate::cli::fit::{ELLIPSIS, Excerpts, TAB_WIDTH, char_columns, columns, excerpts};
+use crate::cli::layout::{Glyph, HANG, by_word, columns_of, draw, glyphs, picture, prose, rows};
+use crate::cli::links::{FileLinks, LinkFormat, linked};
+use crate::cli::style::{Ink, Theme};
 use crate::cli::walk::STDIN_NAME;
 use crate::reporting::append_byte_size;
-use crate::{Match, Searcher, StructuredMatch, StructuredMatchKind};
+use crate::{Match, Searcher};
 
-/// The gutter beside selected rows; context rows leave it blank, so they stand apart without
-/// color.
-const GUTTER: &str = "\u{258e}";
-/// Marks skipped lines between groups of context.
-const GAP: &str = "\u{22ee}";
-const ELLIPSIS: &str = "\u{2026}";
-const SEPARATOR: &str = " \u{00b7} ";
-/// Columns a tab takes.
-const TAB_WIDTH: usize = 4;
-/// Columns that when a file last changed takes beside its heading.
-const DATE_ROOM: usize = 29;
-/// Narrower terminals show headings without when files last changed.
-const DATED_WIDTH: usize = 72;
-/// Fewest columns a path or pattern is cut to.
+/// Fewest columns a pattern is cut to.
 const MIN_LABEL: usize = 12;
-/// Colors of ours, each with a basic color standing in for it, that patterns take turns with.
-const BASIC_PATTERNS: [u32; 5] = [GRADIENT[0], GRADIENT[2], GRADIENT[3], AMBER, GRADIENT[1]];
-/// Largest share of the width the path column of structured rows takes.
-const PATH_SHARE: usize = 2;
+/// Fewest columns of the number column, so that most files' lines start at the same one.
+const NUMBER_WIDTH: usize = 3;
+/// Runs down the rows of a line that matched, in the color of its first match.
+const BAR: &str = "\u{258e}";
+/// Fewest columns text is fitted to, however narrow the terminal.
+const MIN_TEXT: usize = 16;
+/// Rows that a text wraps to before it is cut.
+pub const MOST_ROWS: usize = 3;
+/// Columns of a line that is shown whole however many rows it takes, as most of a log are: what
+/// is left out of one could be what happened, or where.
+const WHOLE_LINE: usize = 640;
+/// Fewest columns shown of a longer line.
+const CUT_LINE: usize = WHOLE_LINE / 2;
+/// Most columns of a level of indentation that is made narrow.
+const NARROW_LEVEL: usize = 2;
+/// Most columns of a step in indentation that is not a level.
+const SMALL_STEP: usize = 3;
+/// Columns set aside for how many matches a cut line hides, and for only the number.
+const HIDDEN_ROOM: usize = 14;
+const HIDDEN_NUMBER_ROOM: usize = 5;
+/// Fewest columns of a cut line that says more than the number.
+const WORDY_ROOM: usize = 48;
+/// Columns that counts of `-c` are aligned to.
+const COUNT_WIDTH: usize = 7;
+/// Searches that take less say nothing about it.
+const LONG_SEARCH: Duration = Duration::from_secs(1);
 
 /// Totals of a search, shared by the threads that search files.
 #[derive(Debug, Default)]
@@ -90,26 +101,126 @@ impl Tally {
     }
 }
 
-/// A row of a file's output, in line order.
+/// A line of a file to write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Row<'a> {
-    /// Lines were skipped.
-    Gap,
-    /// A context line: one-based number and text.
-    Context(usize, &'a str),
-    /// A selected line: one-based number, text, and matches as offsets into the text.
-    Selected(usize, &'a str, &'a [Match]),
+pub struct Line<'a> {
+    /// Its one-based number.
+    pub number: usize,
+    /// Its text.
+    pub text: &'a str,
+    /// Matches as offsets into the text.
+    pub matches: &'a [Match],
+    /// The search selected it; others are context.
+    pub selected: bool,
+    /// How many of its matches start on a line before it.
+    pub carried: usize,
+    /// Where its first match starts, if not where `matches` say.
+    pub column: Option<usize>,
+    /// The offset in bytes to show, if any.
+    pub offset: Option<usize>,
+}
+
+impl<'a> Line<'a> {
+    /// A line of context.
+    pub fn context(number: usize, text: &'a str) -> Self {
+        Self {
+            number,
+            text,
+            matches: &[],
+            selected: false,
+            carried: 0,
+            column: None,
+            offset: None,
+        }
+    }
+
+    /// A line with `matches`, or one that inverting selects.
+    pub fn selected(number: usize, text: &'a str, matches: &'a [Match]) -> Self {
+        Self {
+            matches,
+            selected: true,
+            ..Self::context(number, text)
+        }
+    }
+
+    /// The one-based column of its first match.
+    fn first_column(&self) -> Option<usize> {
+        let starts = self.matches.iter().map(|found| found.start + 1);
+        self.column.or_else(|| starts.min())
+    }
+
+    /// The line with what `changed` has, if anything, in place of its text and matches. Its
+    /// column stays the one in the file.
+    fn with(self, changed: &'a Option<(String, Vec<Match>)>) -> Self {
+        match changed {
+            Some((text, matches)) => Self {
+                text,
+                matches,
+                column: self.first_column(),
+                ..self
+            },
+            None => self,
+        }
+    }
+}
+
+/// How much of a long line is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Limit {
+    /// A few rows.
+    #[default]
+    Rows,
+    /// At most this many columns.
+    Columns(usize),
+    /// All of it.
+    None,
+}
+
+impl Limit {
+    /// The room for a text on `rows` rows of `columns` each.
+    pub fn room(self, columns: usize, rows: usize) -> Room {
+        let (most, whole) = match self {
+            // Rows that break at spaces are not full.
+            Self::Rows => (columns * rows * 5 / 6, columns * rows),
+            Self::Columns(most) => (most.max(MIN_TEXT), most.max(MIN_TEXT)),
+            Self::None => (usize::MAX, usize::MAX),
+        };
+        Room {
+            columns,
+            most,
+            whole,
+        }
+    }
+}
+
+/// The place there is for a text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Room {
+    /// Columns of each row.
+    pub columns: usize,
+    /// Most columns of the text that are shown if it is cut.
+    pub most: usize,
+    /// Columns of a text that is shown whole, as cutting it would save little.
+    pub whole: usize,
 }
 
 /// The `--pretty` renderer.
 #[derive(Debug, Clone, Copy)]
 pub struct Pretty<'a> {
-    /// Color depth of stdout.
-    pub depth: Depth,
-    /// Terminal columns, if stdout is a terminal; longer lines are trimmed to fit.
+    /// The look of what is written.
+    pub theme: &'a Theme,
+    /// Where paths and line numbers link to.
+    pub links: &'a LinkFormat,
+    /// Terminal columns, if stdout is a terminal; longer lines wrap or are cut to fit.
     pub width: Option<usize>,
-    /// Number of patterns, which share the gradient between them.
-    pub patterns: usize,
+    /// How much of long lines is shown on a terminal.
+    pub limit: Limit,
+    /// Lines are shown without the whitespace that starts them.
+    pub trim: bool,
+    /// Several files may be searched, so that each says what was found in it.
+    pub several: bool,
+    /// Lines, or matches in structured documents, after which a file's search stops.
+    pub max_count: Option<usize>,
     /// Show line numbers.
     pub numbers: bool,
     /// Show columns after line numbers.
@@ -120,96 +231,185 @@ pub struct Pretty<'a> {
     pub values: Option<&'a Searcher>,
 }
 
-/// Display columns of `text` as rendered: tabs expanded, control characters as one symbol.
-pub fn columns(text: &str) -> usize {
-    text.chars().map(char_columns).sum()
-}
-
-fn char_columns(character: char) -> usize {
-    match character {
-        '\t' => TAB_WIDTH,
-        _ if character.is_control() => 1,
-        _ => character.width().unwrap_or(0),
+/// `count` in groups of three digits.
+pub fn grouped(count: usize) -> String {
+    let digits = count.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.char_indices() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
     }
-}
-
-/// The end of `text` that fits in `room` columns, after an ellipsis if some was cut.
-pub fn cut_start(text: &str, room: Option<usize>) -> Cow<'_, str> {
-    let Some(room) = room.filter(|&room| columns(text) > room) else {
-        return Cow::Borrowed(text);
-    };
-    let mut left = room.saturating_sub(1);
-    let kept = text.char_indices().rev().take_while(|&(_, character)| {
-        let fits = char_columns(character) <= left;
-        left = left.saturating_sub(char_columns(character));
-        fits
-    });
-    let from = kept.last().map_or(text.len(), |(index, _)| index);
-    Cow::Owned(format!("{ELLIPSIS}{}", &text[from..]))
-}
-
-/// The start of `text` that fits in `room` columns, before an ellipsis if some was cut.
-pub fn cut_end(text: &str, room: Option<usize>) -> Cow<'_, str> {
-    let Some(room) = room.filter(|&room| columns(text) > room) else {
-        return Cow::Borrowed(text);
-    };
-    let mut left = room.saturating_sub(1);
-    let end = text
-        .char_indices()
-        .find(|&(_, character)| {
-            let full = char_columns(character) > left;
-            left = left.saturating_sub(char_columns(character));
-            full
-        })
-        .map_or(text.len(), |(index, _)| index);
-    Cow::Owned(format!("{}{ELLIPSIS}", &text[..end]))
+    grouped
 }
 
 /// `count` with the noun for it.
 pub fn plural(count: usize, one: &str, many: &str) -> String {
-    format!("{count} {}", if count == 1 { one } else { many })
+    format!("{} {}", grouped(count), if count == 1 { one } else { many })
 }
 
 /// `bytes` in binary units, like `3.2 MB`.
-pub fn byte_size(bytes: u64) -> String {
+fn byte_size(bytes: u64) -> String {
     let mut size = String::new();
     append_byte_size(&mut size, bytes);
     size
 }
 
-fn elapsed(duration: Duration) -> String {
-    let millis = duration.as_secs_f64() * 1000.0;
-    if millis < 10.0 {
-        format!("{millis:.1} ms")
-    } else if millis < 1000.0 {
-        format!("{millis:.0} ms")
-    } else {
-        format!("{:.2} s", millis / 1000.0)
+/// What a search found and where, to be put in a sentence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Totals {
+    /// Matches of any pattern.
+    pub matches: usize,
+    /// Selected lines; none in structured documents.
+    pub lines: usize,
+    /// Files with matches.
+    pub matched_files: usize,
+    /// Files searched.
+    pub files: usize,
+    /// Files and directories that couldn't be searched.
+    pub errors: usize,
+    /// Lines were asked for, not matches.
+    pub counts_lines: bool,
+    /// Where each file's search stopped.
+    pub max_count: Option<usize>,
+}
+
+impl Totals {
+    /// The sentence as phrases, such as `81 matches`, `on 54 lines`, `in 3 of 12 files`.
+    pub fn phrases(&self) -> Vec<(Ink, String)> {
+        let mut phrases = Vec::with_capacity(5);
+        let lines = plural(self.lines, "line", "lines");
+        if self.matches > 0 && !(self.counts_lines && self.lines > 0) {
+            phrases.push((Ink::Strong, plural(self.matches, "match", "matches")));
+            if self.lines > 0 && self.lines != self.matches {
+                phrases.push((Ink::Quiet, format!("on {lines}")));
+            }
+        } else if self.lines > 0 {
+            phrases.push((Ink::Strong, lines));
+        } else if self.matched_files > 0 {
+            phrases.push((Ink::Strong, plural(self.matched_files, "file", "files")));
+        } else {
+            phrases.push((Ink::Strong, "No matches".to_owned()));
+        }
+        let found = self.matches > 0 || self.lines > 0;
+        if self.files > 1 {
+            let files = plural(self.files, "file", "files");
+            phrases.push((
+                Ink::Quiet,
+                match self.matched_files {
+                    2 if self.files == 2 => "in both files".to_owned(),
+                    matched if matched == self.files && matched > 0 => format!("in all {files}"),
+                    0 => format!("in {files}"),
+                    _ if !found => format!("of {}", grouped(self.files)),
+                    matched => format!("in {} of {files}", grouped(matched)),
+                },
+            ));
+        }
+        if let Some(most) = self.max_count.filter(|_| found) {
+            phrases.push((
+                Ink::Quiet,
+                format!("(-m stops each file at {})", grouped(most)),
+            ));
+        }
+        if self.errors > 0 {
+            let last = phrases.last_mut().map(|(_, phrase)| phrase);
+            last.into_iter().for_each(|phrase| phrase.push(','));
+            phrases.push((Ink::Alert, plural(self.errors, "error", "errors")));
+        }
+        phrases
     }
 }
 
-/// This machine's name, which file URLs carry so a terminal can tell a file on another
-/// machine, as over SSH, from a local one.
-static HOST: LazyLock<String> =
-    LazyLock::new(|| gethostname::gethostname().to_string_lossy().into_owned());
-
-/// `path` on `host` as a `file://` URL, percent-encoding all but unreserved bytes and
-/// separators.
-fn file_url(host: &str, path: &Path) -> Option<String> {
-    let absolute = std::path::absolute(path).ok()?;
-    let mut url = String::from("file://");
-    for &byte in host
-        .as_bytes()
-        .iter()
-        .chain(absolute.as_os_str().as_encoded_bytes())
-    {
-        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
-            url.push(char::from(byte));
+/// Writes `parts`, each its columns and its text, with `separator` between them, on as many
+/// lines of `width` columns as they need.
+pub fn flow(
+    out: &mut Vec<u8>,
+    width: Option<usize>,
+    parts: impl IntoIterator<Item = (usize, Vec<u8>)>,
+    separator: &str,
+) {
+    let mut used = 0;
+    for (index, (len, part)) in parts.into_iter().enumerate() {
+        let with_separator = used + separator.len() + len;
+        if index == 0 {
+            used = len;
+        } else if width.is_some_and(|width| with_separator > width) {
+            out.push(b'\n');
+            used = len;
         } else {
-            url.push_str(&format!("%{byte:02X}"));
+            out.extend_from_slice(separator.as_bytes());
+            used = with_separator;
         }
+        out.extend_from_slice(&part);
     }
-    Some(url)
+    out.push(b'\n');
+}
+
+/// Writes `phrases` as one sentence.
+pub fn sentence(
+    out: &mut Vec<u8>,
+    theme: &Theme,
+    width: Option<usize>,
+    phrases: Vec<(Ink, String)>,
+) {
+    let words = phrases.into_iter().map(|(ink, phrase)| {
+        let mut painted = Vec::new();
+        theme.paint(&mut painted, ink, &phrase);
+        (columns(&phrase), painted)
+    });
+    flow(out, width, words, " ");
+}
+
+/// Writes each of `patterns` as its matches are marked, with its count.
+pub fn legend(
+    out: &mut Vec<u8>,
+    theme: &Theme,
+    width: Option<usize>,
+    patterns: &[String],
+    count: impl Fn(usize) -> usize,
+) {
+    let entries = patterns.iter().enumerate().map(|(index, pattern)| {
+        let count = grouped(count(index));
+        let room = width.map_or(usize::MAX, |width| {
+            width.saturating_sub(2 + count.len()).max(MIN_LABEL)
+        });
+        // A pattern is whole even if it takes several rows, to be told from the others.
+        let pattern = glyphs(&[(Ink::Match(index), pattern)]);
+        let mut entry = Vec::new();
+        for (index, row) in rows(&pattern, room, room - HANG, by_word)
+            .into_iter()
+            .enumerate()
+        {
+            if index > 0 {
+                entry.push(b'\n');
+                entry.extend(iter::repeat_n(b' ', HANG));
+            }
+            draw(&mut entry, theme, &pattern[row]);
+        }
+        entry.extend_from_slice(b"  ");
+        let ink = if count == "0" { Ink::Quiet } else { Ink::Plain };
+        theme.paint(&mut entry, ink, &count);
+        (columns_of(&pattern) + 2 + count.len(), entry)
+    });
+    flow(out, width, entries, "    ");
+}
+
+/// `pattern` as a label: as it was typed, but with control characters as symbols, and in
+/// quotes if it would not show or its ends would not.
+pub fn shown_pattern(pattern: &str) -> Cow<'_, str> {
+    let hides_ends = pattern.is_empty() || pattern.trim() != pattern;
+    if !hides_ends && !pattern.chars().any(char::is_control) {
+        return Cow::Borrowed(pattern);
+    }
+    let shown: String = (pattern.chars())
+        .map(|character| picture(character).unwrap_or(character))
+        .collect();
+    Cow::Owned(if hides_ends {
+        format!("'{shown}'")
+    } else {
+        shown
+    })
 }
 
 /// Where the lines of a text start.
@@ -220,14 +420,14 @@ impl LineStarts {
     /// Finds the lines of `text`.
     pub fn new(text: &str) -> Self {
         let after_breaks = memchr_iter(b'\n', text.as_bytes()).map(|index| index + 1);
-        Self(std::iter::once(0).chain(after_breaks).collect())
+        Self(iter::once(0).chain(after_breaks).collect())
     }
 
     /// The number of each line of `text`, counted from 1, and its span without its line feed.
     pub fn spans<'t>(self, text: &'t str) -> impl Iterator<Item = (usize, Range<usize>)> + 't {
         let mut starts = self.0.into_iter().peekable();
         let mut number = 0;
-        std::iter::from_fn(move || {
+        iter::from_fn(move || {
             let start = starts.next()?;
             number += 1;
             let end = starts.peek().map_or(text.len(), |next| next - 1);
@@ -242,570 +442,716 @@ impl LineStarts {
     }
 }
 
-/// Collapses runs of whitespace, so a multi-line value fits on one row.
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+/// Columns that `bytes` take on a terminal, without their escapes.
+fn visible_columns(bytes: &[u8]) -> usize {
+    let text = String::from_utf8_lossy(bytes);
+    let mut visible = 0;
+    for (index, part) in text.split('\x1b').enumerate() {
+        // An escape is a link, which its end follows as an escape of its own, or a look.
+        let shown = match part.as_bytes().first() {
+            _ if index == 0 => part,
+            Some(b'\\') => &part[1..],
+            Some(b'[') => part.split_once('m').map_or("", |(_, shown)| shown),
+            _ => "",
+        };
+        visible += columns(shown);
+    }
+    visible
+}
+
+/// The parts of a text to mark, sorted and without overlaps. Where matches overlap, the
+/// shortest shows, so that one inside another doesn't hide.
+pub fn match_spans(matches: &[Match]) -> Vec<(Range<usize>, Ink)> {
+    let mut sorted: Vec<&Match> = matches
+        .iter()
+        .filter(|found| found.end > found.start)
+        .collect();
+    sorted.sort_unstable_by_key(|found| (found.start, Reverse(found.end), found.pattern_index));
+    let mut spans: Vec<(Range<usize>, Ink)> = Vec::with_capacity(sorted.len());
+    // Matches that reach past `at`, up to where the spans go.
+    let mut open: Vec<&Match> = Vec::new();
+    let mut at = 0;
+    let mut fill = |open: &mut Vec<&Match>, at: &mut usize, until: usize| {
+        while *at < until {
+            open.retain(|found| found.end > *at);
+            let shortest = open
+                .iter()
+                .min_by_key(|found| (found.end - found.start, found.pattern_index));
+            let Some(shortest) = shortest else {
+                *at = until;
+                break;
+            };
+            let end = shortest.end.min(until);
+            let ink = Ink::Match(shortest.pattern_index);
+            match spans
+                .last_mut()
+                .filter(|last| last.0.end == *at && last.1 == ink)
+            {
+                // The rest of a match around another, or one that touches the last.
+                Some(last) => last.0.end = end,
+                None => spans.push((*at..end, ink)),
+            }
+            *at = end;
+        }
+    };
+    for found in sorted {
+        fill(&mut open, &mut at, found.start);
+        open.push(found);
+    }
+    let end = open.iter().map(|found| found.end).max().unwrap_or(0);
+    fill(&mut open, &mut at, end);
+    spans
 }
 
 impl Pretty<'_> {
-    fn paint(&self, out: &mut Vec<u8>, ink: Ink, text: &str) {
-        style::paint(out, self.depth, ink, text.as_bytes());
+    /// Writes `text` in `ink`.
+    pub fn paint(&self, out: &mut Vec<u8>, ink: Ink, text: &str) {
+        self.theme.paint(out, ink, text);
     }
 
-    /// The color of pattern `index`: patterns spread evenly over the gradient.
-    pub fn pattern_color(&self, index: usize) -> u32 {
-        if self.patterns <= 1 {
-            GRADIENT[0]
-        } else if self.depth == Depth::EightBit {
-            // Colors between the stops round to few palette entries, so patterns take entries.
-            let last = PALETTE.len() - 1;
-            let step = if self.patterns <= PALETTE.len() {
-                index * last / (self.patterns - 1)
-            } else {
-                index % PALETTE.len()
-            };
-            PALETTE[step]
-        } else if self.depth == Depth::Basic {
-            BASIC_PATTERNS[index % BASIC_PATTERNS.len()]
-        } else {
-            gradient_at(index as f32 / (self.patterns - 1) as f32)
+    /// The links to the file at `path`, if the output can have any.
+    fn file_links(&self, path: &[u8]) -> Option<FileLinks> {
+        if !self.theme.links || path == STDIN_NAME {
+            return None;
         }
+        (self.links).to_file(Path::new(String::from_utf8_lossy(path).as_ref()))
     }
 
-    /// Writes `path` with a faint directory and a bold name, as a terminal hyperlink when
-    /// colors are on.
-    fn path(&self, out: &mut Vec<u8>, path: &[u8]) {
-        self.path_within(out, path, self.width);
+    /// The links to lines of the file at `path`, if the output can have any.
+    pub fn line_links(&self, path: &[u8]) -> Option<FileLinks> {
+        self.file_links(path).filter(FileLinks::tell_lines_apart)
     }
 
-    /// Writes `path` as [`Self::path`] does, without its start if it takes more than `room`
-    /// columns.
-    fn path_within(&self, out: &mut Vec<u8>, path: &[u8], room: Option<usize>) {
+    /// Writes `path` with a quiet directory and a strong name, as a link to `place`. It is
+    /// never cut: another file's might then look the same.
+    fn path(&self, out: &mut Vec<u8>, path: &[u8], (line, column): (usize, usize)) {
         let text = String::from_utf8_lossy(path);
-        let url = (self.depth != Depth::None && path != STDIN_NAME)
-            .then(|| file_url(&HOST, Path::new(text.as_ref())))
-            .flatten();
-        if let Some(url) = &url {
-            out.extend_from_slice(format!("\x1b]8;;{url}\x1b\\").as_bytes());
-        }
-        let shown = cut_start(&text, room);
-        let (directory, name) = shown.split_at(shown.rfind('/').map_or(0, |slash| slash + 1));
-        self.paint(out, FAINT, directory);
-        self.paint(out, BOLD, name);
-        if url.is_some() {
-            out.extend_from_slice(b"\x1b]8;;\x1b\\");
-        }
+        let links = self.file_links(path);
+        let url = links.map(|links| links.to_place(line, column));
+        linked(out, url.as_deref(), |out| {
+            let (directory, name) = text.split_at(text.rfind('/').map_or(0, |slash| slash + 1));
+            self.paint(out, Ink::Quiet, directory);
+            self.paint(out, Ink::Strong, name);
+        });
     }
 
-    /// Writes a file's heading: its path, then faint counts.
-    fn header(&self, out: &mut Vec<u8>, path: &[u8], counts: &[String]) {
+    /// Writes a file's heading: its path, which links to `place`, then what was found in it.
+    pub fn header(&self, out: &mut Vec<u8>, path: &[u8], place: (usize, usize), found: &str) {
         if !self.headings {
             return;
         }
-        let counts = format!("  {}", counts.join(SEPARATOR));
-        let dates = self.width.is_none_or(|width| width >= DATED_WIDTH);
-        let taken = columns(&counts) + if dates { DATE_ROOM } else { 0 };
-        let room = self
-            .width
-            .map(|width| width.saturating_sub(taken).max(MIN_LABEL));
-        self.path_within(out, path, room);
-        self.paint(out, FAINT, &counts);
+        self.path(out, path, place);
+        if !found.is_empty() {
+            self.paint(out, Ink::Quiet, &format!("  {found}"));
+        }
         out.push(b'\n');
     }
 
-    /// Writes when a file last changed, to end its heading.
-    pub fn last_change(&self, out: &mut Vec<u8>, change: LastChange) {
-        if self.width.is_some_and(|width| width < DATED_WIDTH) {
-            return;
+    /// Writes when a file last changed, to end its `heading` if there is room.
+    pub fn last_change(&self, out: &mut Vec<u8>, heading: &[u8], change: LastChange) {
+        let separator = if self.several { ", " } else { "  " };
+        // Output that is kept needs a time that stays true.
+        let change = change.describe_local(self.width.is_some());
+        let taken = visible_columns(heading) + separator.len() + change.len();
+        if self.width.is_none_or(|width| taken <= width) {
+            self.paint(out, Ink::Quiet, &format!("{separator}{change}"));
         }
-        self.paint(
-            out,
-            FAINT,
-            &format!("{SEPARATOR}{}", change.describe_local()),
-        );
+    }
+
+    /// What a heading says was found: nothing for a file searched alone, whose totals follow.
+    pub fn found_in_file(&self, lines: usize, matches: usize) -> String {
+        if !self.several {
+            return String::new();
+        }
+        let counted = if lines > 0 { lines } else { matches };
+        if self.max_count == Some(counted) {
+            return match (lines, counted) {
+                // Those that `-v` selects have no matches.
+                _ if matches == 0 => format!("first {}", plural(counted, "line", "lines")),
+                (0, 1) => "first match".to_owned(),
+                (0, _) => format!("first {} matches", grouped(counted)),
+                (_, 1) => "first matching line".to_owned(),
+                _ => format!("first {} matching lines", grouped(counted)),
+            };
+        }
+        let found = plural(matches, "match", "matches");
+        match (lines, matches) {
+            (_, 0) => plural(lines, "line", "lines"),
+            _ if lines == 0 || lines == matches => found,
+            _ => format!("{found} on {}", plural(lines, "line", "lines")),
+        }
     }
 
     /// Says that a file is binary from its NUL byte at `offset` on, under the lines shown
     /// before it, or else under a heading with `path`.
     pub fn binary(&self, out: &mut Vec<u8>, path: Option<&[u8]>, offset: usize) {
         match path {
-            Some(path) => self.header(out, path, &["binary file matches".to_owned()]),
+            Some(path) => self.header(out, path, (1, 1), "binary file matches"),
             None => {
-                let from = format!("{GAP} binary from byte {offset} on; -a searches it as text\n");
-                self.paint(out, FAINT, &from);
+                let offset = grouped(offset);
+                let from =
+                    format!("{ELLIPSIS} binary from byte {offset} on; -a searches it as text\n");
+                self.paint(out, Ink::Quiet, &from);
             }
         }
     }
 
-    /// What the number column shows for a match at `column` of line `number`, both counted
-    /// from 1.
-    fn place(&self, number: usize, column: Option<usize>) -> String {
-        match column.filter(|_| self.columns) {
-            _ if !self.numbers => String::new(),
-            Some(column) => format!("{number}:{column}"),
-            None => number.to_string(),
+    /// What the number column shows for `line`.
+    fn place(&self, line: &Line) -> String {
+        let column = line
+            .first_column()
+            .filter(|_| self.columns && line.selected);
+        let number = self.numbers.then_some(line.number);
+        let parts = [number, column, line.offset];
+        let parts = parts.into_iter().flatten().map(|part| part.to_string());
+        parts.collect::<Vec<_>>().join(":")
+    }
+
+    /// The width of a number column with `places`; without any, there is no column.
+    pub fn margin_width<'p>(places: impl Iterator<Item = &'p String>) -> usize {
+        match places.map(String::len).max().unwrap_or(0) {
+            0 => 0,
+            width => width.max(NUMBER_WIDTH),
         }
     }
 
-    /// Writes the number column, `width` wide, and the gutter that start a row, blank
-    /// without `gutter`.
-    fn margin(&self, out: &mut Vec<u8>, width: usize, place: &str, gutter: Option<Ink>) {
+    /// Writes the number column, `width` wide, and the `bar` in its ink that tells a line with
+    /// a match from context, with or without color.
+    pub fn margin(
+        &self,
+        out: &mut Vec<u8>,
+        width: usize,
+        place: &str,
+        bar: Option<Ink>,
+        url: Option<&str>,
+    ) {
+        out.extend(iter::repeat_n(b' ', width - place.len()));
+        linked(out, url.filter(|_| !place.is_empty()), |out| {
+            self.paint(out, Ink::Quiet, place);
+        });
         if width > 0 {
-            self.paint(out, FAINT, &format!("{place:>width$} "));
+            out.push(b' ');
         }
-        match gutter {
-            Some(ink) => self.paint(out, ink, GUTTER),
-            None => out.push(b' '),
-        }
+        self.paint(
+            out,
+            bar.unwrap_or(Ink::Plain),
+            if bar.is_some() { BAR } else { " " },
+        );
         out.push(b' ');
     }
 
-    /// Columns left for text after a margin of a `width`-digit number column.
-    fn room(&self, width: usize) -> Option<usize> {
-        self.width
-            .map(|columns| columns.saturating_sub(width + 3).max(8))
+    /// What starts the other rows of a line, under its margin.
+    pub fn lead(&self, width: usize, bar: Option<Ink>) -> Vec<u8> {
+        let mut lead = Vec::new();
+        self.margin(&mut lead, width, "", bar, None);
+        lead
     }
 
-    /// Writes `text` in `base` ink with `spans` (sorted byte ranges) in their own inks,
-    /// showing control characters as symbols. Text wider than `room` is trimmed to a window
-    /// that starts at the line's start when the matches allow, else covers as many matches
-    /// as fit; an ellipsis that hides a match takes its color.
-    fn text(
+    /// Columns that a margin with a number column `width` wide takes.
+    pub fn margin_columns(width: usize) -> usize {
+        if width > 0 { width + 3 } else { 2 }
+    }
+
+    /// The room for text that starts after `before` columns, of `rows` rows unless the user
+    /// set a limit. There is no limit where stdout is no terminal.
+    pub fn room(&self, before: usize, rows: usize) -> Option<Room> {
+        let columns = self.width?.saturating_sub(before).max(MIN_TEXT);
+        Some(self.limit.room(columns, rows))
+    }
+
+    /// The room for lines after a number column `width` wide.
+    fn line_room(&self, width: usize) -> Option<Room> {
+        let room = self.room(Self::margin_columns(width), MOST_ROWS)?;
+        Some(match self.limit {
+            Limit::Rows => Room {
+                most: room.most.max(CUT_LINE),
+                whole: room.whole.max(WHOLE_LINE),
+                ..room
+            },
+            Limit::Columns(_) | Limit::None => room,
+        })
+    }
+
+    /// Writes `text` in `base` ink with `matches` marked, showing control characters as
+    /// symbols. Text that is wider than its row wraps; of text wider than all of `room`,
+    /// [`excerpts`] are shown, then how many matches they leave out.
+    pub fn text(
         &self,
         out: &mut Vec<u8>,
         text: &str,
-        spans: &[(usize, usize, Ink)],
+        matches: &[Match],
         base: Ink,
-        room: Option<usize>,
+        (lead, room): (&[u8], Option<Room>),
     ) {
+        let glyphs = self.glyphs(text, matches, base, room);
+        let Some(room) = room else {
+            return draw(out, self.theme, &glyphs);
+        };
+        let indent = (glyphs.iter())
+            .take_while(|glyph| glyph.character == ' ')
+            .count();
+        let hang = if indent == glyphs.len() { 0 } else { indent }.min(room.columns / 3) + HANG;
+        let rows = rows(&glyphs, room.columns, room.columns - hang, prose);
+        for (index, row) in rows.into_iter().enumerate() {
+            if index > 0 {
+                out.push(b'\n');
+                out.extend_from_slice(lead);
+                out.extend(iter::repeat_n(b' ', hang));
+            }
+            draw(out, self.theme, &glyphs[row]);
+        }
+    }
+
+    /// The characters to draw for as much of `text` as `room` has columns for.
+    pub fn glyphs(
+        &self,
+        text: &str,
+        matches: &[Match],
+        base: Ink,
+        room: Option<Room>,
+    ) -> Vec<Glyph> {
         let characters: Vec<(usize, char)> = text.char_indices().collect();
-        // `offsets[i]` is the column where character `i` starts.
-        let offsets: Vec<usize> = std::iter::once(0)
-            .chain(characters.iter().scan(0, |column, &(_, character)| {
-                *column += char_columns(character);
-                Some(*column)
-            }))
-            .collect();
-        let width = |from: usize, to: usize| offsets[to] - offsets[from];
-        let index_of = |byte: usize| characters.partition_point(|&(start, _)| start < byte);
-        let (mut start, mut end) = (0, characters.len());
-        if let Some(room) = room.filter(|&room| width(0, characters.len()) > room) {
-            let first = spans.first().map_or(0, |span| index_of(span.0));
-            let last = spans
-                .iter()
-                .map(|span| index_of(span.1))
-                .max()
-                .unwrap_or(first);
-            let fits = |from: usize, to: usize| width(from, to) + 2 <= room;
-            if !fits(0, last) {
-                // Keep up to a third of the room before the first match, less if that pushes
-                // later matches out of view.
-                start = first;
-                while start > 0
-                    && width(start - 1, first) <= room / 3
-                    && fits(start - 1, last.max(first + 1))
-                {
-                    start -= 1;
-                }
-                if start == first {
-                    while start > 0 && width(start - 1, first) <= room / 3 && !fits(first, last) {
-                        start -= 1;
-                    }
-                }
+        let most = room.map_or(usize::MAX, |room| room.most);
+        let Excerpts { shown, hidden } = if room.is_none_or(|room| columns(text) <= room.whole) {
+            Excerpts {
+                shown: iter::once(0..characters.len()).collect(),
+                hidden: 0,
             }
-            let budget = room - usize::from(start > 0) - 1;
-            end = start;
-            while end < characters.len() && width(start, end + 1) <= budget {
-                end += 1;
-            }
-        }
-        let (from_byte, to_byte) = (
-            characters.get(start).map_or(text.len(), |&(byte, _)| byte),
-            characters.get(end).map_or(text.len(), |&(byte, _)| byte),
-        );
-        let hidden_ink = |hidden: Option<&(usize, usize, Ink)>| hidden.map_or(FAINT, |span| span.2);
-        if start > 0 {
-            let hidden = spans.iter().find(|span| span.0 < from_byte);
-            self.paint(out, hidden_ink(hidden), ELLIPSIS);
-        }
-        let mut next_span = spans.partition_point(|span| span.1 <= from_byte);
-        let mut run = String::with_capacity(to_byte - from_byte);
-        let mut run_ink = base;
-        for &(byte, character) in &characters[start..end] {
-            while spans.get(next_span).is_some_and(|span| span.1 <= byte) {
-                next_span += 1;
-            }
-            let picture = match u32::from(character) {
-                0x09 => None,
-                code @ 0..0x20 => char::from_u32(0x2400 + code),
-                0x7f => Some('\u{2421}'),
-                _ if character.is_control() => Some('\u{fffd}'),
-                _ => None,
+        } else {
+            let offsets: Vec<usize> = iter::once(0)
+                .chain(characters.iter().scan(0, |column, &(_, character)| {
+                    *column += char_columns(character);
+                    Some(*column)
+                }))
+                .collect();
+            let index_of = |byte: usize| characters.partition_point(|&(at, _)| at < byte);
+            let mut ranges: Vec<_> = (matches.iter())
+                .map(|found| {
+                    (
+                        index_of(found.start)..index_of(found.end),
+                        found.pattern_index,
+                    )
+                })
+                .collect();
+            ranges.sort_by_key(|(range, _)| (range.start, range.end));
+            let reserved = match ranges.len() {
+                0 | 1 => 0,
+                _ if most < WORDY_ROOM => HIDDEN_NUMBER_ROOM,
+                _ => HIDDEN_ROOM,
             };
-            let ink = match spans.get(next_span) {
-                _ if picture.is_some() => FAINT,
-                Some(span) if span.0 <= byte => span.2,
-                Some(_) | None => base,
+            let starts_word = |at: usize| {
+                let before = at.checked_sub(1).map(|before| characters[before].1);
+                before.is_none_or(|before| !before.is_alphanumeric())
             };
-            if ink != run_ink && !run.is_empty() {
-                self.paint(out, run_ink, &run);
-                run.clear();
+            excerpts(&offsets, starts_word, &ranges, most - reserved)
+        };
+        let quiet = |character| Glyph {
+            character,
+            ink: Ink::Quiet,
+        };
+        let spans = match_spans(matches);
+        let mut spans = spans.iter().peekable();
+        let mut glyphs = Vec::with_capacity(characters.len().min(most));
+        let mut written = 0;
+        for range in shown {
+            if range.start > written {
+                glyphs.extend(ELLIPSIS.chars().map(quiet));
             }
-            run_ink = ink;
-            match picture {
-                Some(picture) => run.push(picture),
-                None if character == '\t' => run.extend(std::iter::repeat_n(' ', TAB_WIDTH)),
-                None => run.push(character),
-            }
-        }
-        self.paint(out, run_ink, &run);
-        if end < characters.len() {
-            let hidden = spans.iter().find(|span| span.1 > to_byte);
-            self.paint(out, hidden_ink(hidden), ELLIPSIS);
-        }
-    }
-
-    /// The highlight spans of `matches`, sorted and without overlaps.
-    fn match_spans(&self, matches: &[Match]) -> Vec<(usize, usize, Ink)> {
-        let mut sorted = matches.to_vec();
-        sorted.sort_unstable_by_key(|span| (span.start, span.end));
-        let mut spans: Vec<(usize, usize, Ink)> = Vec::with_capacity(sorted.len());
-        for span in sorted {
-            match spans.last_mut() {
-                Some(last) if span.start < last.1 => last.1 = last.1.max(span.end),
-                Some(_) | None => spans.push((
-                    span.start,
-                    span.end,
-                    colored(self.pattern_color(span.pattern_index)).bold(),
-                )),
-            }
-        }
-        spans
-    }
-
-    /// Writes a file's selected lines, their context, and gaps under a heading.
-    pub fn lines(&self, out: &mut Vec<u8>, path: &[u8], rows: &[Row]) {
-        let (mut lines, mut matches) = (0, 0);
-        let mut places = Vec::with_capacity(rows.len());
-        for row in rows {
-            places.push(match row {
-                Row::Selected(number, _, found) => {
-                    lines += 1;
-                    matches += found.len();
-                    let column = found.iter().map(|span| span.start + 1).min();
-                    self.place(*number, column)
-                }
-                Row::Context(number, _) => self.place(*number, None),
-                Row::Gap => String::new(),
-            });
-        }
-        let mut counts = vec![plural(lines, "line", "lines")];
-        if matches > lines {
-            counts.push(plural(matches, "match", "matches"));
-        }
-        self.header(out, path, &counts);
-        let width = places.iter().map(String::len).max().unwrap_or(0);
-        let room = self.room(width);
-        for (row, place) in rows.iter().zip(&places) {
-            match *row {
-                Row::Gap => {
-                    self.paint(out, FAINT, &format!("{:>width$} {GAP}", ""));
-                    out.push(b'\n');
-                }
-                Row::Context(_, text) => {
-                    self.margin(out, width, place, None);
-                    self.text(out, text, &[], FAINT, room);
-                    out.push(b'\n');
-                }
-                Row::Selected(_, text, found) => {
-                    // Lines selected by `-v` or `NOT` alone have no match to take a color from.
-                    let gutter = found
-                        .iter()
-                        .min_by_key(|span| span.start)
-                        .map_or(PLAIN, |span| {
-                            colored(self.pattern_color(span.pattern_index))
-                        });
-                    self.margin(out, width, place, Some(gutter));
-                    self.text(out, text, &self.match_spans(found), PLAIN, room);
-                    out.push(b'\n');
-                }
-            }
-        }
-    }
-
-    /// Writes each match on its own row under a heading.
-    pub fn only_matches(&self, out: &mut Vec<u8>, path: &[u8], rows: &[(usize, &str, &[Match])]) {
-        let matches: usize = rows.iter().map(|row| row.2.len()).sum();
-        self.header(out, path, &[plural(matches, "match", "matches")]);
-        let place = |number, span: &Match| self.place(number, Some(span.start + 1));
-        let width = (rows.iter())
-            .flat_map(|&(number, _, found)| found.iter().map(move |span| place(number, span).len()))
-            .max()
-            .unwrap_or(0);
-        for &(number, text, found) in rows {
-            for (index, span) in found.iter().enumerate() {
-                let ink = colored(self.pattern_color(span.pattern_index));
-                // Without columns, matches after a line's first have nothing to add.
-                let place = if index == 0 || self.columns {
-                    place(number, span)
-                } else {
-                    String::new()
+            written = range.end;
+            for &(byte, character) in &characters[range] {
+                while spans.next_if(|(span, _)| span.end <= byte).is_some() {}
+                let marked = spans.peek().filter(|(span, _)| span.start <= byte);
+                let picture = picture(character).filter(|_| character != '\t');
+                let ink = match (marked, picture) {
+                    (Some((_, ink)), _) => *ink,
+                    (None, Some(_)) => Ink::Quiet,
+                    (None, None) => base,
                 };
-                self.margin(out, width, &place, Some(ink));
-                let piece = String::from_utf8_lossy(&text.as_bytes()[span.start..span.end]);
-                self.text(out, &piece, &[], ink.bold(), self.room(width));
+                let (character, times) = match character {
+                    '\t' => (' ', TAB_WIDTH),
+                    _ => (picture.unwrap_or(character), 1),
+                };
+                glyphs.extend(iter::repeat_n(Glyph { character, ink }, times));
+            }
+        }
+        if written < characters.len() {
+            glyphs.extend(ELLIPSIS.chars().map(quiet));
+        }
+        if hidden > 0 {
+            let hidden = if most < WORDY_ROOM {
+                format!(" +{}", grouped(hidden))
+            } else {
+                format!(" +{}", plural(hidden, "match", "matches"))
+            };
+            glyphs.extend(hidden.chars().map(quiet));
+        }
+        glyphs
+    }
+
+    /// Writes a file's selected lines and their context under a heading, with a row for each
+    /// gap between them.
+    pub fn lines(&self, out: &mut Vec<u8>, path: &[u8], lines: &[Line]) {
+        let unstyled: Vec<_> = (lines.iter())
+            .map(|line| unstyled(line.text, line.matches))
+            .collect();
+        let lines: Vec<Line> = (lines.iter().zip(&unstyled))
+            .map(|(line, unstyled)| line.with(unstyled))
+            .collect();
+        let selected = || lines.iter().filter(|line| line.selected);
+        let matches = selected()
+            .map(|line| line.matches.len() - line.carried)
+            .sum();
+        // With `-o`, a line has a row for each match.
+        let mut numbers: Vec<usize> = selected().map(|line| line.number).collect();
+        numbers.dedup();
+        let found = self.found_in_file(numbers.len(), matches);
+        let first = selected().next();
+        let first = first.map_or((1, 1), |line| {
+            (line.number, line.first_column().unwrap_or(1))
+        });
+        self.header(out, path, first, &found);
+
+        let links = self.line_links(path);
+        let mut places: Vec<String> = lines.iter().map(|line| self.place(line)).collect();
+        let width = Self::margin_width(places.iter());
+        for index in (1..places.len()).rev() {
+            if places[index] == places[index - 1] {
+                places[index].clear();
+            }
+        }
+        let row = self.line_room(width);
+        let indented = self.reindented(&lines, row.map(|row| row.columns));
+        let lines: Vec<Line> = (lines.iter().zip(&indented))
+            .map(|(line, indented)| line.with(indented))
+            .collect();
+        let mut next_place = places.iter();
+        let mut last: Option<usize> = None;
+        for hunk in lines.chunk_by(|one, other| one.number + 1 >= other.number) {
+            let skipped = last.map_or(0, |last| hunk[0].number.saturating_sub(last + 1));
+            // Without context, that lines lie between matches goes without saying.
+            if skipped > 0 && !hunk.iter().all(|line| line.selected) {
+                self.margin(out, width, "", None, None);
+                let skipped = plural(skipped, "line", "lines");
+                self.paint(out, Ink::Quiet, &format!("{ELLIPSIS} {skipped}"));
+                out.push(b'\n');
+            }
+            last = hunk.last().map(|line| line.number);
+            for line in hunk {
+                let column = line.first_column().unwrap_or(1);
+                let url = links
+                    .as_ref()
+                    .map(|links| links.to_place(line.number, column));
+                let place = next_place.next().map_or("", String::as_str);
+                let first = line.matches.iter().min_by_key(|found| found.start);
+                let bar = line.selected.then(|| {
+                    // Lines selected by `-v` or `NOT` alone have no match to take a color from.
+                    first.map_or(Ink::Quiet, |found| Ink::Bar(found.pattern_index))
+                });
+                self.margin(out, width, place, bar, url.as_deref());
+                let base = if line.selected {
+                    Ink::Plain
+                } else {
+                    Ink::Context
+                };
+                let lead = self.lead(width, bar);
+                let room = self.line_room(width);
+                self.text(out, line.text, line.matches, base, (&lead, room));
                 out.push(b'\n');
             }
         }
     }
 
-    /// Writes a jq path with faint punctuation and keys and indexes in `key` ink.
-    fn json_path(&self, out: &mut Vec<u8>, path: &str, key: Ink) {
-        let mut rest = path;
-        while !rest.is_empty() {
-            let split = rest
-                .char_indices()
-                .skip(1)
-                .find(|&(_, character)| matches!(character, '.' | '['))
-                .map_or(rest.len(), |(index, _)| index);
-            let (segment, tail) = rest.split_at(split);
-            if let Some(index) = segment.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                self.paint(out, FAINT, "[");
-                self.paint(out, key, index);
-                self.paint(out, FAINT, "]");
-            } else if let Some(name) = segment.strip_prefix('.') {
-                self.paint(out, FAINT, ".");
-                self.paint(out, key, name);
-            } else {
-                self.paint(out, FAINT, segment);
-            }
-            rest = tail;
-        }
-    }
-
-    /// The ink of a structured value: faint for null and containers, whose scalars print on
-    /// rows of their own, else plain, as color is kept for patterns.
-    fn value_ink(value: &str) -> Ink {
-        if matches!(value, "null" | "~") || value.starts_with(['{', '[']) {
-            FAINT
-        } else {
-            PLAIN
-        }
-    }
-
-    /// Writes a file's structured matches as aligned `path  value` rows under a heading.
-    pub fn structured(
-        &self,
-        out: &mut Vec<u8>,
-        path: &[u8],
-        text: &str,
-        found: &[StructuredMatch],
-    ) {
-        self.header(out, path, &[plural(found.len(), "match", "matches")]);
-        let lines = LineStarts::new(text);
-        let place = |item: &StructuredMatch| {
-            let (line, column) = lines.place(item.start);
-            self.place(line, Some(column))
+    /// The lines whose indentation has to change for rows of `row` columns, with their matches.
+    /// Lines keep it relative to all others under the heading: if some don't fit, all lose what
+    /// they share, and if what is left takes over a third of a row, each level becomes narrow.
+    fn reindented(&self, lines: &[Line], row: Option<usize>) -> Vec<Option<(String, Vec<Match>)>> {
+        let mut levels: Vec<usize> = (lines.iter())
+            .filter_map(|line| indent_of(line.text).map(|(_, columns)| columns))
+            .collect();
+        levels.sort_unstable();
+        levels.dedup();
+        let row = row.filter(|&row| lines.iter().any(|line| columns(line.text) > row));
+        let shared = levels.first().copied().unwrap_or(0);
+        let deepest = levels.last().map_or(0, |last| last - shared);
+        let narrow = (row.map(|row| row / 3))
+            .filter(|&most| deepest > most)
+            .map(|most| narrowed(&levels, most));
+        let new_indent = |indent: usize| match (self.trim, row, &narrow) {
+            (true, ..) => 0,
+            (_, None, _) => indent,
+            (_, _, None) => indent - shared,
+            (_, _, Some(narrow)) => narrow[levels.partition_point(|&level| level < indent)],
         };
-        let width = found.iter().map(|item| place(item).len()).max();
-        let width = width.unwrap_or(0);
-        let path_cap = self
-            .width
-            .map_or(usize::MAX, |columns| columns / PATH_SHARE);
-        let path_width = found
-            .iter()
-            .map(|item| columns(&item.path))
-            .filter(|&path_columns| path_columns <= path_cap)
-            .max()
-            .unwrap_or(0);
-        let mut rows: Vec<&StructuredMatch> = found.iter().collect();
-        rows.sort_by_key(|item| (item.start, item.pattern_index));
-        for item in rows {
-            let (path_matched, value_matched) = match item.match_kind {
-                StructuredMatchKind::Path => (true, false),
-                StructuredMatchKind::Value => (false, true),
-                StructuredMatchKind::PathValue | StructuredMatchKind::Predicate => (true, true),
-            };
-            let ink = colored(self.pattern_color(item.pattern_index));
-            self.margin(out, width, &place(item), Some(ink));
-            self.json_path(
-                out,
-                &item.path,
-                if path_matched { ink.bold() } else { PLAIN },
-            );
-            let used = columns(&item.path);
-            let pad = path_width.saturating_sub(used) + 2;
-            out.extend(std::iter::repeat_n(b' ', pad));
-            let value = one_line(item.node_text);
-            let base = Self::value_ink(&value);
-            let spans = match (item.match_kind, self.values) {
-                (StructuredMatchKind::Value, Some(values)) => {
-                    let mut found = values.find(&value);
-                    found.retain(|span| span.pattern_index == item.pattern_index);
-                    self.match_spans(&found)
+        let reindented = lines.iter().map(|line| {
+            let (len, indent) = indent_of(line.text)?;
+            let new = new_indent(indent);
+            let moved = |at: usize| {
+                if at < len {
+                    at.min(new)
+                } else {
+                    at - len + new
                 }
-                _ => Vec::new(),
             };
-            // Predicates and `path=value` patterns select the whole value.
-            let base = if value_matched && spans.is_empty() {
-                base.bold()
-            } else {
-                base
-            };
-            let room = self
-                .room(width)
-                .map(|room| room.saturating_sub(used + pad).max(8));
-            self.text(out, &value, &spans, base, room);
+            (new != indent).then(|| {
+                let matches = line.matches.iter().map(|found| Match {
+                    start: moved(found.start),
+                    end: moved(found.end),
+                    pattern_index: found.pattern_index,
+                });
+                let text = format!("{}{}", " ".repeat(new), &line.text[len..]);
+                (text, matches.collect())
+            })
+        });
+        reindented.collect()
+    }
+
+    /// Writes each match on its own row under a heading.
+    pub fn only_matches(&self, out: &mut Vec<u8>, path: &[u8], lines: &[Line]) {
+        let mut pieces = Vec::with_capacity(lines.len());
+        for line in lines {
+            for (index, found) in line.matches.iter().enumerate() {
+                let piece = Line {
+                    column: Some(line.column.unwrap_or(found.start + 1)),
+                    ..*line
+                };
+                // Without columns, matches after a line's first have nothing to add.
+                let place = if index == 0 || self.columns {
+                    self.place(&piece)
+                } else {
+                    String::new()
+                };
+                pieces.push((piece, *found, place));
+            }
+        }
+        let first = pieces.first().map_or((1, 1), |(piece, ..)| {
+            (piece.number, piece.column.unwrap_or(1))
+        });
+        let lines = lines.iter().filter(|line| !line.matches.is_empty()).count();
+        self.header(out, path, first, &self.found_in_file(lines, pieces.len()));
+        let links = self.line_links(path);
+        let width = Self::margin_width(pieces.iter().map(|(.., place)| place));
+        for (piece, found, place) in &pieces {
+            let column = piece.column.unwrap_or(1);
+            let url = links
+                .as_ref()
+                .map(|links| links.to_place(piece.number, column));
+            let bar = Some(Ink::Bar(found.pattern_index));
+            self.margin(out, width, place, bar, url.as_deref());
+            let text = String::from_utf8_lossy(&piece.text.as_bytes()[found.start..found.end]);
+            let whole = vec![Match {
+                start: 0,
+                end: text.len(),
+                pattern_index: found.pattern_index,
+            }];
+            let (text, whole) =
+                unstyled(&text, &whole).unwrap_or_else(|| (text.into_owned(), whole));
+            let room = self.line_room(width);
+            let lead = self.lead(width, bar);
+            self.text(out, &text, &whole, Ink::Plain, (&lead, room));
             out.push(b'\n');
         }
     }
 
-    /// Writes a file's count of selected lines, or of matches when `matches` is set, beside
-    /// its path.
-    pub fn count(&self, out: &mut Vec<u8>, path: &[u8], count: usize, matches: bool) {
-        let counted = if matches {
-            plural(count, "match", "matches")
-        } else {
-            plural(count, "line", "lines")
-        };
-        if self.headings {
-            let taken = columns(&counted) + 2;
-            let room = (self.width).map(|width| width.saturating_sub(taken).max(MIN_LABEL));
-            self.path_within(out, path, room);
-            out.extend_from_slice(b"  ");
+    /// Writes a file's count before its path, where counts align.
+    pub fn count(&self, out: &mut Vec<u8>, path: &[u8], count: usize) {
+        let count = grouped(count);
+        if !self.headings {
+            self.paint(out, Ink::Strong, &count);
+            out.push(b'\n');
+            return;
         }
-        self.figure(out, &counted);
-        out.push(b'\n');
+        self.paint(out, Ink::Plain, &format!("{count:>COUNT_WIDTH$}  "));
+        self.file(out, path);
     }
 
     /// Writes a matching file's path.
     pub fn file(&self, out: &mut Vec<u8>, path: &[u8]) {
-        self.path(out, path);
+        self.path(out, path, (1, 1));
         out.push(b'\n');
     }
 
-    /// Writes `text`, a number then its words, with the number bold and the words faint.
-    fn figure(&self, out: &mut Vec<u8>, text: &str) {
-        let (number, words) = text.split_once(' ').unwrap_or((text, ""));
-        self.paint(out, BOLD, number);
-        self.paint(out, FAINT, &format!(" {words}"));
-    }
-
-    /// Writes the closing summary: totals, then each pattern's matches in its color when
+    /// Writes the closing summary: totals in a sentence, then each pattern's matches when
     /// there are several and any matched.
+    ///
+    /// # Arguments
+    ///
+    /// * `out` - Receives the summary
+    /// * `tally` - What was found
+    /// * `patterns` - The patterns as they are shown
+    /// * `took` - How long the search took
+    /// * `(mode, structured)` - What was printed, and whether files were structured documents
     pub fn summary(
         &self,
         out: &mut Vec<u8>,
         tally: &Tally,
         patterns: &[String],
         took: Duration,
-        structured: bool,
+        (mode, structured): (Mode, bool),
     ) {
         let load = |count: &AtomicUsize| count.load(Ordering::Relaxed);
-        let files = load(&tally.files);
-        let matched = load(&tally.matched_files);
-        let (lines, matches) = (load(&tally.lines), load(&tally.matches));
-        let errors = load(&tally.errors);
-        let (one, many) = if structured {
-            ("document", "documents")
-        } else {
-            ("file", "files")
+        let totals = Totals {
+            matches: load(&tally.matches),
+            lines: if structured { 0 } else { load(&tally.lines) },
+            matched_files: load(&tally.matched_files),
+            files: load(&tally.files),
+            errors: load(&tally.errors),
+            counts_lines: mode == Mode::Count,
+            max_count: self.max_count,
         };
-        let figure = |text: &str| {
-            let mut painted = Vec::new();
-            self.figure(&mut painted, text);
-            (columns(text), painted)
-        };
-        let painted = |ink: Ink, text: &str| {
-            let mut painted = Vec::new();
-            self.paint(&mut painted, ink, text);
-            (columns(text), painted)
-        };
-        let mut totals = Vec::with_capacity(5);
-        if matches > 0 {
-            totals.push(figure(&plural(matches, "match", "matches")));
-        }
-        if !structured && lines > 0 && lines != matches {
-            totals.push(figure(&plural(lines, "line", "lines")));
-        }
-        if totals.is_empty() {
-            totals.push(painted(colored(AMBER).bold(), "no matches"));
-        }
-        // Errors go before the file total, which is short of the files that failed.
-        if errors > 0 {
-            totals.push(painted(
-                colored(RED).bold(),
-                &plural(errors, "error", "errors"),
+        let mut phrases = totals.phrases();
+        if took >= LONG_SEARCH {
+            let size = byte_size(tally.bytes.load(Ordering::Relaxed));
+            phrases.push((
+                Ink::Quiet,
+                format!("({size} in {:.1} s)", took.as_secs_f64()),
             ));
         }
-        totals.push(figure(&format!(
-            "{matched} of {}",
-            plural(files, one, many)
-        )));
-        let (size, time) = (
-            byte_size(tally.bytes.load(Ordering::Relaxed)),
-            elapsed(took),
-        );
-        let mut cost = Vec::new();
-        self.figure(&mut cost, &size);
-        self.paint(&mut cost, FAINT, " in ");
-        self.figure(&mut cost, &time);
-        totals.push((columns(&size) + columns(&time) + 4, cost));
-        self.flow(out, totals, SEPARATOR);
-        // A legend of zeros, as after `-v`, says nothing that "no matches" does not.
-        if patterns.len() > 1 && matches > 0 {
-            let legend = patterns.iter().enumerate().map(|(index, pattern)| {
-                let color = colored(self.pattern_color(index));
-                let count = tally.per_pattern.get(index).map_or(0, load);
-                let count = format!(" {count}");
-                let room =
-                    (self.width).map(|width| width.saturating_sub(2 + count.len()).max(MIN_LABEL));
-                let pattern = cut_end(pattern, room);
-                let mut item = Vec::new();
-                self.paint(&mut item, color, GUTTER);
-                item.push(b' ');
-                self.paint(&mut item, color.bold(), &pattern);
-                self.paint(&mut item, FAINT, &count);
-                (2 + columns(&pattern) + count.len(), item)
+        sentence(out, self.theme, self.width, phrases);
+        // A legend of zeros, as after `-v`, says nothing that "No matches" does not.
+        if patterns.len() > 1 && totals.matches > 0 {
+            legend(out, self.theme, self.width, patterns, |index| {
+                tally.per_pattern.get(index).map_or(0, load)
             });
-            self.flow(out, legend.collect(), "   ");
         }
     }
+}
 
-    /// Writes `parts`, each its columns and its text, with `separator` between them, on as
-    /// many lines as they need.
-    fn flow(&self, out: &mut Vec<u8>, parts: Vec<(usize, Vec<u8>)>, separator: &str) {
-        let mut used = 0;
-        for (index, (len, part)) in parts.into_iter().enumerate() {
-            let with_separator = used + columns(separator) + len;
-            if index == 0 {
-                used = len;
-            } else if self.width.is_some_and(|width| with_separator > width) {
-                out.push(b'\n');
-                used = len;
-            } else {
-                self.paint(out, FAINT, separator);
-                used = with_separator;
-            }
-            out.extend_from_slice(&part);
+/// The length of the escape that `text` starts with, if it is one that shows nothing: of a
+/// color, a link, a title, a character set, or the cursor.
+fn escape_len(text: &str) -> Option<usize> {
+    let rest = text.strip_prefix('\x1b')?;
+    let len = match rest.as_bytes().first()? {
+        b']' => {
+            let (end, terminator) = rest.match_indices(['\x07', '\x1b']).next()?;
+            let is_whole = terminator == "\x07" || rest[end..].starts_with("\x1b\\");
+            is_whole.then_some(end + if terminator == "\x07" { 1 } else { 2 })?
         }
-        out.push(b'\n');
+        b'[' => {
+            let end = rest[1..].find(|byte: char| !matches!(byte, ' '..='?'))? + 1;
+            matches!(rest.as_bytes()[end], b'@'..=b'~').then_some(end + 1)?
+        }
+        b'(' | b')' => rest
+            .as_bytes()
+            .get(1)?
+            .is_ascii_alphanumeric()
+            .then_some(2)?,
+        _ => return None,
+    };
+    Some(1 + len)
+}
+
+/// `text` without the escapes that show nothing, as in the logs of many programs, and `matches`
+/// in what is left.
+///
+/// # Returns
+///
+/// `None` if it has none or a match is in one, which then has to show.
+fn unstyled(text: &str, matches: &[Match]) -> Option<(String, Vec<Match>)> {
+    let mut plain = String::new();
+    // Where each piece of text starts in `text`, and in `plain`.
+    let mut pieces = Vec::new();
+    let mut copied = 0;
+    for escape in memchr_iter(b'\x1b', text.as_bytes()) {
+        let Some(len) = escape_len(&text[escape..]).filter(|_| escape >= copied) else {
+            continue;
+        };
+        pieces.push((copied, plain.len()));
+        plain.push_str(&text[copied..escape]);
+        copied = escape + len;
     }
+    if copied == 0 {
+        return None;
+    }
+    pieces.push((copied, plain.len()));
+    plain.push_str(&text[copied..]);
+    let moved = |at: usize| {
+        let next = pieces.partition_point(|&(start, _)| start <= at);
+        let (start, plain_start) = pieces[next.saturating_sub(1)];
+        let end = pieces.get(next).map_or(plain.len(), |&(_, end)| end);
+        (plain_start + at.saturating_sub(start)).min(end)
+    };
+    let moved: Vec<Match> = (matches.iter())
+        .map(|found| Match {
+            start: moved(found.start),
+            end: moved(found.end),
+            pattern_index: found.pattern_index,
+        })
+        .collect();
+    let hidden = (matches.iter().zip(&moved))
+        .any(|(found, moved)| found.start < found.end && moved.start == moved.end);
+    (!hidden).then_some((plain, moved))
+}
+
+/// Where each of the `levels` of indentation goes so that the deepest takes `most` columns, if
+/// they fit. Steps too small for a level, as of comments and aligned text, stay as they are.
+fn narrowed(levels: &[usize], most: usize) -> Vec<usize> {
+    let moved = |level_width: usize, kept: usize| -> Vec<usize> {
+        let steps = levels.windows(2).map(|pair| pair[1] - pair[0]);
+        let steps = steps.map(|step| if step > kept { level_width } else { step });
+        let places = steps.scan(0, |place, step| {
+            *place += step;
+            Some(*place)
+        });
+        iter::once(0).chain(places).collect()
+    };
+    let ways = [(NARROW_LEVEL, SMALL_STEP), (1, SMALL_STEP), (1, 0)];
+    let ways = ways.map(|(level_width, kept)| moved(level_width, kept));
+    let fits = |places: &Vec<usize>| places.last().is_none_or(|&last| last <= most);
+    let [.., narrowest] = &ways;
+    (ways.iter().find(|places| fits(places)))
+        .unwrap_or(narrowest)
+        .clone()
+}
+
+/// The whitespace that starts `text`, in bytes and columns, unless there is nothing else.
+fn indent_of(text: &str) -> Option<(usize, usize)> {
+    let len = text.len() - text.trim_start().len();
+    (len < text.len()).then(|| (len, columns(&text[..len])))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use super::*;
 
-    const UNCOLORED: Pretty<'static> = Pretty {
-        depth: Depth::None,
-        width: None,
-        patterns: 2,
-        numbers: true,
-        columns: false,
-        headings: true,
-        values: None,
-    };
+    static PLAIN: LazyLock<Theme> = LazyLock::new(Theme::default);
+    static MARKED: LazyLock<Theme> = LazyLock::new(Theme::marked);
+    static LINKS: LazyLock<LinkFormat> = LazyLock::new(LinkFormat::default);
+
+    fn uncolored() -> Pretty<'static> {
+        Pretty {
+            theme: &PLAIN,
+            links: &LINKS,
+            width: None,
+            limit: Limit::Rows,
+            trim: false,
+            several: true,
+            max_count: None,
+            numbers: true,
+            columns: false,
+            headings: true,
+            values: None,
+        }
+    }
+
+    /// What `text` shows on one row of `columns`, with each span as `<0:match>`.
+    fn cut(text: &str, spans: &[(usize, usize)], columns: usize) -> String {
+        let matches: Vec<Match> = (spans.iter())
+            .map(|&(start, end)| span(start, end, 0))
+            .collect();
+        let pretty = Pretty {
+            theme: &MARKED,
+            ..uncolored()
+        };
+        let room = Room {
+            columns,
+            most: columns,
+            whole: columns,
+        };
+        render(|out| pretty.text(out, text, &matches, Ink::Plain, (b"", Some(room))))
+            .replace("\x1b[0m", ">")
+    }
 
     fn span(start: usize, end: usize, pattern_index: usize) -> Match {
         Match {
@@ -826,17 +1172,17 @@ mod tests {
         let first = [span(2, 5, 0)];
         let second = [span(0, 3, 1)];
         let rows = [
-            Row::Context(1, "a"),
-            Row::Selected(2, "b hit", &first),
-            Row::Gap,
-            Row::Selected(10, "hit\tx", &second),
+            Line::context(1, "a"),
+            Line::selected(2, "b hit", &first),
+            Line::selected(10, "hit\tx", &second),
+            Line::context(11, "b"),
         ];
 
-        let output = render(|out| UNCOLORED.lines(out, b"f.txt", &rows));
+        let output = render(|out| uncolored().lines(out, b"f.txt", &rows));
 
         assert_eq!(
             output,
-            "f.txt  2 lines\n 1   a\n 2 \u{258e} b hit\n   \u{22ee}\n10 \u{258e} hit    x\n"
+            "f.txt  2 matches\n  1   a\n  2 \u{258e} b hit\n      \u{2026} 7 lines\n 10 \u{258e} hit    x\n 11   b\n"
         );
     }
 
@@ -844,23 +1190,30 @@ mod tests {
     fn only_matches_number_each_line_once() {
         let found = [span(0, 3, 0), span(4, 7, 1)];
 
-        let output = render(|out| UNCOLORED.only_matches(out, b"f", &[(3, "hit hit", &found)]));
+        let line = Line::selected(3, "hit hit", &found);
+        let output = render(|out| uncolored().only_matches(out, b"f", &[line]));
 
-        assert_eq!(output, "f  2 matches\n3 \u{258e} hit\n  \u{258e} hit\n");
+        assert_eq!(
+            output,
+            "f  2 matches on 1 line\n  3 \u{258e} hit\n    \u{258e} hit\n"
+        );
     }
 
     #[test]
     fn rows_show_only_the_parts_asked_for() {
         let found = [span(2, 5, 0), span(6, 9, 1)];
-        let rows = [Row::Context(9, "a"), Row::Selected(10, "b hit hit", &found)];
+        let rows = [
+            Line::context(9, "a"),
+            Line::selected(10, "b hit hit", &found),
+        ];
         let bare = Pretty {
             numbers: false,
             headings: false,
-            ..UNCOLORED
+            ..uncolored()
         };
         let columns = Pretty {
             columns: true,
-            ..UNCOLORED
+            ..uncolored()
         };
 
         assert_eq!(
@@ -869,19 +1222,19 @@ mod tests {
         );
         assert_eq!(
             render(|out| columns.lines(out, b"f", &rows)),
-            "f  1 line \u{b7} 2 matches\n   9   a\n10:3 \u{258e} b hit hit\n"
+            "f  2 matches on 1 line\n   9   a\n10:3 \u{258e} b hit hit\n"
         );
         assert_eq!(
-            render(|out| columns.only_matches(out, b"f", &[(10, "b hit hit", &found)])),
-            "f  2 matches\n10:3 \u{258e} hit\n10:7 \u{258e} hit\n"
+            render(|out| columns.only_matches(out, b"f", &rows[1..])),
+            "f  2 matches on 1 line\n10:3 \u{258e} hit\n10:7 \u{258e} hit\n"
         );
     }
 
     #[test]
-    fn narrow_terminals_get_cut_paths_and_wrapped_totals() {
+    fn narrow_terminals_get_whole_paths_and_wrapped_totals() {
         let narrow = Pretty {
             width: Some(32),
-            ..UNCOLORED
+            ..uncolored()
         };
         let tally = Tally::new(2);
         tally.searched(10);
@@ -891,19 +1244,20 @@ mod tests {
             "y".to_owned(),
         ];
 
+        let took = Duration::from_micros(1500);
         let heading = render(|out| {
             narrow.lines(
                 out,
-                b"some/long/path/to/file.rs",
-                &[Row::Selected(1, "x", &[])],
+                b"some/long/path/to/another/file.rs",
+                &[Line::selected(1, "x", &[])],
             );
         });
         let summary = render(|out| {
-            narrow.summary(out, &tally, &patterns, Duration::from_micros(1500), false);
+            narrow.summary(out, &tally, &patterns, took, (Mode::Lines, false));
         });
 
         assert!(
-            heading.starts_with("\u{2026}me/long/path/to/file.rs  1 line\n"),
+            heading.starts_with("some/long/path/to/another/file.rs  1 line\n"),
             "{heading}"
         );
         for line in summary.lines() {
@@ -913,61 +1267,130 @@ mod tests {
     }
 
     #[test]
-    fn few_colors_still_tell_patterns_apart() {
-        let pretty = Pretty {
-            depth: Depth::EightBit,
-            patterns: 8,
-            ..UNCOLORED
-        };
+    fn long_text_shows_its_start_and_says_what_it_hides() {
+        let filler = "a".repeat(40);
+        let text = format!("start {}", format!("{filler} hit ").repeat(20));
+        let spans: Vec<_> = (text.match_indices("hit"))
+            .map(|(start, hit)| (start, start + hit.len()))
+            .collect();
 
-        let mut colors: Vec<u32> = (0..8).map(|index| pretty.pattern_color(index)).collect();
-        colors.dedup();
-
-        assert_eq!(colors.len(), 8);
+        assert_eq!(cut(&text, &spans, 1000).replace("<0:hit>", "hit"), text);
+        for room in [50, 60, 70] {
+            let some = cut(&text, &spans, room);
+            let shown = some.matches("<0:hit>").count();
+            assert!(some.starts_with("start"), "{some}");
+            assert!(
+                some.ends_with(&format!(" +{} matches", 20 - shown)),
+                "{some}"
+            );
+        }
     }
 
     #[test]
-    fn long_text_is_trimmed_around_its_match() {
-        let text = format!("{} hit {}", "a".repeat(30), "b".repeat(16));
-        let spans = [(31, 34, BOLD)];
+    fn cut_text_never_exceeds_its_room() {
+        let text =
+            "\u{65e5}\u{672c} a hit \u{65e5}\u{672c}\u{8a9e} and hit\tthen a long hit at the end";
+        let spans: Vec<_> = (text.match_indices("hit"))
+            .map(|(start, hit)| (start, start + hit.len()))
+            .collect();
 
-        let output = render(|out| UNCOLORED.text(out, &text, &spans, PLAIN, Some(12)));
+        for spans in [&spans[..], &[(0, text.len())], &[]] {
+            for room in 16..70 {
+                let shown = cut(text, spans, room).replace("<0:", "").replace('>', "");
+                assert!(!shown.contains('\n'), "{room}: {shown:?}");
+                assert!(columns(&shown) <= room, "{room}: {shown:?}");
+            }
+        }
+    }
 
-        assert_eq!(output, "\u{2026}aaa hit bb\u{2026}");
+    #[test]
+    fn long_lines_wrap_under_their_text() {
+        let pretty = Pretty {
+            width: Some(25),
+            ..uncolored()
+        };
+        let lines = [
+            Line::selected(1, "        let value = one.two(three);", &[]),
+            Line::context(2, "        a context line that is cut"),
+        ];
+
+        assert_eq!(
+            render(|out| pretty.lines(out, b"f", &lines)),
+            "f  1 line\n  1 \u{258e} let value = one.\n    \u{258e}   two(three);\n  2   a context line \n        that is cut\n"
+        );
+    }
+
+    #[test]
+    fn deep_indentation_narrows_by_level() {
+        let pretty = Pretty {
+            width: Some(29),
+            ..uncolored()
+        };
+        let lines = [
+            Line::selected(1, "    fn a() {", &[]),
+            Line::selected(2, "\t\t\t\t\tcall(first, second, third);", &[]),
+            Line::selected(3, "            }", &[]),
+        ];
+
+        assert_eq!(
+            render(|out| pretty.lines(out, b"f", &lines)),
+            "f  3 lines\n  1 \u{258e} fn a() {\n  2 \u{258e}     call(first, second,\n    \u{258e}        third);\n  3 \u{258e}   }\n"
+        );
+    }
+
+    #[test]
+    fn escapes_that_show_nothing_are_left_out() {
+        let text = "\x1b[1;31mERROR\x1b[0m \x1b[36mapi\x1b[0m down\x1b[2J";
+        let found = [span(7, 12, 0), span(22, 25, 1)];
+
+        let (plain, moved) = unstyled(text, &found).expect("the text has escapes");
+
+        assert_eq!(plain, "ERROR api down");
+        assert_eq!(moved, [span(0, 5, 0), span(6, 9, 1)]);
+        assert_eq!(unstyled(text, &[span(2, 6, 0)]), None);
+        assert_eq!(unstyled("plain", &[]), None);
+        let linked = "see \x1b]8;;https://x.y\x1b\\docs\x1b]8;;\x07";
+        let (plain, _) = unstyled(linked, &[]).expect("the text has links");
+        assert_eq!(plain, "see docs");
+        let (plain, _) = unstyled("\x1b]0;ci\x07\x1b(Bok\x1bc", &[]).expect("the text has a title");
+        assert_eq!(plain, "ok\x1bc");
+    }
+
+    #[test]
+    fn matches_inside_others_show() {
+        let matches = [
+            span(0, 14, 1),
+            span(0, 5, 0),
+            span(6, 14, 2),
+            span(20, 22, 0),
+        ];
+
+        assert_eq!(
+            match_spans(&matches),
+            [
+                (0..5, Ink::Match(0)),
+                (5..6, Ink::Match(1)),
+                (6..14, Ink::Match(2)),
+                (20..22, Ink::Match(0)),
+            ]
+        );
+        assert_eq!(match_spans(&[span(3, 3, 0)]), []);
+    }
+
+    #[test]
+    fn links_take_no_columns() {
+        let linked = b"\x1b]8;;file:///d/f\x1b\\\x1b[2md/\x1b[0mf\x1b]8;;\x1b\\  1 line";
+
+        assert_eq!(visible_columns(linked), "d/f  1 line".len());
     }
 
     #[test]
     fn control_characters_show_as_pictures() {
-        let output = render(|out| UNCOLORED.text(out, "a\u{1}b\u{7f}\u{85}", &[], PLAIN, None));
+        let output = render(|out| {
+            uncolored().text(out, "a\u{1}b\u{7f}\u{85}", &[], Ink::Plain, (b"", None))
+        });
 
         assert_eq!(output, "a\u{2401}b\u{2421}\u{fffd}");
-    }
-
-    #[test]
-    fn structured_rows_follow_the_document_with_aligned_values() {
-        let text = "{\n  \"a\": 1,\n  \"long\": \"x\"\n}";
-        let item = |start: usize, path: &str, kind| StructuredMatch {
-            start,
-            end: start + 1,
-            pattern_index: 0,
-            path: path.to_owned(),
-            node_text: &text[start
-                ..text[start..]
-                    .find(['\n', ','])
-                    .map_or(text.len(), |end| start + end)],
-            match_kind: kind,
-        };
-        let found = [
-            item(22, "$.long", StructuredMatchKind::Value),
-            item(9, "$.a", StructuredMatchKind::Path),
-        ];
-
-        let output = render(|out| UNCOLORED.structured(out, b"d.json", text, &found));
-
-        assert_eq!(
-            output,
-            "d.json  2 matches\n2 \u{258e} $.a     1\n3 \u{258e} $.long  \"x\"\n"
-        );
     }
 
     #[test]
@@ -977,80 +1400,79 @@ mod tests {
         tally.searched(2000);
         tally.searched(5);
         tally.found(2, [0, 1, 1].into_iter());
-        tally.found(0, std::iter::empty());
+        tally.found(0, iter::empty());
         let took = Duration::from_micros(1500);
         let patterns = ["x".to_owned(), "y".to_owned()];
 
         let failed = Tally::new(1);
         failed.failed();
 
-        let output = render(|out| UNCOLORED.summary(out, &tally, &patterns, took, false));
-        let unmatched =
-            render(|out| UNCOLORED.summary(out, &Tally::new(2), &patterns, took, false));
-        let empty = render(|out| UNCOLORED.summary(out, &failed, &[], took, true));
+        let output =
+            render(|out| uncolored().summary(out, &tally, &patterns, took, (Mode::Lines, false)));
+        let unmatched = render(|out| {
+            uncolored().summary(out, &Tally::new(2), &patterns, took, (Mode::Lines, false))
+        });
+        let empty = render(|out| uncolored().summary(out, &failed, &[], took, (Mode::Lines, true)));
 
         assert_eq!(
             output,
-            "3 matches \u{b7} 2 lines \u{b7} 1 of 3 files \u{b7} 2.0 KB in 1.5 ms\n\
-             \u{258e} x 1   \u{258e} y 2\n"
+            "3 matches on 2 lines in 1 of 3 files\nx  1    y  2\n"
         );
-        assert_eq!(
-            unmatched,
-            "no matches \u{b7} 0 of 0 files \u{b7} 0 B in 1.5 ms\n"
-        );
-        assert_eq!(
-            empty,
-            "no matches \u{b7} 1 error \u{b7} 0 of 0 documents \u{b7} 0 B in 1.5 ms\n"
-        );
+        assert_eq!(unmatched, "No matches\n");
+        assert_eq!(empty, "No matches, 1 error\n");
     }
 
     #[test]
-    fn counts_name_their_unit() {
+    fn long_searches_say_what_they_took() {
+        let tally = Tally::new(1);
+        tally.searched(3 << 20);
+
+        let took = Duration::from_millis(1540);
+        let output =
+            render(|out| uncolored().summary(out, &tally, &[], took, (Mode::Lines, false)));
+
+        assert_eq!(output, "No matches (3.0 MB in 1.5 s)\n");
+    }
+
+    #[test]
+    fn counts_align_before_their_paths() {
         let output = render(|out| {
-            UNCOLORED.count(out, b"a", 1, false);
-            UNCOLORED.count(out, b"b", 3, true);
+            uncolored().count(out, b"a", 1);
+            uncolored().count(out, b"b", 1234);
         });
 
-        assert_eq!(output, "a  1 line\nb  3 matches\n");
+        assert_eq!(output, "      1  a\n  1,234  b\n");
     }
 
     #[test]
-    fn colored_paths_link_to_their_files() {
+    fn colored_paths_and_lines_link_to_their_files() {
+        let mut theme = Theme::default();
+        theme.links = true;
+        let links = "x://{path}:{line}:{column}"
+            .parse()
+            .expect("the format is valid");
         let pretty = Pretty {
-            depth: Depth::TrueColor,
-            ..UNCOLORED
+            theme: &theme,
+            links: &links,
+            ..uncolored()
         };
 
-        let link = file_url(&HOST, Path::new("dir/f.rs")).expect("the path is absolutized");
+        let found = [span(2, 5, 0)];
+        let output =
+            render(|out| pretty.lines(out, b"/d/f", &[Line::selected(7, "a hit", &found)]));
 
-        let output = render(|out| pretty.path(out, b"dir/f.rs"));
-
-        assert!(output.starts_with(&format!("\x1b]8;;{link}\x1b\\")));
-        assert!(output.ends_with("\x1b[2mdir/\x1b[0m\x1b[1mf.rs\x1b[0m\x1b]8;;\x1b\\"));
+        assert_eq!(
+            output,
+            "\u{1b}]8;;x:///d/f:7:3\u{1b}\\/d/f\u{1b}]8;;\u{1b}\\  1 match\n  \u{1b}]8;;x:///d/f:7:3\u{1b}\\7\u{1b}]8;;\u{1b}\\ \u{258e} a hit\n"
+        );
     }
 
     #[test]
-    fn patterns_span_the_gradient() {
-        assert_eq!(UNCOLORED.pattern_color(0), GRADIENT[0]);
-        assert_eq!(UNCOLORED.pattern_color(1), GRADIENT[3]);
-    }
-
-    #[test]
-    fn sizes_times_and_urls_are_formatted() {
+    fn sizes_and_counts_are_formatted() {
         assert_eq!(byte_size(512), "512 B");
         assert_eq!(byte_size(1536), "1.5 KB");
-        assert_eq!(byte_size(3 << 20), "3.0 MB");
-        assert_eq!(elapsed(Duration::from_millis(25)), "25 ms");
-        assert_eq!(elapsed(Duration::from_millis(1500)), "1.50 s");
-        assert_eq!(
-            file_url("", Path::new("/tmp/a b%.rs")).as_deref(),
-            Some("file:///tmp/a%20b%25.rs")
-        );
-        assert_eq!(
-            file_url("box.local", Path::new("/a")).as_deref(),
-            Some("file://box.local/a")
-        );
         assert_eq!(plural(1, "match", "matches"), "1 match");
-        assert_eq!(one_line("a\n  b"), "a b");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(1_234_567), "1,234,567");
     }
 }

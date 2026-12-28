@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use clap::Args;
 
 use super::SUMMARIES;
+use crate::cli::links::LinkFormat;
 
 /// Flags that choose which files are searched, and how they are read.
 #[derive(Debug, Args)]
@@ -159,7 +160,8 @@ pub struct DetailArgs {
         help_heading = "Output"
     )]
     pub replace: Option<String>,
-    /// Omit lines longer than NUM bytes; 0 omits none.
+    /// Omit lines longer than NUM bytes; 0 omits none. With --pretty, cut them to NUM columns;
+    /// 0 cuts none, and without this option only lines of over 640 columns are cut.
     #[arg(short = 'M', long, value_name = "NUM", help_heading = "Output")]
     pub max_columns: Option<usize>,
     /// Show the start of lines that -M omits.
@@ -237,6 +239,11 @@ impl DetailArgs {
         .find_map(|(given, flag)| given.then_some(flag))
     }
 
+    /// Whether a flag finds or shows more than whether lines are limited or trimmed.
+    pub fn finds_more(&self) -> bool {
+        self.multiline || self.passthru || self.stats || self.replace.is_some() || self.byte_offset
+    }
+
     /// The most bytes of a line that prints whole, if lines are limited.
     pub fn line_limit(&self) -> Option<usize> {
         self.max_columns.filter(|&most| most > 0)
@@ -246,6 +253,22 @@ impl DetailArgs {
     pub fn context_break(&self) -> Option<&str> {
         (!self.no_context_separator).then(|| self.context_separator.as_deref().unwrap_or("--"))
     }
+}
+
+/// Flags for the look of `--pretty`.
+#[derive(Debug, Args)]
+pub struct LookArgs {
+    /// What paths and line numbers link to with --pretty: default, none, vscode, cursor, kitty,
+    /// or another name or URL that ripgrep takes, such as 'x://{path}:{line}'.
+    #[arg(
+        long,
+        value_name = "FORMAT",
+        default_value = "default",
+        hide_default_value = true,
+        help_heading = "Output",
+        hide_short_help = true
+    )]
+    pub hyperlink_format: LinkFormat,
 }
 
 /// Flags accepted so that ripgrep commands and configuration files run unchanged.

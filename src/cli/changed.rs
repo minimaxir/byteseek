@@ -46,27 +46,43 @@ impl LastChange {
         self.time().as_second().div_euclid(60)
     }
 
-    /// Describes the change in `zone` to the minute, such as `committed 2026-03-18 14:02`.
-    pub fn describe(self, zone: &TimeZone) -> String {
+    /// Describes the change to the minute in `zone`, such as `committed 2026-03-18 14:02`, or,
+    /// if less than a month before `now`, by how long ago it was, such as `modified 5 min ago`.
+    pub fn describe(self, zone: &TimeZone, now: Option<Timestamp>) -> String {
+        const MINUTE: i64 = 60;
+        const HOUR: i64 = 60 * MINUTE;
+        const DAY: i64 = 24 * HOUR;
+
         let verb = match self {
             Self::Committed(_) => "committed",
             Self::Modified(_) => "modified",
         };
-        let local = zone.to_datetime(self.time());
-        // Written from fields: a format string would link jiff's whole formatter.
-        format!(
-            "{verb} {:04}-{:02}-{:02} {:02}:{:02}",
-            local.year(),
-            local.month(),
-            local.day(),
-            local.hour(),
-            local.minute()
-        )
+        let age = now.map_or(-1, |now| now.as_second() - self.time().as_second());
+        let (count, unit) = match age {
+            0..MINUTE => return format!("{verb} just now"),
+            MINUTE..HOUR => (age / MINUTE, "min"),
+            HOUR..DAY => (age / HOUR, "hour"),
+            DAY.. if age < 30 * DAY => (age / DAY, "day"),
+            _ => {
+                let local = zone.to_datetime(self.time());
+                // Written from fields: a format string would link jiff's whole formatter.
+                return format!(
+                    "{verb} {:04}-{:02}-{:02} {:02}:{:02}",
+                    local.year(),
+                    local.month(),
+                    local.day(),
+                    local.hour(),
+                    local.minute()
+                );
+            }
+        };
+        let plural = if count == 1 || unit == "min" { "" } else { "s" };
+        format!("{verb} {count} {unit}{plural} ago")
     }
 
-    /// Describes the change in the local time zone.
-    pub fn describe_local(self) -> String {
-        self.describe(&LOCAL)
+    /// Describes the change in the local time zone, by how long ago it was if `relative`.
+    pub fn describe_local(self, relative: bool) -> String {
+        self.describe(&LOCAL, relative.then(Timestamp::now))
     }
 }
 
@@ -286,13 +302,28 @@ mod tests {
         let pacific = TimeZone::fixed(Offset::constant(-7));
 
         assert_eq!(
-            LastChange::Committed(timestamp(SECONDS)).describe(&pacific),
+            LastChange::Committed(timestamp(SECONDS)).describe(&pacific, None),
             "committed 2026-03-18 03:15"
         );
         assert_eq!(
-            LastChange::Modified(timestamp(SECONDS)).describe(&TimeZone::UTC),
+            LastChange::Modified(timestamp(SECONDS)).describe(&TimeZone::UTC, None),
             "modified 2026-03-18 10:15"
         );
+    }
+
+    #[test]
+    fn recent_changes_are_described_by_their_age() {
+        let after = |seconds: i64| {
+            LastChange::Modified(timestamp(SECONDS))
+                .describe(&TimeZone::UTC, Some(timestamp(SECONDS + seconds)))
+        };
+
+        assert_eq!(after(59), "modified just now");
+        assert_eq!(after(60), "modified 1 min ago");
+        assert_eq!(after(2 * 3600), "modified 2 hours ago");
+        assert_eq!(after(86_400), "modified 1 day ago");
+        assert_eq!(after(30 * 86_400), "modified 2026-03-18 10:15");
+        assert_eq!(after(-5), "modified 2026-03-18 10:15");
     }
 
     #[test]

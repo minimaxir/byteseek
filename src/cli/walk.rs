@@ -74,7 +74,7 @@ impl FileOutput {
             return;
         };
         let mut detail = Vec::new();
-        pretty.last_change(&mut detail, change);
+        pretty.last_change(&mut detail, &self.bytes[..heading_end], change);
         self.bytes.splice(heading_end..heading_end, detail);
     }
 }
@@ -414,13 +414,15 @@ impl<'a> Walker<'a> {
         }
         if let Some(detail) = self.files.detail {
             let mut bytes = read_whole(source.reader, source.len)?;
-            return Ok(self.files.search_detailed(
+            let (matched, headed) = self.files.search_detailed(
                 detail,
                 source.name,
                 &mut bytes,
                 source.binary,
                 &mut output.bytes,
-            ));
+            );
+            output.headed = self.dates_headings() && headed;
+            return Ok(matched);
         }
         let streams = self.files.streams();
         if self.files.presence_by_stream()
@@ -822,7 +824,8 @@ mod tests {
     use jiff::Timestamp;
 
     use super::*;
-    use crate::cli::style::Depth;
+    use crate::cli::links::LinkFormat;
+    use crate::cli::style::Theme;
 
     #[test]
     fn the_separator_goes_between_files_that_wrote_output() {
@@ -844,17 +847,21 @@ mod tests {
     #[test]
     fn last_changes_end_the_heading_past_line_breaks_in_its_path() {
         let pretty = Pretty {
-            depth: Depth::None,
+            theme: &Theme::default(),
+            links: &LinkFormat::default(),
             width: None,
-            patterns: 1,
+            several: true,
             numbers: true,
             columns: false,
             headings: true,
             values: None,
+            limit: crate::cli::pretty::Limit::Rows,
+            trim: false,
+            max_count: None,
         };
         let change = LastChange::Committed(Timestamp::UNIX_EPOCH);
         let mut detail = Vec::new();
-        pretty.last_change(&mut detail, change);
+        pretty.last_change(&mut detail, b"", change);
         let detail = String::from_utf8(detail).expect("the detail is UTF-8");
         let dated = |path: &str| {
             let mut output = FileOutput {

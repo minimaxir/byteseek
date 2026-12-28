@@ -64,12 +64,6 @@ byteseek -n "fn \w+_path" src
 
 The output is similar to `ripgrep/rg`'s.
 
-`--report` prints summary tables instead of matches. It lists the top files and patterns by default, and `--report=dirs,compare,cooccur` chooses other tables:
-
-```sh
-byteseek --report -e ERROR -e WARN logs
-```
-
 ## Structured Search
 
 A pattern starting with `$.` or `$[` parses each file as a document in the format its extension names: `.json`, `.jsonl`, or `.ndjson` for JSON, `.yaml` or `.yml` for YAML, and `.toml` for TOML. `--parse json`, `--parse yaml`, or `--parse toml` picks the format instead. Stdin and files given by name need no `--parse` when they hold JSON, so `kubectl get pods -o json | byteseek '$.items[*].metadata.name'` works.
@@ -88,7 +82,15 @@ JSON Lines are searched like `jq` reads them: each value is its own document who
 
 ## Pretty Output
 
-`-p/--pretty` is opt-in as its layout differs from `ripgrep`'s and it is optimized for better human readbility. JSON/YAML/TOML syntax highlighting will be displayed for those searches.
+`-p/--pretty` is opt-in as its layout differs from `ripgrep`'s and it is optimized for better human readability. Matches are marked in a color per pattern, and in JSON/YAML/TOML searches the part that matched is marked: the key for a path, and the value for a value or predicate.
+
+The colors are fitted to the terminal: byteseek asks it for its background and text colors, then keeps text readable on them. Terminals that don't answer get their own palette, and `NO_COLOR` leaves bold and inverse video. A bar runs beside each line that matched, in the color of its first match, so lines that wrap stay together and context can be told apart without color too.
+
+On a terminal, lines that are too long wrap. Only those of more than 640 characters are cut, as in minified files: they keep their start, their end, and a match of each pattern with what follows it, and `-M 0` shows them whole. Escapes that color a log are left out, so that they don't mix with the colors of matches. With several patterns, each is counted wherever it matches, also inside another's match.
+
+In structured searches, values of the same object make a row of a table, so a predicate such as `'$.level == "error" AND $.latency_ms > 1000'` shows every field it compares.
+
+Paths link to their files in terminals that support it. `--hyperlink-format=vscode` (or `cursor`, `kitty`, and the other names and formats that ripgrep takes) makes line numbers open that line in an editor.
 
 #### JSON
 
@@ -101,6 +103,36 @@ JSON Lines are searched like `jq` reads them: each value is its own document who
 #### TOML
 
 ![](docs/toml-pretty.png)
+
+## Reports
+
+`--report` sums up a search in tables instead of printing its matches, such as which files could panic, or why pods keep failing:
+
+![](docs/report.png)
+
+By default it lists the files with the most matches, and the patterns if there are several:
+
+```sh
+byteseek --report -e ERROR -e WARN logs
+```
+
+`--report=` chooses the tables, separated by commas:
+
+| Table | Shows |
+|---|---|
+| `files` | Files with the most matches |
+| `dirs` | Directories with the most matches |
+| `patterns` | Matches of each pattern, and how many files have them |
+| `compare` | Matches of each pattern in the top files |
+| `cooccur` | How many files each pair of patterns shares |
+| `paths` | Paths in JSON/YAML/TOML with the most matches |
+| `values=PATH` | The most frequent values at a path in JSON/YAML/TOML |
+
+`--top` sets how many rows each table has. `values=` groups values that are equal however their files write them, and takes the value that a YAML alias stands for:
+
+```sh
+byteseek '--report=values=$.spec.replicas' '$.spec.replicas' k8s
+```
 
 ## Fuzzy and Boolean Predicate Search
 
@@ -202,7 +234,6 @@ For any Issues and Pull Requests that are submitted to this repo (particularly b
 
 - More tests with real-world data
 - More feature parity with ripgrep (still deciding on which important features are NYI)
-- May need to revaluate faded coloring semantics for `pretty` output depending on what information is most useful at a glance for humans
 
 ## Maintainer/Creator
 

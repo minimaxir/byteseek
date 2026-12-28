@@ -9,6 +9,8 @@ use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
 use crate::SearchError;
 use crate::jq_path::unquote;
 use crate::json_scanner::{PathSegment, has_wildcard, parse_path_pattern};
+#[cfg(feature = "cli")]
+use crate::structured::format_path_from_segments;
 
 use self::lexer::{
     Keyword, joins_paths, split_alternatives, split_clauses, split_keyword_once, split_operator,
@@ -187,6 +189,40 @@ pub(crate) fn parse_predicate_pattern(
         })
 }
 
+/// Patterns that each find one of the values a predicate compares, wherever the whole
+/// predicate holds.
+///
+/// # Returns
+///
+/// For each comparison of `text`, a pattern that is equal but starts with it, and its path
+/// without the `$`. Nothing if `text` isn't a predicate or doesn't parse.
+#[cfg(feature = "cli")]
+pub(crate) fn clause_patterns(text: &str) -> Vec<(String, String)> {
+    let text = text.trim_end();
+    if !is_predicate_pattern(text) {
+        return Vec::new();
+    }
+    let mut patterns = Vec::new();
+    for alternative in split_alternatives(text) {
+        let clauses = split_clauses(alternative);
+        for (index, clause) in clauses.iter().enumerate() {
+            let Ok(PredicateClause { segments, .. }) = parse_clause(clause, false) else {
+                return Vec::new();
+            };
+            let mut ordered = vec![*clause];
+            ordered.extend(
+                clauses
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(other, clause)| (other != index).then_some(*clause)),
+            );
+            let path = format_path_from_segments(&segments);
+            patterns.push((ordered.join(" AND "), path[1..].to_owned()));
+        }
+    }
+    patterns
+}
+
 pub(crate) fn evaluate_clause(
     value: &PredicateValue<'_>,
     operator: &PredicateOperator,
@@ -344,9 +380,11 @@ fn parse_predicate_path(text: &str) -> Result<Vec<PathSegment>, String> {
         return Err("a comparison needs a key or an index after `$`".to_owned());
     }
     if has_wildcard(text) {
+        let key = text.rsplit(['.', '*', ']']).next().unwrap_or_default();
+        let key = if key.is_empty() { "name" } else { key };
         return Err(format!(
             "`{text}` has a wildcard, which comparisons don't need: they match at any depth, so \
-             `$.name == \"x\"` compares every `name`"
+             `$.{key}` compares every `{key}`"
         ));
     }
     parse_path_pattern(text, 0).map(|query| query.segments)

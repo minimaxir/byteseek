@@ -6,10 +6,14 @@ mod changed;
 mod decode;
 mod detail;
 mod diagnostics;
+mod fit;
 mod inputs;
+mod layout;
+mod links;
 mod pieces;
 mod pretty;
 mod printer;
+mod records;
 mod report;
 mod search;
 mod style;
@@ -24,16 +28,20 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::cli::args::{Args, ColorChoice, Mode};
+use crate::cli::args::{Args, Mode};
 use crate::cli::detail::Detail;
 use crate::cli::diagnostics::Diagnostics;
 use crate::cli::inputs::{Input, Inputs};
-use crate::cli::pretty::{Pretty, Tally};
+use crate::cli::pretty::{Pretty, Tally, shown_pattern};
 use crate::cli::printer::Printer;
+use crate::cli::records::Fields;
 use crate::cli::report::Report;
 use crate::cli::search::{FileSearcher, FormatSearchers};
+use crate::cli::style::Theme;
 use crate::cli::walk::Walker;
-use crate::{CaseMode, SearchConfig, SearchError, Searcher, StructuredPredicateHandling};
+use crate::{
+    CaseMode, SearchConfig, SearchError, Searcher, StructuredMode, StructuredPredicateHandling,
+};
 
 /// Exit status when a line was selected, or for `--help` and `--version`.
 const SUCCESS: u8 = 0;
@@ -75,8 +83,7 @@ where
     let _ = tracing_subscriber::fmt()
         .with_writer(io::stderr)
         .event_format(Diagnostics {
-            color: style::detect(ColorChoice::Auto, io::stderr().is_terminal())
-                != style::Depth::None,
+            color: style::colors_stderr(),
         })
         .try_init();
     let args = match parse(args.into_iter().map(Into::into).collect()) {
@@ -233,19 +240,50 @@ fn search(args: &Args) -> Result<u8> {
         };
         bail!("{flag} doesn't work with structured patterns, which select values, not lines{hint}");
     }
+    // Output that tells how often each pattern matched counts matches inside others' too.
+    let overlaps =
+        (args.pretty() || args.report().is_some()) && !structured && inputs.patterns.len() > 1;
+    let each = (searched.iter())
+        .filter(|_| overlaps && !args.selection().invert)
+        .map(|pattern| Searcher::new([pattern], builder.build()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(invalid)?;
+    let names: Vec<String> = (inputs.typed.iter())
+        .map(|pattern| shown_pattern(pattern).into_owned())
+        .collect();
     let detail = (args.detail())
         .map(|detail| {
             // Only the searcher finds fuzzy matches and boolean queries.
             let regex = args.max_errors().is_none() && !args.query();
             let expressions = regex.then(|| inputs.as_expressions(args.selection().whole_line));
-            Detail::new(detail, expressions, searcher.config())
+            Detail::new(detail, expressions, (searcher.config(), overlaps))
         })
         .transpose()?;
     let values = (args.pretty() && structured)
         .then(|| Searcher::new(&inputs.patterns, builder.structured_mode(None).build()).ok())
         .flatten();
+    let fields = if (args.pretty() || args.report().is_some()) && structured {
+        Fields::new(&inputs.patterns, inputs.infers_format, |patterns, mode| {
+            let mode = mode
+                .or(args.structured_mode())
+                .or(Some(StructuredMode::Json));
+            Searcher::new(patterns, builder.structured_mode(mode).build())
+        })
+        .map_err(invalid)?
+    } else {
+        None
+    };
     let terminal = io::stdout().is_terminal();
-    let depth = style::detect(args.color(), terminal);
+    let theme = if args.report().is_some() || (args.pretty() && printing.mode != Mode::Quiet) {
+        Theme::for_stdout(args.color())
+    } else {
+        Theme::default()
+    };
+    let searches_several = inputs.inputs.len() > 1
+        || inputs
+            .inputs
+            .iter()
+            .any(|input| matches!(input, Input::Dir(_)));
     let width = terminal
         .then(terminal_size::terminal_size)
         .flatten()
@@ -258,16 +296,20 @@ fn search(args: &Args) -> Result<u8> {
             Report::new(
                 sections,
                 args.top(),
-                &inputs.patterns,
+                &inputs.typed,
                 structured,
-                (depth, width),
+                (&theme, width, args.line_look().0),
             )
         })
         .transpose()?;
     let pretty = (args.pretty() && report.is_none()).then(|| Pretty {
-        depth,
+        theme: &theme,
+        links: args.link_format(),
         width,
-        patterns: inputs.patterns.len(),
+        limit: args.line_look().0,
+        trim: args.line_look().1,
+        several: searches_several,
+        max_count: args.selection().max_count,
         numbers: printing.line_number,
         columns: printing.column,
         headings: printing.with_filename != Some(false),
@@ -278,11 +320,6 @@ fn search(args: &Args) -> Result<u8> {
         printing.heading = pretty.headings;
     }
     let tally = Tally::new(inputs.patterns.len());
-    let searches_several = inputs.inputs.len() > 1
-        || inputs
-            .inputs
-            .iter()
-            .any(|input| matches!(input, Input::Dir(_)));
     let files = FileSearcher {
         searcher: &searcher,
         selection: args.selection(),
@@ -298,6 +335,8 @@ fn search(args: &Args) -> Result<u8> {
             color: printing.color,
         },
         pretty,
+        each: &each,
+        fields: fields.as_ref(),
         tally: pretty.is_some().then_some(&tally),
         structured,
         formats: formats.as_ref(),
@@ -312,9 +351,6 @@ fn search(args: &Args) -> Result<u8> {
         report.print(&mut out)?;
         out.flush()?;
     }
-    if let Some(detail) = &detail {
-        detail.write_totals(&mut io::stdout().lock(), started)?;
-    }
     if let Some(pretty) = pretty.filter(|_| printing.mode != Mode::Quiet) {
         let mut summary = Vec::new();
         if matched {
@@ -323,11 +359,14 @@ fn search(args: &Args) -> Result<u8> {
         pretty.summary(
             &mut summary,
             &tally,
-            &inputs.patterns,
+            &names,
             started.elapsed(),
-            structured,
+            (printing.mode, structured),
         );
         io::stdout().lock().write_all(&summary)?;
+    }
+    if let Some(detail) = &detail {
+        detail.write_totals(&mut io::stdout().lock(), started)?;
     }
     Ok(exit_status(matched, errored, printing.mode))
 }

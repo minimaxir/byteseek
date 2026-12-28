@@ -1,6 +1,7 @@
 //! Output with more detail than lines: JSON, one line per match, replaced matches, offsets,
 //! limited or trimmed lines, totals, and matches that span lines. Files are searched whole.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::ops::Range;
@@ -14,8 +15,9 @@ use smallvec::SmallVec;
 
 use crate::cli::args::{DetailArgs, Mode};
 use crate::cli::pieces::{Binary, Nuls, Piece};
+use crate::cli::pretty::Line;
 use crate::cli::printer::{COLUMN_COLOR, LINE_NUMBER_COLOR, PATH_COLOR};
-use crate::cli::search::{FileSearcher, aligned_matches, lossy_text, spans_line};
+use crate::cli::search::{FileSearcher, aligned_matches, lossy_text};
 use crate::matcher::terminated_line_content_end;
 use crate::regex::{Reach, RegexEngine};
 use crate::{Match, SearchConfig};
@@ -51,6 +53,8 @@ pub struct Detail<'a> {
     /// Finds matches and their capture groups; `None` for fuzzy matches and boolean queries,
     /// which the files' own searcher finds.
     regex: Option<RegexEngine>,
+    /// Finds the matches of each pattern alone, which may overlap; empty if `regex` does.
+    each: Vec<RegexEngine>,
     totals: Mutex<Totals>,
 }
 
@@ -177,7 +181,8 @@ impl<'a> Detail<'a> {
     /// * `args` - The flags for detailed output
     /// * `expressions` - The patterns as regular expressions, unless only the files' searcher
     ///   can find their matches
-    /// * `config` - How case and word boundaries apply to the expressions
+    /// * `(config, overlaps)` - How case and word boundaries apply to the expressions, and
+    ///   whether matches of several may overlap
     ///
     /// # Errors
     ///
@@ -185,7 +190,7 @@ impl<'a> Detail<'a> {
     pub fn new(
         args: &'a DetailArgs,
         expressions: Option<Vec<String>>,
-        config: SearchConfig,
+        (config, overlaps): (SearchConfig, bool),
     ) -> Result<Self> {
         let reach = if args.multiline {
             Reach::Text {
@@ -194,15 +199,21 @@ impl<'a> Detail<'a> {
         } else {
             Reach::Line
         };
-        let regex = expressions
-            .map(|expressions| {
-                let patterns: Vec<_> = expressions.into_iter().map(String::into_bytes).collect();
-                RegexEngine::new(&patterns, config, reach).context("invalid pattern")
-            })
-            .transpose()?;
+        let patterns: Option<Vec<_>> = expressions
+            .map(|expressions| expressions.into_iter().map(String::into_bytes).collect());
+        let compile =
+            |patterns: &[_]| RegexEngine::new(patterns, config, reach).context("invalid pattern");
+        let regex = patterns.as_deref().map(compile).transpose()?;
+        // Text can only be replaced once.
+        let each = patterns.filter(|_| overlaps && args.replace.is_none());
+        let each = each
+            .iter()
+            .flat_map(|patterns| patterns.chunks(1))
+            .map(compile);
         Ok(Self {
             args,
             regex,
+            each: each.collect::<Result<_>>()?,
             totals: Mutex::default(),
         })
     }
@@ -293,6 +304,18 @@ struct Writer<'w> {
     detail: &'w Detail<'w>,
     document: &'w Document<'w>,
     out: &'w mut Vec<u8>,
+    /// Lines for `--pretty` to lay out, which are kept in place of writing them.
+    kept: Vec<KeptLine>,
+}
+
+/// A line to lay out.
+struct KeptLine {
+    place: Place,
+    text: String,
+    matches: Vec<Match>,
+    selected: bool,
+    /// How many of `matches` start on a line before it.
+    carried: usize,
 }
 
 impl Writer<'_> {
@@ -326,6 +349,7 @@ impl Writer<'_> {
 
     fn context_break(&mut self) {
         if !self.detail.args.json
+            && self.files.pretty.is_none()
             && let Some(text) = self.detail.args.context_break()
         {
             self.out.extend_from_slice(text.as_bytes());
@@ -336,7 +360,10 @@ impl Writer<'_> {
     /// Writes context `lines`.
     fn context(&mut self, lines: Range<usize>, all: &[Block]) {
         for line in lines {
-            if let Ok(at) = all.binary_search_by_key(&line, |block| block.lines.start) {
+            // `--pretty` says how many matches `-m` stops at, which these are past.
+            if self.files.pretty.is_none()
+                && let Ok(at) = all.binary_search_by_key(&line, |block| block.lines.start)
+            {
                 self.block(&all[at]);
                 continue;
             }
@@ -350,8 +377,7 @@ impl Writer<'_> {
                 column: None,
                 offset: span.start,
             };
-            self.prefix(place, false);
-            self.line(&self.document.text[span], &[], false);
+            self.put(place, &self.document.text[span], &[], false);
         }
     }
 
@@ -363,26 +389,19 @@ impl Writer<'_> {
             return self.json_event("match", block.lines.start, &span, &block.matches);
         }
         // The block's text and matches in it, after any replacement.
-        let mut text = Vec::new();
-        let mut matches = Vec::with_capacity(block.matches.len());
-        let mut copied = span.start;
-        for found in &block.matches {
-            text.extend_from_slice(&self.document.text[copied..found.start]);
-            let start = text.len();
-            match &args.replace {
-                Some(template) => {
-                    text.append(&mut self.detail.replacement(self.document, found, template));
-                }
-                None => text.extend_from_slice(&self.document.text[found.start..found.end]),
+        let (text, matches) = match &args.replace {
+            Some(template) => self.replaced(block, &span, template),
+            None => {
+                let matches = block.matches.iter().map(|found| Match {
+                    start: found.start - span.start,
+                    end: found.end - span.start,
+                    pattern_index: found.pattern_index,
+                });
+                let document = self.document;
+                let text = Cow::Borrowed(&document.text[span.clone()]);
+                (text, matches.collect::<Vec<_>>())
             }
-            copied = found.end;
-            matches.push(Match {
-                start,
-                end: text.len(),
-                pattern_index: found.pattern_index,
-            });
-        }
-        text.extend_from_slice(&self.document.text[copied..span.end]);
+        };
         let lines = Document::new(self.document.path, &text);
         let line_of = |at: usize| {
             let line = lines.starts.partition_point(|&start| start <= at).max(1) - 1;
@@ -406,9 +425,14 @@ impl Writer<'_> {
                     .filter(|(index, part)| *index == 0 || !part.is_empty())
                 {
                     let line = place.line + index;
-                    self.prefix(Place { line, ..place }, true);
                     let end = part.len();
-                    self.line(part, &[Match { end, ..whole }], true);
+                    self.put(
+                        Place { line, ..place },
+                        part,
+                        &[Match { end, ..whole }],
+                        true,
+                    );
+                    self.carry(usize::from(index > 0));
                 }
             }
         } else if args.vimgrep && !matches.is_empty() {
@@ -419,8 +443,7 @@ impl Writer<'_> {
                     column: Some(found.start - own.start + 1),
                     offset: span.start + found.start,
                 };
-                self.prefix(place, true);
-                self.line(&text[own.clone()], &within(&matches, &own), true);
+                self.put(place, &text[own.clone()], &within(&matches, &own), true);
             }
         } else {
             let column = matches.first().map(|found| found.start + 1);
@@ -431,10 +454,74 @@ impl Writer<'_> {
                     column,
                     offset: span.start + start,
                 };
-                self.prefix(place, true);
-                self.line(&text[own.clone()], &within(&matches, &own), true);
+                self.put(place, &text[own.clone()], &within(&matches, &own), true);
+                let carried = matches.iter().take_while(|found| found.start < own.start);
+                self.carry(carried.filter(|found| found.end >= own.start).count());
             }
         }
+    }
+
+    /// The text of `block`, which spans `span`, with its matches replaced as `template` says,
+    /// and where the replacements are. The matches must not overlap.
+    fn replaced(
+        &self,
+        block: &Block,
+        span: &Range<usize>,
+        template: &str,
+    ) -> (Cow<'static, [u8]>, Vec<Match>) {
+        let mut text = Vec::with_capacity(span.len());
+        let mut matches = Vec::with_capacity(block.matches.len());
+        let mut copied = span.start;
+        for found in &block.matches {
+            text.extend_from_slice(&self.document.text[copied..found.start]);
+            let start = text.len();
+            text.append(&mut self.detail.replacement(self.document, found, template));
+            copied = found.end;
+            matches.push(Match {
+                start,
+                end: text.len(),
+                pattern_index: found.pattern_index,
+            });
+        }
+        text.extend_from_slice(&self.document.text[copied..span.end]);
+        (Cow::Owned(text), matches)
+    }
+
+    /// Tells the line kept last how many of its matches start before it.
+    fn carry(&mut self, carried: usize) {
+        if let Some(line) = self.kept.last_mut() {
+            line.carried = carried.min(line.matches.len());
+        }
+    }
+
+    /// Writes a line, given what comes before it, or keeps it for `--pretty`.
+    fn put(&mut self, place: Place, line: &[u8], matches: &[Match], selected: bool) {
+        if self.files.pretty.is_none() {
+            self.prefix(place, selected);
+            return self.line(line, matches, selected);
+        }
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let text = lossy_text(line).into_owned();
+        // Matches may reach over the line's end.
+        let end_within = |found: &Match| Match {
+            end: found.end.min(line.len()),
+            ..*found
+        };
+        let matches: Vec<Match> = matches.iter().map(end_within).collect();
+        // Offsets no longer fit text that had bytes replaced.
+        let matches = if text.as_bytes() == line {
+            matches
+        } else {
+            Vec::new()
+        };
+        self.kept.push(KeptLine {
+            place,
+            text,
+            matches,
+            selected,
+            carried: 0,
+        });
     }
 
     /// Writes what comes before a line's text.
@@ -576,24 +663,53 @@ fn within(matches: &[Match], own: &Range<usize>) -> Vec<Match> {
         .collect()
 }
 
+impl KeptLine {
+    /// The line as `--pretty` takes it, with the offset that `args` may ask for.
+    fn shown(args: &DetailArgs) -> impl Fn(&Self) -> Line<'_> + '_ {
+        |line| Line {
+            column: line.place.column,
+            offset: args.byte_offset.then_some(line.place.offset),
+            selected: line.selected,
+            carried: line.carried,
+            ..Line::selected(line.place.line + 1, &line.text, &line.matches)
+        }
+    }
+}
+
 impl FileSearcher<'_> {
     /// The matches in `text` in order, by the lines they touch.
     fn detailed_blocks(&self, detail: &Detail, document: &Document) -> Vec<Block> {
         let text = document.text;
+        let every = |detail: &Detail| {
+            let engines = detail.each.iter().enumerate();
+            let mut every: Vec<Match> = engines
+                .flat_map(|(pattern_index, regex)| {
+                    let found = if detail.args.multiline {
+                        regex.search_text(text)
+                    } else {
+                        regex.search(text, usize::MAX)
+                    };
+                    found.into_iter().map(move |found| Match {
+                        pattern_index,
+                        ..found
+                    })
+                })
+                .collect();
+            every.sort_unstable_by_key(|found| (found.start, found.end, found.pattern_index));
+            every
+        };
         let matches = match &detail.regex {
+            Some(_) if !detail.each.is_empty() => every(detail),
             Some(regex) if detail.args.multiline => regex.search_text(text),
             Some(regex) => regex.search(text, usize::MAX),
             None => {
                 let searched = lossy_text(text);
                 let mut found = Vec::new();
-                for line in self.searcher.find_lines(&searched) {
+                for line in self.lines_in(&searched) {
                     let own = document.span(&(line.line_number - 1..line.line_number));
                     let raw = &text[own.clone()];
                     let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
-                    let whole_line = self.selection.whole_line;
-                    let mut matches = line.matches;
-                    matches.retain(|found| !whole_line || spans_line(found, line.line.len()));
-                    let matches = aligned_matches(line.line.as_bytes(), raw, &matches);
+                    let matches = aligned_matches(line.line.as_bytes(), raw, &line.matches);
                     found.extend(matches.iter().map(|found| Match {
                         start: own.start + found.start,
                         end: own.start + found.end,
@@ -611,7 +727,8 @@ impl FileSearcher<'_> {
     ///
     /// # Returns
     ///
-    /// Whether the file counts as a success for the exit status.
+    /// Whether the file counts as a success for the exit status, then whether lines were
+    /// written under a `--pretty` heading.
     pub fn search_detailed(
         &self,
         detail: &Detail,
@@ -619,7 +736,7 @@ impl FileSearcher<'_> {
         bytes: &mut [u8],
         binary: Binary,
         out: &mut Vec<u8>,
-    ) -> bool {
+    ) -> (bool, bool) {
         let started = Instant::now();
         let mut nuls = Nuls::new(binary);
         nuls.scan(bytes, 0);
@@ -648,6 +765,14 @@ impl FileSearcher<'_> {
             }
         };
 
+        if let Some(tally) = self.tally {
+            tally.searched(bytes.len());
+            let patterns = selected.iter().flat_map(|block| &block.matches);
+            tally.found(matched_lines, patterns.map(|found| found.pattern_index));
+            if past_nul {
+                tally.found(1, std::iter::once(0));
+            }
+        }
         let success = if prints {
             if detail.args.json {
                 if !selected.is_empty() {
@@ -657,7 +782,7 @@ impl FileSearcher<'_> {
                     );
                     out.extend_from_slice(begin.as_bytes());
                 }
-            } else if !selected.is_empty() || detail.args.passthru {
+            } else if self.pretty.is_none() && (!selected.is_empty() || detail.args.passthru) {
                 self.printer.heading(out, path);
             }
             if !(detail.args.json && selected.is_empty()) {
@@ -666,11 +791,21 @@ impl FileSearcher<'_> {
                     detail,
                     document: &document,
                     out,
+                    kept: Vec::new(),
                 };
                 writer.blocks(selected, &all);
+                let kept = writer.kept;
+                if let Some(pretty) = self.pretty.filter(|_| !kept.is_empty()) {
+                    let lines: Vec<Line> = kept.iter().map(KeptLine::shown(detail.args)).collect();
+                    pretty.lines(out, path, &lines);
+                }
             }
             if let Some(nul) = piece.nul.filter(|_| !detail.args.json) {
-                if binary == Binary::Quit && !selected.is_empty() {
+                if let Some(pretty) = self.pretty {
+                    if past_nul || !selected.is_empty() {
+                        pretty.binary(out, selected.is_empty().then_some(path), nul);
+                    }
+                } else if binary == Binary::Quit && !selected.is_empty() {
                     self.printer.binary_stopped(out, path, nul);
                 } else if binary == Binary::Notice && (past_nul || !selected.is_empty()) {
                     self.printer.binary_match(out, path, nul);
@@ -721,7 +856,8 @@ impl FileSearcher<'_> {
         }
         let mut totals = detail.totals.lock().unwrap_or_else(PoisonError::into_inner);
         totals.add(&file);
-        success
+        let headed = prints && self.pretty.is_some() && !selected.is_empty();
+        (success, headed)
     }
 }
 

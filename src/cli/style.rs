@@ -1,15 +1,21 @@
-//! Colors and text weights for `--pretty`, written as ANSI escapes at the depth the terminal
-//! supports.
+//! The look of `--pretty` and `--report`. Output names what a run of text is, and a [`Theme`]
+//! turns that into ANSI escapes that suit the terminal: where it tells its background and text
+//! colors, ours are fitted to them, and elsewhere its own palette is used.
 
 use std::env;
+use std::io::{self, IsTerminal};
+
+use terminal_colorsaurus::{QueryOptions, color_palette};
 
 use crate::cli::args::ColorChoice;
 
-/// How many colors the output can show; `None` writes no escapes at all.
+/// How much a stream can show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Depth {
-    /// Plain text.
+    /// Text without escapes.
     None,
+    /// Weights and inverse video, for a terminal whose user wants no color.
+    Mono,
     /// The 8 colors that every color terminal has, in the shades its theme gives them.
     Basic,
     /// The xterm 256-color palette.
@@ -18,71 +24,257 @@ pub enum Depth {
     TrueColor,
 }
 
-/// A text run's look: 24-bit color (`None` for the terminal's own), bold, and faint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Ink {
-    /// Foreground color as `0xRRGGBB`.
-    pub color: Option<u32>,
-    /// Heavier weight, for what was searched for.
-    pub bold: bool,
-    /// Lighter weight, for metadata and context.
-    pub faint: bool,
+/// What a run of text is, which decides its look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ink {
+    /// Searched text.
+    Plain,
+    /// What the eye should land on first: file names and totals.
+    Strong,
+    /// What supports the rest: line numbers and metadata.
+    Quiet,
+    /// Lines around those that matched, which are read more than glanced at.
+    Context,
+    /// Something that went wrong.
+    Alert,
+    /// A match of the pattern at this index.
+    Match(usize),
+    /// The bar beside a line that the pattern at this index matched.
+    Bar(usize),
 }
 
-/// The terminal's own text.
-pub const PLAIN: Ink = Ink {
-    color: None,
-    bold: false,
-    faint: false,
+/// Hues that patterns take turns with: amber, blue, pink, green, orange, and teal.
+const HUES: usize = 6;
+/// Looks that patterns take turns with: each hue, then each underlined.
+const LOOKS: usize = 2 * HUES;
+/// Basic color codes for terminals that keep their background to themselves: yellow, cyan,
+/// magenta, and green. Red and blue are too dark on black in common themes.
+const BASIC_HUES: [u32; 4] = [33, 36, 35, 32];
+
+/// Colors for patterns on one kind of background. Within each row, lightness varies along with
+/// hue, so that red-green color blindness leaves neighbors apart.
+struct Palette {
+    /// Backgrounds of matches.
+    tints: [u32; HUES],
+    /// The same as entries of the xterm palette, which has few dark or pale colors to round to.
+    tint_entries: [u32; HUES],
+    /// Bars in the xterm palette, where most colors near a tint are gray.
+    bar_colors: [u32; HUES],
+}
+
+const ON_DARK: Palette = Palette {
+    tints: [0x896203, 0x2E63B6, 0xBE2573, 0x2A593B, 0x8E3200, 0x00737D],
+    tint_entries: [58, 25, 162, 28, 130, 23],
+    bar_colors: [0xD7AF00, 0x5FAFFF, 0xFF87AF, 0x5FAF5F, 0xFF8700, 0x5FAFAF],
 };
-/// Metadata, context, and punctuation.
-pub const FAINT: Ink = Ink {
-    faint: true,
-    ..PLAIN
-};
-/// What the eye should land on first.
-pub const BOLD: Ink = Ink {
-    bold: true,
-    ..PLAIN
+const ON_LIGHT: Palette = Palette {
+    tints: [0xF5BD4F, 0x47AFFF, 0xF56BBD, 0x51AB5F, 0xF96D17, 0x8AD3CE],
+    tint_entries: [184, 39, 218, 106, 180, 73],
+    bar_colors: [0x5F5F00, 0x005FAF, 0xD70087, 0x005F00, 0xAF5F00, 0x005F5F],
 };
 
-/// Colored text at regular weight.
-pub const fn colored(color: u32) -> Ink {
-    Ink {
-        color: Some(color),
-        ..PLAIN
+/// Red, for what went wrong.
+const RED: u32 = 0xE5484D;
+/// Least contrast of text that is not in the terminal's own color, as WCAG asks of body text.
+const READABLE: f32 = 4.5;
+/// Contrast of quiet text. Where the terminal's own text has no more, quiet text looks the same.
+const QUIET: f32 = 5.0;
+/// Contrast of context, likewise, as WCAG asks for enhanced contrast of body text.
+const CONTEXT: f32 = 7.0;
+/// Contrast of a match with its tint, where white or black has that much.
+const MATCHED: f32 = 7.0;
+/// Least contrast of a tint with the background around it.
+const SET_OFF: f32 = 1.5;
+
+/// The escapes that start each [`Ink`], empty where it has no look of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Theme {
+    strong: String,
+    quiet: String,
+    context: String,
+    alert: String,
+    matches: [String; LOOKS],
+    bars: [String; HUES],
+    /// Paths and line numbers may be links.
+    pub links: bool,
+}
+
+/// The terminal's own colors, as `0xRRGGBB`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Page {
+    text: u32,
+    back: u32,
+}
+
+impl Page {
+    /// Asks the terminal for its colors, if it is there to answer.
+    fn ask() -> Option<Self> {
+        if !in_foreground() {
+            return None;
+        }
+        let palette = color_palette(QueryOptions::default()).ok()?;
+        let color = |color: terminal_colorsaurus::Color| {
+            let (red, green, blue) = color.scale_to_8bit();
+            u32::from_be_bytes([0, red, green, blue])
+        };
+        Some(Self {
+            text: color(palette.foreground),
+            back: color(palette.background),
+        })
+    }
+
+    fn is_dark(self) -> bool {
+        contrast(0xFF_FFFF, self.back) > contrast(0, self.back)
+    }
+
+    fn palette(self) -> &'static Palette {
+        if self.is_dark() { &ON_DARK } else { &ON_LIGHT }
+    }
+
+    /// White or black, whichever stands out more.
+    fn extreme(self) -> u32 {
+        if self.is_dark() { 0xFF_FFFF } else { 0 }
     }
 }
 
-impl Ink {
-    /// The same ink, bold.
-    pub const fn bold(self) -> Self {
-        Self { bold: true, ..self }
+/// Whether the terminal takes requests from this process: it stops a background job that
+/// changes its settings.
+fn in_foreground() -> bool {
+    #[cfg(unix)]
+    {
+        let terminal = rustix::stdio::stdout();
+        rustix::termios::tcgetpgrp(terminal).is_ok_and(|group| group == rustix::process::getpgrp())
+    }
+    #[cfg(not(unix))]
+    true
+}
+
+impl Theme {
+    /// The theme for stdout, which asks the terminal for its colors if there will be color.
+    pub fn for_stdout(choice: ColorChoice) -> Self {
+        let terminal = io::stdout().is_terminal();
+        let depth = detect(choice, terminal);
+        let fits = terminal && matches!(depth, Depth::EightBit | Depth::TrueColor);
+        Self::new(depth, fits.then(Page::ask).flatten())
+    }
+
+    fn new(depth: Depth, page: Option<Page>) -> Self {
+        let mut theme = Self {
+            links: depth != Depth::None,
+            ..Self::default()
+        };
+        if depth == Depth::None {
+            return theme;
+        }
+        "1".clone_into(&mut theme.strong);
+        // Terminals may show faint text at half its contrast, too little for some themes, so
+        // that is not used where the background is unknown.
+        for (codes, target) in [(&mut theme.quiet, QUIET), (&mut theme.context, CONTEXT)] {
+            if let Some(page) = page.filter(|page| contrast(page.text, page.back) > target) {
+                *codes = foreground(depth, page.back, page.text, (page.back, target));
+            }
+        }
+        theme.alert = match page {
+            Some(page) => {
+                let red = foreground(depth, RED, page.extreme(), (page.back, READABLE));
+                format!("1;{red}")
+            }
+            None if depth == Depth::Mono => "1".to_owned(),
+            None => "1;31".to_owned(),
+        };
+        let hues = if page.is_some() {
+            HUES
+        } else {
+            BASIC_HUES.len()
+        };
+        for (look, codes) in theme.matches.iter_mut().enumerate() {
+            *codes = match page {
+                Some(page) => fitted_match(depth, page, look % HUES),
+                None if depth == Depth::Mono => "7".to_owned(),
+                // Inverse video keeps the contrast that the terminal's theme gives the color.
+                None => format!("7;{}", BASIC_HUES[look % hues]),
+            };
+            if look / hues % 2 == 1 {
+                codes.push_str(";4");
+            }
+        }
+        for (hue, codes) in theme.bars.iter_mut().enumerate() {
+            *codes = match page {
+                Some(page) => {
+                    let palette = page.palette();
+                    let start = match depth {
+                        Depth::EightBit => palette.bar_colors[hue],
+                        _ => palette.tints[hue],
+                    };
+                    foreground(depth, start, page.extreme(), (page.back, READABLE))
+                }
+                None if depth == Depth::Mono => String::new(),
+                None => BASIC_HUES[hue % hues].to_string(),
+            };
+        }
+        let codes = [
+            &mut theme.strong,
+            &mut theme.quiet,
+            &mut theme.context,
+            &mut theme.alert,
+        ];
+        for codes in (codes.into_iter())
+            .chain(&mut theme.matches)
+            .chain(&mut theme.bars)
+            .filter(|codes| !codes.is_empty())
+        {
+            *codes = format!("\x1b[{codes}m");
+        }
+        theme
+    }
+
+    /// Writes `text` in `ink`, resetting the look after it.
+    pub fn paint(&self, out: &mut Vec<u8>, ink: Ink, text: &str) {
+        let start = match ink {
+            Ink::Plain => "",
+            Ink::Strong => &self.strong,
+            Ink::Quiet => &self.quiet,
+            Ink::Context => &self.context,
+            Ink::Alert => &self.alert,
+            Ink::Match(pattern) => &self.matches[pattern % LOOKS],
+            Ink::Bar(pattern) => &self.bars[pattern % HUES],
+        };
+        if start.is_empty() || text.is_empty() {
+            out.extend_from_slice(text.as_bytes());
+            return;
+        }
+        out.extend_from_slice(start.as_bytes());
+        out.extend_from_slice(text.as_bytes());
+        out.extend_from_slice(b"\x1b[0m");
     }
 }
 
-/// Stops of the gradient patterns are colored from, each with 3:1 contrast on both light and
-/// dark backgrounds.
-pub const GRADIENT: [u32; 4] = [0xA467E0, 0x4C7EBC, 0x1F8D9D, 0x1B976F];
-/// Amber, for searches that came back empty.
-pub const AMBER: u32 = 0xBA7D0A;
-/// Red, for files that could not be searched.
-pub const RED: u32 = 0xD8475B;
+/// The codes of a match in hue `hue` on `page`: a tint, like that of a marker pen, under text
+/// that stays readable on it.
+fn fitted_match(depth: Depth, page: Page, hue: usize) -> String {
+    let palette = page.palette();
+    if depth == Depth::EightBit {
+        let text = if page.is_dark() { 231 } else { 16 };
+        return format!("1;38;5;{text};48;5;{}", palette.tint_entries[hue]);
+    }
+    let on_way = |step| blend(palette.tints[hue], page.extreme(), step);
+    let tint = reach(on_way, (page.back, SET_OFF), |tint| tint);
+    let text = foreground(depth, page.text, page.extreme(), (tint, MATCHED));
+    let [red, green, blue] = channels(tint);
+    format!("1;{text};48;2;{red};{green};{blue}")
+}
 
-/// xterm palette entries along [`GRADIENT`], for terminals without 24-bit color.
-pub const PALETTE: [u32; 8] = [
-    0xAF5FD7, 0x875FD7, 0x5F5FD7, 0x5F87D7, 0x0087D7, 0x0087AF, 0x008787, 0x00875F,
-];
-
-/// The basic color codes, by the color of ours each stands in for.
-const BASIC: [(u32, u32); 6] = [
-    (GRADIENT[0], 35),
-    (GRADIENT[1], 34),
-    (GRADIENT[2], 36),
-    (GRADIENT[3], 32),
-    (AMBER, 33),
-    (RED, 31),
-];
+/// The code for text in the first color on the way from `start` to `end` that has a contrast
+/// with a background, given as both, once it is rounded to what `depth` can show.
+fn foreground(depth: Depth, start: u32, end: u32, on: (u32, f32)) -> String {
+    let on_way = |step| blend(start, end, step);
+    if depth == Depth::EightBit {
+        let (entry, _) = reach(|step| xterm256(on_way(step)), on, |(_, color)| color);
+        return format!("38;5;{entry}");
+    }
+    let [red, green, blue] = channels(reach(on_way, on, |color| color));
+    format!("38;2;{red};{green};{blue}")
+}
 
 /// Whether variable `name` is set to anything but an empty string, 0, false, no, or off.
 fn env_flag(name: &str) -> bool {
@@ -113,10 +305,18 @@ pub fn auto_color(terminal: bool) -> bool {
 /// Chooses the color depth of a stream, `terminal` saying whether it is one. A `choice` other
 /// than automatic decides first, then `NO_COLOR`, then `FORCE_COLOR` and `CLICOLOR_FORCE`;
 /// otherwise color needs a terminal without `CLICOLOR=0`.
-pub fn detect(choice: ColorChoice, terminal: bool) -> Depth {
+fn detect(choice: ColorChoice, terminal: bool) -> Depth {
     let always = matches!(choice, ColorChoice::Always | ColorChoice::Ansi);
-    if choice == ColorChoice::Never || (!always && no_color()) {
+    if choice == ColorChoice::Never {
         return Depth::None;
+    }
+    if !always && no_color() {
+        // Weights are not colors, and matches must still stand out.
+        return if terminal && term_allows_color() {
+            Depth::Mono
+        } else {
+            Depth::None
+        };
     }
     let wanted = always
         || env_flag("FORCE_COLOR")
@@ -182,15 +382,40 @@ fn blend(start: u32, end: u32, amount: f32) -> u32 {
     })
 }
 
-/// [`GRADIENT`] sampled at `position` in `[0, 1]`.
-pub fn gradient_at(position: f32) -> u32 {
-    let scaled = position.clamp(0.0, 1.0) * (GRADIENT.len() - 1) as f32;
-    let index = (scaled as usize).min(GRADIENT.len() - 2);
-    blend(GRADIENT[index], GRADIENT[index + 1], scaled - index as f32)
+/// The contrast ratio of two colors, from 1 to 21, as WCAG defines it.
+fn contrast(one: u32, other: u32) -> f32 {
+    let luminance = |color: u32| {
+        let [red, green, blue] = channels(color).map(|channel| {
+            let level = channel as f32 / 255.0;
+            if level <= 0.040_45 {
+                level / 12.92
+            } else {
+                ((level + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        0.2126 * red + 0.7152 * green + 0.0722 * blue
+    };
+    let (one, other) = (luminance(one), luminance(other));
+    (one.max(other) + 0.05) / (one.min(other) + 0.05)
 }
 
-/// The nearest xterm 256-color index to `color`: a 6x6x6 cube entry or a gray.
-fn xterm256(color: u32) -> u32 {
+/// The first of `on_way`'s results, from 0 to 1, whose color has contrast `target` with
+/// `back`, or the last if none has it.
+fn reach<T>(on_way: impl Fn(f32) -> T, (back, target): (u32, f32), color: impl Fn(T) -> u32) -> T
+where
+    T: Copy,
+{
+    const STEPS: u8 = 50;
+
+    (0..=STEPS)
+        .map(|step| on_way(f32::from(step) / f32::from(STEPS)))
+        .find(|&found| contrast(color(found), back) >= target)
+        .unwrap_or_else(|| on_way(1.0))
+}
+
+/// The xterm 256-color entry nearest to `color`, of the 6x6x6 cube or the grays, and the color
+/// it has.
+fn xterm256(color: u32) -> (u32, u32) {
     const LEVELS: [u32; 6] = [0, 95, 135, 175, 215, 255];
     let rgb = channels(color);
     let cube = rgb.map(|channel| {
@@ -207,85 +432,159 @@ fn xterm256(color: u32) -> u32 {
     };
     let cube_rgb = cube.map(|index| LEVELS[index as usize]);
     if distance([gray; 3]) < distance(cube_rgb) {
-        232 + gray_index
+        (232 + gray_index, gray * 0x01_01_01)
     } else {
-        16 + 36 * cube[0] + 6 * cube[1] + cube[2]
+        let [red, green, blue] = cube_rgb;
+        let entry = 16 + 36 * cube[0] + 6 * cube[1] + cube[2];
+        (entry, (red << 16) | (green << 8) | blue)
     }
 }
 
-/// The code of the basic color nearest to `color`.
-fn basic(color: u32) -> u32 {
-    let distance = |to: u32| -> u32 {
-        let pairs = channels(color).into_iter().zip(channels(to));
-        pairs.map(|(from, to)| from.abs_diff(to).pow(2)).sum()
-    };
-    (BASIC.iter())
-        .min_by_key(|&&(ours, _)| distance(ours))
-        .map_or(39, |&(_, code)| code)
+/// Whether errors and warnings are colored.
+pub fn colors_stderr() -> bool {
+    let depth = detect(ColorChoice::Auto, io::stderr().is_terminal());
+    !matches!(depth, Depth::None | Depth::Mono)
 }
 
-/// Writes `text` in `ink`, resetting the style after it.
-pub fn paint(out: &mut Vec<u8>, depth: Depth, ink: Ink, text: &[u8]) {
-    if depth == Depth::None || ink == PLAIN {
-        out.extend_from_slice(text);
-        return;
+#[cfg(test)]
+impl Theme {
+    /// A theme for tests of layout, which starts a match of the pattern at index 0 with `<0:`
+    /// and leaves other text as it is.
+    pub fn marked() -> Self {
+        Self {
+            matches: std::array::from_fn(|look| format!("<{look}:")),
+            ..Self::default()
+        }
     }
-    let mut codes = Vec::with_capacity(3);
-    if ink.bold {
-        codes.push("1".to_owned());
-    }
-    if ink.faint {
-        codes.push("2".to_owned());
-    }
-    if let Some(color) = ink.color {
-        codes.push(match depth {
-            Depth::TrueColor => {
-                let [red, green, blue] = channels(color);
-                format!("38;2;{red};{green};{blue}")
-            }
-            Depth::EightBit => format!("38;5;{}", xterm256(color)),
-            Depth::Basic => basic(color).to_string(),
-            Depth::None => String::new(),
-        });
-    }
-    out.extend_from_slice(format!("\x1b[{}m", codes.join(";")).as_bytes());
-    out.extend_from_slice(text);
-    out.extend_from_slice(b"\x1b[0m");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Text and background of popular themes, light and dark, with strong and weak contrast.
+    const PAGES: [Page; 7] = [
+        Page {
+            text: 0xFFFFFF,
+            back: 0x000000,
+        },
+        Page {
+            text: 0x000000,
+            back: 0xFFFFFF,
+        },
+        Page {
+            text: 0xD4D4D4,
+            back: 0x1E1E1E,
+        },
+        Page {
+            text: 0x839496,
+            back: 0x002B36,
+        },
+        Page {
+            text: 0x657B83,
+            back: 0xFDF6E3,
+        },
+        Page {
+            text: 0xF8F8F2,
+            back: 0x282A36,
+        },
+        Page {
+            text: 0x4C4F69,
+            back: 0xEFF1F5,
+        },
+    ];
+
+    /// The color that `codes` sets after `selector`, such as `38;2`.
+    fn color_in(codes: &str, selector: &str) -> u32 {
+        let start = codes.find(selector).expect("the codes set a color") + selector.len() + 1;
+        let channels = codes[start..].split([';', 'm']).take(3);
+        channels.fold(0, |color, channel| {
+            (color << 8) | channel.parse::<u32>().expect("channels are numbers")
+        })
+    }
+
     #[test]
-    fn gradient_ends_at_its_stops() {
-        assert_eq!(gradient_at(0.0), GRADIENT[0]);
-        assert_eq!(gradient_at(1.0), GRADIENT[3]);
-        assert_eq!(gradient_at(0.5), blend(GRADIENT[1], GRADIENT[2], 0.5));
+    fn fitted_colors_are_readable_on_every_page() {
+        for page in PAGES {
+            let theme = Theme::new(Depth::TrueColor, Some(page));
+
+            for (codes, target) in [(&theme.quiet, QUIET), (&theme.context, CONTEXT)] {
+                if !codes.is_empty() {
+                    let text = contrast(color_in(codes, "38;2"), page.back);
+                    assert!(text >= target, "{page:x?}: {text}");
+                }
+            }
+            let alert = contrast(color_in(&theme.alert, "38;2"), page.back);
+            assert!(alert >= READABLE, "{page:x?}: {alert}");
+            for codes in &theme.bars {
+                let bar = contrast(color_in(codes, "38;2"), page.back);
+                assert!(bar >= READABLE, "{page:x?} {codes:?}: {bar}");
+            }
+            for codes in &theme.matches {
+                let tint = color_in(codes, ";48;2");
+                let text = contrast(color_in(codes, "38;2"), tint);
+                assert!(text >= READABLE, "{page:x?} {codes:?}: {text}");
+                assert!(contrast(tint, page.back) >= SET_OFF, "{page:x?} {codes:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn bars_of_the_xterm_palette_keep_their_hues() {
+        for page in PAGES {
+            let mut bars = Theme::new(Depth::EightBit, Some(page)).bars.to_vec();
+
+            // Entries from 232 on are gray, as are 16 and 231, the ends of the cube.
+            assert!(
+                bars.iter().all(|codes| {
+                    let entry = codes.strip_prefix("\x1b[38;5;");
+                    let entry = entry.and_then(|entry| entry.strip_suffix('m')?.parse().ok());
+                    entry.is_some_and(|entry: u32| (17..231).contains(&entry))
+                }),
+                "{page:x?}: {bars:?}"
+            );
+            bars.sort_unstable();
+            bars.dedup();
+            assert_eq!(bars.len(), HUES, "{page:x?}: {bars:?}");
+        }
+    }
+
+    #[test]
+    fn looks_repeat_only_after_every_hue_is_underlined() {
+        for depth in [Depth::Basic, Depth::EightBit, Depth::TrueColor] {
+            for page in [None, Some(PAGES[0]), Some(PAGES[1])] {
+                let theme = Theme::new(depth, page.filter(|_| depth != Depth::Basic));
+                let mut looks = theme.matches.to_vec();
+                looks.sort_unstable();
+                looks.dedup();
+                let hues = if depth == Depth::Basic || page.is_none() {
+                    BASIC_HUES.len()
+                } else {
+                    HUES
+                };
+                assert_eq!(looks.len(), 2 * hues, "{depth:?} {page:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_pages_get_the_palette_of_the_terminal() {
+        let mut out = Vec::new();
+        let theme = Theme::new(Depth::TrueColor, None);
+        theme.paint(&mut out, Ink::Match(0), "a");
+        theme.paint(&mut out, Ink::Quiet, "b");
+        theme.paint(&mut out, Ink::Bar(1), "|");
+        let mono = Theme::new(Depth::Mono, None);
+        mono.paint(&mut out, Ink::Match(1), "c");
+        mono.paint(&mut out, Ink::Bar(1), "|");
+        Theme::new(Depth::None, None).paint(&mut out, Ink::Match(1), "d");
+
+        assert_eq!(out, b"\x1b[7;33ma\x1b[0mb\x1b[36m|\x1b[0m\x1b[7mc\x1b[0m|d");
     }
 
     #[test]
     fn xterm256_picks_cube_and_gray_entries() {
-        assert_eq!(xterm256(0xFF0000), 196);
-        assert_eq!(xterm256(0x808080), 244);
-    }
-
-    #[test]
-    fn basic_colors_stand_in_for_the_nearest_of_ours() {
-        assert_eq!(
-            BASIC.map(|(ours, _)| basic(ours)),
-            BASIC.map(|(_, code)| code)
-        );
-        assert_eq!(basic(0xAF5FD7), 35);
-    }
-
-    #[test]
-    fn paint_writes_escapes_only_with_color() {
-        let mut out = Vec::new();
-        paint(&mut out, Depth::None, BOLD, b"a");
-        paint(&mut out, Depth::TrueColor, colored(0x0A0B0C).bold(), b"b");
-        paint(&mut out, Depth::EightBit, FAINT, b"c");
-
-        assert_eq!(out, b"a\x1b[1;38;2;10;11;12mb\x1b[0m\x1b[2mc\x1b[0m");
+        assert_eq!(xterm256(0xFA0000), (196, 0xFF0000));
+        assert_eq!(xterm256(0x808080), (244, 0x808080));
     }
 }

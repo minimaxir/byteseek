@@ -225,14 +225,45 @@ fn pretty_output_heads_matches_and_sums_up_without_escapes_when_piped() {
     assert_eq!(output.status.code(), Some(0));
     assert!(
         text.starts_with(
-            "app.log  1 line \u{b7} modified 2026-03-18 10:15\n2 \u{258e} ERROR failed\n\n\
-             src/lib.rs  1 line \u{b7} modified 2026-03-18 10:15\n\
-             1 \u{258e} // ERROR in code\n\n\
-             2 matches \u{b7} 2 of 2 files \u{b7} 64 B in "
+            "app.log  1 match, modified 2026-03-18 10:15\n  2 \u{258e} ERROR failed\n\n\
+             src/lib.rs  1 match, modified 2026-03-18 10:15\n\
+             \x20 1 \u{258e} // ERROR in code\n\n\
+             2 matches in both files\n"
         ),
         "{text}"
     );
     assert!(!text.contains('\x1b'));
+}
+
+#[test]
+fn pretty_output_keeps_its_layout_with_flags_that_change_lines() {
+    let root = tempfile::tempdir().expect("a directory should be created");
+    let text = "    fn main() {\n        run();\n    }\nfn main() {}\nfn main() {}\n";
+    fs::write(root.path().join("a.rs"), text).expect("text should be written");
+    let search = |args: &[&str]| {
+        let args = [&["-p", "--sort=path"], args, &["a.rs"]].concat();
+        let text = stdout(&byteseek(root.path(), &args));
+        let (heading, rest) = text.split_once('\n').expect("a heading should be written");
+        assert!(heading.starts_with("a.rs  modified"), "{heading}");
+        rest.to_owned()
+    };
+
+    assert_eq!(
+        search(&["-U", r"main\(\) \{\n[^}]*\}"]),
+        "  1 \u{258e}     fn main() {\n  2 \u{258e}         run();\n  3 \u{258e}     }\n\n1 match on 3 lines\n"
+    );
+    assert_eq!(
+        search(&["-r", "go", "run"]),
+        "  2 \u{258e}         go();\n\n1 match\n"
+    );
+    assert_eq!(
+        search(&["-m1", "-C4", "--trim", "main"]),
+        "  1 \u{258e} fn main() {\n  2   run();\n  3   }\n  4   fn main() {}\n  5   fn main() {}\n\n1 match (-m stops each file at 1)\n"
+    );
+    assert_eq!(
+        search(&["-bo", "-e", "main", "-e", "main..", "-m1"]),
+        "1:7 \u{258e} main\n    \u{258e} main()\n\n2 matches on 1 line (-m stops each file at 1)\nmain  1    main..  1\n"
+    );
 }
 
 #[test]
@@ -251,7 +282,7 @@ fn usage_and_file_errors_are_labeled_on_stderr() {
     );
     assert_eq!(missing_file.status.code(), Some(2));
     assert!(stderr(&missing_file).starts_with("error: missing.txt: "));
-    assert!(stdout(&missing_file).contains(" \u{b7} 1 error \u{b7} 1 of 1 file \u{b7} "));
+    assert!(stdout(&missing_file).ends_with("\n1 match, 1 error\n"));
 }
 
 /// One service described in each structured format, beside text that mentions the same key.
@@ -452,11 +483,17 @@ fn reports_follow_the_filters_of_the_search() {
 
     assert_eq!(
         stdout(&report),
-        "3 matches \u{b7} 3 lines \u{b7} 2 of 2 files \u{b7} 64 B\n\n\
-         Files       matches  lines\napp.log           2      2\nsrc/lib.rs        1      1\n\n\
-         Patterns  matches  files\nerr(or)         3      2\n"
+        format!(
+            "3 matches in both files\n\n\
+             Files       matches  lines\n\
+             app.log           2      2  {}\n\
+             src/lib.rs        1      1  {}\n\n\
+             Patterns  matches  files\nerr(or)         3      2\n",
+            "\u{2501}".repeat(24),
+            "\u{2501}".repeat(12)
+        )
     );
-    assert!(stdout(&logs).starts_with("1 match \u{b7} 1 line \u{b7} 1 of 1 file"));
+    assert!(stdout(&logs).starts_with("1 match\n"));
     assert_eq!(mistaken.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&mistaken.stderr).contains("pass --report=dirs"));
 }
@@ -543,8 +580,5 @@ fn pretty_output_heads_and_counts_binary_files() {
         output.starts_with("blob.bin  binary file matches\n"),
         "{output}"
     );
-    assert!(
-        output.contains("1 match \u{b7} 1 of 1 file \u{b7} 13 B"),
-        "{output}"
-    );
+    assert!(output.ends_with("\n1 match\n"), "{output}");
 }

@@ -100,6 +100,16 @@ impl LoosePath {
         };
         value_matches && self.paths.is_match(path)
     }
+
+    /// Whether the node at `path` matches, also from the root of its document, whose index is
+    /// the first `index_len` bytes after the `$`.
+    pub(crate) fn names(&self, path: &str, index_len: usize) -> bool {
+        let in_document = || format!("${}", &path["$".len() + index_len..]);
+        self.matches(path.as_bytes(), None)
+            || (index_len > 0
+                && self.starts_in_document
+                && self.matches(in_document().as_bytes(), None))
+    }
 }
 
 #[cfg(test)]

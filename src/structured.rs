@@ -3,8 +3,12 @@ use json_spanned_value::spanned as json_spanned;
 use smallvec::SmallVec;
 
 use self::collector::MatchCollector;
+#[cfg(feature = "cli")]
+pub(crate) use self::compact::one_line_value;
 pub(crate) use self::loose::LoosePath;
-use self::path::format_path_from_segments;
+pub(crate) use self::path::format_path_from_segments;
+#[cfg(feature = "cli")]
+pub(crate) use self::resolved::Documents;
 use crate::exact::{MultiPatternEngine, SinglePatternEngine};
 use crate::json_scanner::{
     HitPath, JsonPathBatch, ParsedPathQuery, PathSegment, has_wildcard, is_whole_json,
@@ -22,6 +26,8 @@ use crate::{
 };
 
 mod collector;
+#[cfg(feature = "cli")]
+mod compact;
 mod fast;
 mod loose;
 mod objects;
@@ -29,6 +35,8 @@ mod path;
 mod predicate;
 #[cfg(feature = "python")]
 pub(crate) mod python_value;
+#[cfg(feature = "cli")]
+mod resolved;
 mod value;
 
 /// Pattern indexes keyed by the node text (path, or `path=value`) they name. Most node texts

@@ -35,6 +35,8 @@ cli = [
     "dep:jiff",
     "dep:serde",
     "dep:simdutf8",
+    "dep:rustix",
+    "dep:terminal-colorsaurus",
     "dep:terminal_size",
     "dep:tracing",
     "dep:tracing-subscriber",
@@ -88,6 +90,8 @@ simdutf8 = { version = "0.1.5", optional = true }
 smallvec = { version = "1.15.1", features = ["union"] }
 # Moves deep parses and visits onto a heap stack segment when a thread's stack runs low.
 stacker = "0.1.25"
+# Asks the terminal for its background and text colors, which `--pretty` fits its own to.
+terminal-colorsaurus = { version = "1.0.3", optional = true }
 terminal_size = { version = "0.4.4", optional = true }
 thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["parsing"] }
@@ -117,6 +121,10 @@ required-features = ["cli"]
 [profile.release]
 codegen-units = 1
 lto = "fat"
+
+[target.'cfg(unix)'.dependencies]
+# Tells whether this process may ask the terminal anything, which a background job may not.
+rustix = { version = "1", optional = true, features = ["process", "stdio", "termios"] }
 
 [dev-dependencies]
 criterion = { version = "0.8.2", features = ["html_reports"] }

@@ -66,6 +66,8 @@ impl Input {
 pub struct Inputs {
     /// Literal patterns, or byteseek queries and predicates.
     pub patterns: Vec<String>,
+    /// The patterns as they were typed.
+    pub typed: Vec<String>,
     /// Inputs in command-line order; never empty.
     pub inputs: Vec<Input>,
     /// No path was given, so `./` is searched and printed paths drop that prefix.
@@ -121,6 +123,7 @@ impl Inputs {
                 })?,
             );
         }
+        let typed = patterns.clone();
         let infers_format = args.infers_format(&patterns);
         let case_mode = args.case_mode(&patterns);
         let own_syntax = infers_format || args.query() || args.structured_mode().is_some();
@@ -154,6 +157,7 @@ impl Inputs {
         }
         Ok(Self {
             patterns,
+            typed,
             inputs,
             implicit_dir,
             infers_format,

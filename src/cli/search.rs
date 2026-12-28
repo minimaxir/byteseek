@@ -20,8 +20,9 @@ use crate::cli::args::{Mode, Selection};
 use crate::cli::detail::Detail;
 pub use crate::cli::pieces::Binary;
 use crate::cli::pieces::{CONCURRENT_PIECE_LEN, Nuls, Piece, Pieces, read_piece_at};
-use crate::cli::pretty::{LineStarts, Pretty, Row, Tally};
+use crate::cli::pretty::{Line, LineStarts, Pretty, Tally};
 use crate::cli::printer::{CONTEXT_SEPARATOR, MATCH_SEPARATOR, Printer};
+use crate::cli::records::{Fields, Found};
 use crate::cli::report::Report;
 use crate::matcher::terminated_line_content_end;
 use crate::{
@@ -856,6 +857,11 @@ pub struct FileSearcher<'a> {
     pub printer: Printer,
     /// The `--pretty` layout, which replaces the printer's.
     pub pretty: Option<Pretty<'a>>,
+    /// A searcher for each pattern alone, where matches of several may overlap and output
+    /// tells how often each matched; empty if the searcher's own matches do.
+    pub each: &'a [Searcher],
+    /// Finds the other values that matching predicates compare, for `--pretty`.
+    pub fields: Option<&'a Fields>,
     /// Totals for the `--pretty` summary.
     pub tally: Option<&'a Tally>,
     /// Files are parsed as structured documents.
@@ -1567,14 +1573,7 @@ impl FileSearcher<'_> {
         }
 
         let text = lossy_text(bytes);
-        let mut found = self.searcher.find_lines(&text);
-        if self.selection.whole_line {
-            found.retain_mut(|line| {
-                let len = line.line.len();
-                line.matches.retain(|span| spans_line(span, len));
-                !line.matches.is_empty()
-            });
-        }
+        let found = self.lines_in(&text);
         let prints_raw_lines =
             self.mode == Mode::Lines || (self.mode == Mode::OnlyMatching && self.printer.column);
         let raw = RawLines::new(
@@ -1735,6 +1734,60 @@ impl FileSearcher<'_> {
         }
     }
 
+    /// The lines of `text` with matches that select them. With [`Self::each`], every match of
+    /// every pattern is among them, whether or not it overlaps another's.
+    pub fn lines_in<'t>(&self, text: &'t str) -> Vec<LineMatch<'t>> {
+        let mut found = self.searcher.find_lines(text);
+        if !self.each.is_empty() {
+            for line in &mut found {
+                line.matches.clear();
+                for (pattern_index, searcher) in self.each.iter().enumerate() {
+                    let matches = searcher.find(line.line).into_iter();
+                    line.matches.extend(matches.map(|found| Match {
+                        pattern_index,
+                        ..found
+                    }));
+                }
+                (line.matches)
+                    .sort_unstable_by_key(|found| (found.start, found.end, found.pattern_index));
+            }
+        }
+        if self.selection.whole_line {
+            found.retain_mut(|line| {
+                let len = line.line.len();
+                line.matches.retain(|span| spans_line(span, len));
+                !line.matches.is_empty()
+            });
+        }
+        found
+    }
+
+    /// The values that predicates matching in the structured document `text` compare, and what
+    /// they are, if there are predicates.
+    pub fn compared<'t>(
+        &self,
+        path: &[u8],
+        text: &'t str,
+    ) -> Option<(&Fields, Vec<StructuredMatch<'t>>)> {
+        let fields = self.fields?;
+        let files = FileSearcher {
+            searcher: &fields.searcher,
+            formats: fields.formats.as_ref(),
+            ..*self
+        };
+        Some((fields, files.find_structured(path, text).ok()?.0))
+    }
+
+    /// The format of the structured document `text` of the file at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if neither the file's name nor its text tells.
+    pub fn format_of(&self, path: &[u8], text: &str) -> Result<StructuredMode> {
+        let mode = self.searcher_for(path, text)?.config().structured_mode();
+        mode.context("the search is not structured")
+    }
+
     /// The lines of a piece selected by `found` matches, or of its `line_count` lines the
     /// others when inverting, past the `kept` lines an earlier piece searched. Indexes count
     /// from the piece's first line.
@@ -1791,10 +1844,13 @@ impl FileSearcher<'_> {
             return;
         }
         if let Some(pretty) = self.pretty {
-            let rows: Vec<(usize, &str, &[Match])> = (selected.iter())
-                .map(|line| (line.index + 1, line.line.unwrap_or_default(), line.matches))
+            let lines: Vec<Line> = (selected.iter())
+                .map(|line| {
+                    let text = line.line.unwrap_or_default();
+                    Line::selected(line.index + 1, text, line.matches)
+                })
                 .collect();
-            pretty.only_matches(out, path, &rows);
+            pretty.only_matches(out, path, &lines);
             return;
         }
         self.write_heading(path, progress, out);
@@ -1872,14 +1928,20 @@ impl FileSearcher<'_> {
                     Some(Ok(line)) => line.line.map_or_else(|| text_of(line.index), Cow::Borrowed),
                 })
                 .collect();
-            let rows: Vec<Row> = (slots.iter().zip(&texts))
-                .map(|(slot, text)| match shown(slot) {
-                    None => Row::Gap,
-                    Some(Err(index)) => Row::Context(index + 1, text),
-                    Some(Ok(line)) => Row::Selected(line.index + 1, text, line.matches),
+            let lines: Vec<Line> = (slots.iter().zip(&texts))
+                .filter_map(|(slot, text)| {
+                    Some(match *slot {
+                        Slot::Gap => return None,
+                        // Lines past the limit of `-m` are not among those counted.
+                        Slot::Context(index) => Line::context(index + 1, text),
+                        Slot::Selected(position) => {
+                            let line = &selected[position];
+                            Line::selected(line.index + 1, text, line.matches)
+                        }
+                    })
                 })
                 .collect();
-            pretty.lines(out, path, &rows);
+            pretty.lines(out, path, &lines);
             return;
         }
         self.write_heading(path, progress, out);
@@ -1943,7 +2005,17 @@ impl FileSearcher<'_> {
             Mode::Lines | Mode::OnlyMatching if found.is_empty() => false,
             Mode::Lines | Mode::OnlyMatching => {
                 if let Some(pretty) = self.pretty {
-                    pretty.structured(out, path, text, found);
+                    let Ok(mode) = self.format_of(path, text) else {
+                        return false;
+                    };
+                    let compared = self.compared(path, text);
+                    let found = Found {
+                        text,
+                        mode,
+                        matches: found,
+                        fields: (compared.as_ref()).map(|(fields, found)| (*fields, &found[..])),
+                    };
+                    pretty.structured(out, path, found);
                     return true;
                 }
                 self.printer.heading(out, path);
@@ -1971,13 +2043,7 @@ impl FileSearcher<'_> {
     pub fn write_count(&self, path: &[u8], count: usize, out: &mut Vec<u8>) -> bool {
         if count > 0 || self.include_zero {
             match self.pretty {
-                // Structured counts are always of matches, as documents have no lines.
-                Some(pretty) => pretty.count(
-                    out,
-                    path,
-                    count,
-                    self.mode == Mode::CountMatches || self.structured,
-                ),
+                Some(pretty) => pretty.count(out, path, count),
                 None => self.printer.count(out, path, count),
             }
         }
@@ -2185,6 +2251,8 @@ mod tests {
             context,
             printer,
             pretty: None,
+            each: &[],
+            fields: None,
             tally: None,
             structured: false,
             formats: None,
@@ -2343,6 +2411,8 @@ mod tests {
             context: (0, 0),
             printer: PRINTER,
             pretty: None,
+            each: &[],
+            fields: None,
             tally: None,
             structured: false,
             formats: None,
@@ -2368,14 +2438,20 @@ mod tests {
             context: (0, 0),
             printer: PRINTER,
             pretty: Some(Pretty {
-                depth: crate::cli::style::Depth::None,
+                theme: &crate::cli::style::Theme::default(),
+                links: &crate::cli::links::LinkFormat::default(),
                 width: None,
-                patterns: 1,
+                several: true,
                 numbers: true,
                 columns: false,
                 headings: true,
                 values: None,
+                limit: crate::cli::pretty::Limit::Rows,
+                trim: false,
+                max_count: None,
             }),
+            each: &[],
+            fields: None,
             tally: Some(&tally),
             structured: false,
             formats: None,
@@ -2387,7 +2463,7 @@ mod tests {
 
         assert_eq!(
             String::from_utf8(out).expect("output should be UTF-8"),
-            "t  1 line \u{b7} 2 matches\n2 \u{258e} ERROR one ERROR\n"
+            "t  2 matches on 1 line\n  2 \u{258e} ERROR one ERROR\n"
         );
     }
 
