@@ -90,6 +90,7 @@ pub(super) struct MatchCollector<'engine, 'haystack> {
     haystack: &'haystack str,
     config: SearchConfig,
     record_nodes: bool,
+    keep_paths: bool,
     matches: Vec<StructuredMatch<'haystack>>,
     path: Vec<u8>,
     /// Length of the path of the document being read: `$`, or `$[i]` in a stream.
@@ -177,6 +178,26 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
         config: SearchConfig,
         limit: usize,
     ) -> Self {
+        Self::new_inner(engine, (haystack, span), config, limit, true)
+    }
+
+    /// A collector for a span-only search, which leaves match paths empty.
+    pub(super) fn new_spans(
+        engine: &'engine StructuredEngine,
+        (haystack, span): (&'haystack str, Range<usize>),
+        config: SearchConfig,
+        limit: usize,
+    ) -> Self {
+        Self::new_inner(engine, (haystack, span), config, limit, false)
+    }
+
+    fn new_inner(
+        engine: &'engine StructuredEngine,
+        (haystack, span): (&'haystack str, Range<usize>),
+        config: SearchConfig,
+        limit: usize,
+        keep_paths: bool,
+    ) -> Self {
         let mut path = Vec::with_capacity(128);
         path.push(b'$');
         let value_occurrences = engine
@@ -194,6 +215,7 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
                 || !engine.parsed_path_queries.is_empty()
                 || !engine.parsed_path_value_queries.is_empty()
                 || !engine.loose_paths.is_empty(),
+            keep_paths,
             matches: Vec::with_capacity(limit.min(64)),
             path,
             document_path_len: 1,
@@ -323,23 +345,32 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
             if !named && engine.loose_paths.is_empty() {
                 continue;
             }
-            self.node_text.clear();
-            self.node_text.push(b'$');
-            self.node_text.extend_from_slice(keys);
+            let path = if relative {
+                self.node_text.clear();
+                self.node_text.push(b'$');
+                self.node_text.extend_from_slice(keys);
+                Cow::Borrowed(self.node_text.as_slice())
+            } else {
+                Cow::Borrowed(self.path.as_slice())
+            };
             for loose in &engine.loose_paths {
                 if loose.has_value() == value.is_some()
                     && (!relative || loose.starts_in_document)
-                    && loose.matches(&self.node_text, value)
+                    && loose.matches(path.as_ref(), value)
                 {
                     patterns.push(loose.pattern_index);
                 }
             }
             if named {
                 if let Some(value) = value {
-                    self.node_text.push(b'=');
-                    self.node_text.extend_from_slice(value.as_bytes());
+                    let mut named_path = Vec::with_capacity(path.len() + 1 + value.len());
+                    named_path.extend_from_slice(path.as_ref());
+                    named_path.push(b'=');
+                    named_path.extend_from_slice(value.as_bytes());
+                    patterns.extend(nodes.get(&named_path).into_iter().flatten().copied());
+                } else {
+                    patterns.extend(nodes.get(path.as_ref()).into_iter().flatten().copied());
                 }
-                patterns.extend(nodes.get(&self.node_text).into_iter().flatten().copied());
             }
         }
         patterns.sort_unstable();
@@ -357,7 +388,11 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
         let Some(last_pattern_index) = matched_patterns.pop() else {
             return;
         };
-        let path = self.current_path_string();
+        let path = if self.keep_paths {
+            self.current_path_string()
+        } else {
+            String::new()
+        };
         let node_text = &self.haystack[span.0..span.1];
         // Charge for the path copies now; the budget is checked at the next node.
         let copied = path.len().saturating_mul(matched_patterns.len() + 1);
@@ -441,7 +476,11 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
             }
             match evaluate_compiled_predicate(node, self.haystack, predicate) {
                 Ok(Some((start, end))) => {
-                    let path = self.predicate_path_string(&predicate.clauses[0].segments);
+                    let path = if self.keep_paths {
+                        self.predicate_path_string(&predicate.clauses[0].segments)
+                    } else {
+                        String::new()
+                    };
                     self.matches.push(make_structured_match(
                         &self.haystack[start..end],
                         (start, end),

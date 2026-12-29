@@ -3,13 +3,16 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use libyaml_safer::Parser as YamlParser;
+use libyaml_safer::{EventData as YamlEventData, Parser as YamlParser};
 use memchr::memchr3;
 
+use super::error::line_column;
 use super::tree::Tree;
-use super::value::load_yaml_document;
-use super::yaml_parser::{document_starts, has_plain_characters, parse_yaml_document};
-use crate::SearchError;
+use super::value::{MAX_NESTING, call_libyaml, load_yaml_document};
+use super::yaml_parser::{
+    document_starts, has_plain_characters, parse_yaml_document, yaml_may_exceed_nesting,
+};
+use crate::{SearchError, StructuredMode};
 
 /// A YAML stream split at its document markers.
 pub(super) struct YamlStream<'t> {
@@ -102,6 +105,47 @@ pub(super) fn libyaml_input(text: &str) -> Cow<'_, str> {
     }
 }
 
+pub(super) fn yaml_nesting_error(text: &str, offset: usize) -> SearchError {
+    let (line, column) = line_column(text, offset);
+    SearchError::StructuredParse {
+        mode: StructuredMode::Yaml,
+        message: format!("values are nested too deeply at line {line} column {column}"),
+    }
+}
+
+/// Rejects excessive nesting before libyaml builds a document, while events are still lazy.
+fn check_yaml_nesting(input: &str, text: &str, span: &Range<usize>) -> Result<(), SearchError> {
+    let mut parser = YamlParser::new();
+    let mut bytes = input.as_bytes();
+    parser.set_input_string(&mut bytes);
+    let mut depth = 0_usize;
+    for event in parser {
+        let event = call_libyaml(|| event)?;
+        let offset = || {
+            usize::try_from(event.start_mark.index).map_or(text.len(), |index| {
+                span.start.saturating_add(index).min(text.len())
+            })
+        };
+        match &event.data {
+            YamlEventData::SequenceStart { .. } | YamlEventData::MappingStart { .. } => {
+                if depth >= MAX_NESTING {
+                    return Err(yaml_nesting_error(text, offset()));
+                }
+                depth += 1;
+            }
+            YamlEventData::SequenceEnd | YamlEventData::MappingEnd => {
+                depth = depth.saturating_sub(1);
+            }
+            YamlEventData::Scalar { .. } | YamlEventData::Alias { .. } if depth >= MAX_NESTING => {
+                return Err(yaml_nesting_error(text, offset()));
+            }
+            YamlEventData::StreamEnd => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Has libyaml read the part of `text` at `span`, and passes on each document until `visit`
 /// returns false.
 ///
@@ -118,6 +162,9 @@ pub(super) fn read_with_libyaml<'t>(
     let mut bytes = input.as_bytes();
     parser.set_input_string(&mut bytes);
     loop {
+        if yaml_may_exceed_nesting(&text[span.clone()]) {
+            check_yaml_nesting(&input, text, &span)?;
+        }
         let document = load_yaml_document(&mut parser)?;
         if document.nodes.is_empty() {
             return Ok(());
@@ -128,7 +175,7 @@ pub(super) fn read_with_libyaml<'t>(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cli"))]
 mod tests {
     use libyaml_safer::ScalarStyle;
 
@@ -154,6 +201,9 @@ mod tests {
         "- |\n a\n- >\n\n\n  b\n  c\n\n\n- |-\n- end",
         "a: |\n  foo",
         "a b: c\n? x\n: y\nd: %e\n@f: g\n",
+        "properties:\n  ? ''\n  : type: array\n    items:\n      $ref: '#/x'\n  required:\n  - ''\n",
+        "? key\n: value\nother: entry\n",
+        "a: &x\n  ? k\n  : v\nb: *x\n",
         "\ta: 1\nb:\t2\nc: 3\t# d\n",
         "a: [1, 2\nb: 3\n",
         "plain\n",
@@ -225,6 +275,13 @@ mod tests {
         if result.as_ref().is_err_and(panicked) {
             return false;
         }
+        // The byte parser keeps the nearest repeated anchor; libyaml rejects those documents.
+        if result
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("duplicate anchor"))
+        {
+            return false;
+        }
         let Some(spans) = stream.spans() else {
             return false;
         };
@@ -290,6 +347,10 @@ mod tests {
     fn yaml_reads_as_libyaml_reads_it() {
         let own = SNIPPETS.iter().filter(|text| assert_reads_as_libyaml(text));
         assert!(own.count() >= 17);
+        assert!(assert_reads_as_libyaml(
+            "properties:\n  ? ''\n  : type: array\n    items:\n      $ref: '#/x'\n  required:\n  - ''\n"
+        ));
+        assert!(assert_reads_as_libyaml("? key\n: value\nother: entry\n"));
     }
 
     #[test]

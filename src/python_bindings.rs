@@ -5,17 +5,23 @@ use std::sync::Arc;
 
 use pyo3::IntoPyObjectExt;
 use pyo3::create_exception;
-use pyo3::exceptions::{PyFileNotFoundError, PyValueError};
+use pyo3::exceptions::{PyFileNotFoundError, PyTypeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyInt, PyList, PyModule, PyString, PyTuple};
+use pyo3::types::{
+    PyByteArray, PyBytes, PyDict, PyInt, PyList, PyMemoryView, PyModule, PyString, PyTuple,
+};
 use smallvec::SmallVec;
 
-use crate::structured::python_value::{NodeContext, TomlSource, node_value};
+use crate::structured::python_value::{
+    ContextState, DocumentSource, MatchValue, NodeContext, Selection, document_value, json_values,
+    node_value, selection_values, toml_objects, toml_values, yaml_objects, yaml_values,
+    yaml_values_from_full,
+};
 use crate::{
     CaseMode, Match, OwnedStructuredMatch, PathOrder, SearchConfig, Searcher, StructuredMatch,
-    StructuredMatchKind, StructuredMode, StructuredPredicateHandling,
+    StructuredMatchKind, StructuredMode, StructuredPredicateHandling, effective_limit,
 };
 
 // Named for the re-exporting package so tracebacks and `pickle` see `byteseek.SearchError`.
@@ -27,6 +33,61 @@ create_exception!(
     PyValueError,
     "Raised when patterns or options are invalid, or a searched text or file can't be read."
 );
+
+/// Python text input, retaining its object so TOML matches can read it again later.
+#[derive(Debug)]
+pub(crate) struct SearchText(Py<PyAny>);
+
+impl SearchText {
+    pub(crate) fn from_object(object: Py<PyAny>) -> Self {
+        Self(object)
+    }
+
+    pub(crate) fn clone_ref(&self, py: Python<'_>) -> Self {
+        Self(self.0.clone_ref(py))
+    }
+
+    pub(crate) fn object(&self, py: Python<'_>) -> Py<PyAny> {
+        self.0.clone_ref(py)
+    }
+
+    pub(crate) fn text<'a>(&'a self, py: Python<'a>) -> PyResult<&'a str> {
+        let object = self.0.bind(py);
+        if let Ok(text) = object.cast::<PyString>() {
+            return text.to_str();
+        }
+        if let Ok(bytes) = object.cast::<PyBytes>() {
+            return simdutf8::compat::from_utf8(bytes.as_bytes()).map_err(|error| {
+                SearchError::new_err(format!(
+                    "input is not valid UTF-8 at byte offset {}",
+                    error.valid_up_to()
+                ))
+            });
+        }
+        Err(PyTypeError::new_err(
+            "expected str, bytes, bytearray, or memoryview",
+        ))
+    }
+}
+
+impl<'a, 'py> FromPyObject<'a, 'py> for SearchText {
+    type Error = PyErr;
+
+    fn extract(object: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        let object = object.to_owned();
+        if object.is_instance_of::<PyString>() || object.is_instance_of::<PyBytes>() {
+            return Ok(Self(object.unbind()));
+        }
+        if object.is_instance_of::<PyByteArray>() || object.is_instance_of::<PyMemoryView>() {
+            // `bytes(view)` also handles non-contiguous and non-byte memoryviews.
+            let bytes = object.py().get_type::<PyBytes>().call1((object,))?;
+            return Ok(Self(bytes.cast_into::<PyBytes>()?.unbind().into()));
+        }
+        Err(PyTypeError::new_err(
+            "expected str, bytes, bytearray, or memoryview",
+        ))
+    }
+}
 
 /// `errno.ENOENT`, which is 2 on every platform CPython supports.
 const ENOENT: i32 = 2;
@@ -464,18 +525,19 @@ python_result! {
             self.match_kind
         }
 
-        /// Reads `node_text` into the Python value it means, as byteseek's predicates read
-        /// it, parsing it again on each call.
+        /// Reads `node_text` into the Python value it means, as byteseek's predicates read it.
+        /// YAML nodes containing `*` retain their searched document for alias fallback.
         ///
-        /// Raises `ValueError` when `node_text` doesn't read as a value on its own.
+        /// Raises `ValueError` when the value cannot be read, its alias expansion is too large,
+        /// JSON is nested more than 128 levels deep, or a TOML date or time Python can't hold.
         fn value<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-            node_value(
-                py,
-                self.mode,
-                self.node_text.bind(py).to_str()?,
-                self.path.bind(py).to_str()?,
-                &self.context,
-            )
+            let matched = MatchValue {
+                node_text: self.node_text.bind(py).to_str()?,
+                path: self.path.bind(py).to_str()?,
+                start: self.start.extract(py)?,
+                end: self.end.extract(py)?,
+            };
+            node_value(py, self.mode, matched, &self.context)
         }
 
         #[staticmethod]
@@ -493,9 +555,6 @@ python_result! {
         }
     }
 }
-
-/// What a pickled match holds of its document.
-type ContextState = (Option<u32>, Option<(Py<PyString>, bool)>);
 
 impl PyStructuredMatch {
     fn state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
@@ -563,8 +622,8 @@ python_result! {
 
 impl PyStructuredFileMatchResult {
     fn state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        // One `str` for the document, which the pickle then holds once.
-        let mut shared: Option<Py<PyString>> = None;
+        // One searched-text object for the document, which the pickle then holds once.
+        let mut shared: Option<Py<PyAny>> = None;
         let matches = self.matches.iter().map(|(context, matched)| {
             let (column, toml) = match &shared {
                 Some(document) => context.parts_in(py, document),
@@ -673,9 +732,9 @@ macro_rules! python_config {
             /// * `overlapping` - Report matches that overlap one another.
             /// * `ignore_gitignore` - Search files that `.gitignore` rules exclude.
             /// * `hidden` - Search hidden files and directories too.
-            /// * `max_matches` - Stop after this many matches in each text or file.
-            ///   `find_lines` counts each line's matches apart, except for boolean queries
-            ///   and structured patterns.
+            /// * `max_matches` - Limit returned matches in each text or file. `find_lines`
+            ///   counts each line's matches apart, except for boolean queries and structured
+            ///   patterns.
             /// * `max_edit_distance` - Also match text within this many insertions, deletions,
             ///   or substitutions of a pattern.
             /// * `structured_mode` - Parse texts and files as this format for structured search.
@@ -763,7 +822,8 @@ python_config! {
 /// Compiled search patterns, reused for every search of strings, files, or directories.
 ///
 /// Searches release the GIL, so threads can search at once. Search methods raise
-/// `SearchError` for structured input that doesn't parse.
+/// `SearchError` for structured parse errors; reading a match value can raise `ValueError`.
+/// Python `str` input containing a lone surrogate raises `UnicodeEncodeError`.
 // Searchers are immutable after construction; `frozen` drops the per-call borrow checks.
 #[pyclass(frozen, name = "Searcher", module = "byteseek")]
 struct PySearcher {
@@ -786,7 +846,8 @@ impl PySearcher {
     /// Compiles `patterns`, a string or an iterable of strings, with `config`.
     ///
     /// Raises `SearchError` when there are no patterns, a pattern is empty, or a pattern
-    /// isn't valid for the configured mode.
+    /// isn't valid for the configured mode. A pattern containing a lone surrogate raises
+    /// `UnicodeEncodeError`.
     #[new]
     #[pyo3(signature = (patterns, config=None))]
     fn new(
@@ -859,7 +920,7 @@ impl PySearcher {
         (self.patterns(py), self.config())
     }
 
-    /// Returns every match in `text`, in order.
+    /// Returns matches in `text`, in order, up to `max_matches`.
     fn find<'py>(&self, py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyList>> {
         let matches = search(py, || self.inner.try_find(text))?;
         object_list(py, matches, |matched| {
@@ -898,8 +959,9 @@ impl PySearcher {
         object_list(py, lines, |line| PyLineMatch::from_rust(py, line))
     }
 
-    /// Searches a file, or every file under a directory, skipping hidden and binary files
-    /// and files `.gitignore` excludes. Returns one result per file with a match.
+    /// Searches a file, or every file under a directory. During directory traversal, skips
+    /// hidden, non-UTF-8, NUL-containing, and `.gitignore`-excluded files by default. A directly
+    /// named file bypasses directory filtering. Returns one result per file with a match.
     ///
     /// Files under a directory that are not valid UTF-8 count as binary; a path naming such
     /// a file raises `SearchError`, as does any file without read permission. Raises
@@ -912,32 +974,108 @@ impl PySearcher {
         })
     }
 
-    /// Parses `text` in the configured structured format and returns every match.
+    /// Parses `text` in the configured structured format and returns matches in document
+    /// order, up to `max_matches`.
     ///
-    /// Raises `SearchError` when structured mode is off or `text` doesn't parse.
+    /// Raises `SearchError` when structured mode is off or a structured parse error occurs.
     fn find_structured<'py>(
         &self,
         py: Python<'py>,
-        text: &Bound<'py, PyString>,
+        text: SearchText,
     ) -> PyResult<Bound<'py, PyList>> {
-        let mode = self.structured_mode()?;
-        let source = text.to_str()?;
-        let matches = search(py, || self.inner.find_structured(source))?;
+        let (mode, source, matches) = self.structured_search(py, &text)?;
         object_list(py, matches, |matched| {
             let context = NodeContext::of(mode, source, matched.start, matched.node_text, || {
-                TomlSource::Text(text.clone().unbind())
+                DocumentSource::Text(text.clone_ref(py))
             });
             let fields = StructuredMatchFields::from(&matched);
             PyStructuredMatch::from_rust(py, fields, &self.pattern_indexes, mode, context)
         })
     }
 
+    /// Parses `text` and returns the Python values of its structured matches, up to
+    /// `max_matches`.
+    ///
+    /// With `objects`, predicates return their containing object or array once, up to
+    /// `max_matches`. YAML streams are read completely, and JSON Lines can be read beyond the
+    /// limit; a zero JSON Lines limit can return before parsing.
+    ///
+    /// Raises the same errors as `find_structured` and `StructuredMatch.value()`. Object-mode
+    /// validation can also raise `SearchError`.
+    #[pyo3(signature = (text, *, objects=false))]
+    fn find_structured_values<'py>(
+        &self,
+        py: Python<'py>,
+        text: SearchText,
+        objects: bool,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let mode = self.structured_mode()?;
+        if objects {
+            search(py, || self.inner.validate_objects())?;
+        }
+        let source = text.text(py)?;
+        if objects {
+            let engine = self
+                .inner
+                .structured_engine()
+                .ok_or_else(|| to_python_error(crate::SearchError::StructuredModeDisabled))?;
+            let config = self.inner.config();
+            let limit = effective_limit(config.max_matches(), None);
+            let values = match mode {
+                StructuredMode::Json => {
+                    let matches = search(py, || self.inner.find_json_objects(source))?;
+                    matches
+                        .into_iter()
+                        .map(|matched| {
+                            document_value(
+                                py,
+                                StructuredMode::Json,
+                                &source[matched.start..matched.end],
+                            )
+                        })
+                        .collect::<PyResult<Vec<_>>>()?
+                }
+                StructuredMode::Yaml => yaml_objects(py, engine, source, config, limit)?,
+                StructuredMode::Toml => toml_objects(py, engine, source, config, limit)?,
+            };
+            return PyList::new(py, values);
+        }
+        if mode == StructuredMode::Toml {
+            let matches = search(py, || self.inner.find_structured(source))?;
+            let toml_source = DocumentSource::Text(text.clone_ref(py));
+            let values = toml_values(py, source, matches, &toml_source)?;
+            return PyList::new(py, values);
+        }
+        if mode == StructuredMode::Yaml {
+            let matches = search(py, || self.inner.try_find(source))?;
+            if let Some(values) = yaml_values(py, &text, matches)? {
+                return PyList::new(py, values);
+            }
+            let full = search(py, || self.inner.find_structured(source))?;
+            return PyList::new(py, yaml_values_from_full(py, &text, full)?);
+        }
+        if let Some(engine) = self.inner.structured_engine() {
+            let config = self.inner.config();
+            let limit = effective_limit(config.max_matches(), None);
+            if let Some(selection) = engine.select_json(py, source, config, limit) {
+                return match selection {
+                    Selection::Values(values) => {
+                        PyList::new(py, selection_values(py, source, values)?)
+                    }
+                    Selection::Spans(matches) => PyList::new(py, json_values(py, source, matches)?),
+                };
+            }
+        }
+        let matches = search(py, || self.inner.try_find(source))?;
+        PyList::new(py, json_values(py, source, matches)?)
+    }
+
     /// Parses a file in the configured structured format, or every file under a directory
     /// whose extension names that format, and returns one result per file with a match.
     ///
-    /// Under a directory, files are skipped as `find_path` skips them. Raises `SearchError`
-    /// for a file that doesn't parse or can't be read, and `FileNotFoundError` when `path`
-    /// doesn't exist.
+    /// During directory traversal, files are skipped as `find_path` skips them. Raises
+    /// `SearchError` for a structured parse error or a file that can't be read, and
+    /// `FileNotFoundError` when `path` doesn't exist.
     // `PathBuf` accepts `str` and `os.PathLike` arguments alike.
     fn find_structured_path<'py>(
         &self,
@@ -959,7 +1097,7 @@ impl PySearcher {
                                 matched.node_text,
                                 || {
                                     let document = shared.get_or_insert_with(|| contents.into());
-                                    TomlSource::File(Arc::clone(document))
+                                    DocumentSource::File(Arc::clone(document))
                                 },
                             );
                             (context, OwnedStructuredMatch::from(matched))
@@ -974,6 +1112,17 @@ impl PySearcher {
 }
 
 impl PySearcher {
+    fn structured_search<'py>(
+        &self,
+        py: Python<'py>,
+        text: &'py SearchText,
+    ) -> PyResult<(StructuredMode, &'py str, Vec<StructuredMatch<'py>>)> {
+        let mode = self.structured_mode()?;
+        let source = text.text(py)?;
+        let matches = search(py, || self.inner.find_structured(source))?;
+        Ok((mode, source, matches))
+    }
+
     /// The format structured searches parse, or the error they raise without one.
     fn structured_mode(&self) -> PyResult<StructuredMode> {
         self.inner
@@ -983,9 +1132,23 @@ impl PySearcher {
     }
 }
 
+/// Converts a structured parser failure to the package's `SearchError`.
+pub(crate) fn structured_parse_error(
+    mode: StructuredMode,
+    message: impl std::fmt::Display,
+) -> PyErr {
+    SearchError::new_err(
+        crate::SearchError::StructuredParse {
+            mode,
+            message: message.to_string(),
+        }
+        .to_string(),
+    )
+}
+
 /// Raises `FileNotFoundError` for a path that doesn't exist, as `open()` does, and
 /// `SearchError` for everything else.
-fn to_python_error(error: crate::SearchError) -> PyErr {
+pub(crate) fn to_python_error(error: crate::SearchError) -> PyErr {
     match &error {
         crate::SearchError::FileTraversal { path, .. }
         | crate::SearchError::FileRead { path, .. }
@@ -995,6 +1158,33 @@ fn to_python_error(error: crate::SearchError) -> PyErr {
         }
         _ => SearchError::new_err(error.to_string()),
     }
+}
+
+/// Parses one complete JSON, YAML, or TOML document into its Python value.
+///
+/// Raises `SearchError` when byte input is not valid UTF-8, the document cannot be parsed, or a
+/// JSON number is out of range.
+/// Value conversion can raise `ValueError`. A Python `str` containing a lone surrogate raises
+/// `UnicodeEncodeError`.
+#[pyfunction]
+#[pyo3(signature = (data, mode))]
+fn loads<'py>(
+    py: Python<'py>,
+    data: SearchText,
+    mode: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let mode = if let Ok(text) = mode.cast::<PyString>() {
+        match text.to_str() {
+            Ok("json") => StructuredMode::Json,
+            Ok("yaml") => StructuredMode::Yaml,
+            Ok("toml") => StructuredMode::Toml,
+            _ => StructuredMode::from_python(mode)?,
+        }
+    } else {
+        StructuredMode::from_python(mode)?
+    };
+    let text = data.text(py)?;
+    document_value(py, mode, text)
 }
 
 /// Runs the `byteseek` command line on `args`, the arguments after the program name, without
@@ -1014,6 +1204,7 @@ fn byteseek(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyStructuredFileMatchResult>()?;
     module.add_class::<PySearchConfig>()?;
     module.add_class::<PySearcher>()?;
+    module.add_function(wrap_pyfunction!(loads, module)?)?;
     module.add_function(wrap_pyfunction!(run_cli, module)?)?;
     Ok(())
 }

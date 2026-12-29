@@ -7,7 +7,7 @@ use crate::json_scanner::{ParsedPathQuery, Wildcard, next_wildcard, parse_path_p
 
 /// What a stretch of a path must be.
 #[derive(Debug, Clone, PartialEq)]
-enum Stretch {
+pub(crate) enum Stretch {
     /// These keys and indexes, as [`crate::jq_path`] writes them.
     Plain(String),
     /// Any one key or index.
@@ -96,8 +96,16 @@ impl LoosePath {
     }
 
     /// Whether the pattern names values as well as paths.
-    pub(super) fn has_value(&self) -> bool {
+    pub(crate) fn has_value(&self) -> bool {
         self.value.is_some()
+    }
+
+    pub(crate) fn stretches(&self) -> &[Stretch] {
+        &self.stretches
+    }
+
+    pub(crate) fn pattern_index(&self) -> usize {
+        self.pattern_index
     }
 
     /// Whether a node at `path` whose text is `value` matches.

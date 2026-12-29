@@ -166,7 +166,7 @@ impl<'t> Tree<'t> {
             .filter(|node| !matches!(node.data(), NodeData::Alias(_)))
     }
 
-    #[cfg(feature = "cli")]
+    #[cfg(any(feature = "cli", feature = "python"))]
     pub(crate) fn get(&self, index: u32) -> NodeRef<'_, 't> {
         NodeRef { tree: self, index }
     }
@@ -194,11 +194,12 @@ impl<'t> Tree<'t> {
         self.repeats_anchors = true;
     }
 
-    /// Whether anchors are unique, every alias stands for a node, and following them stays well
-    /// within the limits of values and nesting that documents are held to. False for an alias
-    /// to a collection that contains it.
+    /// Whether every alias stands for a node, and following aliases stays well within the limits
+    /// of values and nesting that documents are held to. False for an alias to a collection that
+    /// contains it. Repeated anchors are allowed when an alias follows them; the parser keeps the
+    /// nearest definition before each alias.
     pub(super) fn can_follow_aliases(&self) -> bool {
-        if self.repeats_anchors || !self.has_aliases {
+        if !self.has_aliases {
             return !self.repeats_anchors;
         }
         // The values and levels each finished node stands for.
@@ -344,7 +345,7 @@ impl<'a, 't> NodeRef<'a, 't> {
         matches!(self.data(), NodeData::Alias(_))
     }
 
-    #[cfg(feature = "cli")]
+    #[cfg(any(feature = "cli", feature = "python"))]
     pub(crate) fn index(self) -> u32 {
         self.index
     }
@@ -358,12 +359,17 @@ impl<'a, 't> NodeRef<'a, 't> {
         (self.node().start, self.node().end)
     }
 
+    #[cfg(feature = "cli")]
+    fn tag_entry(self) -> Option<&'a (u32, String)> {
+        let tags = &self.tree.tags;
+        let at = tags.binary_search_by_key(&self.index, |&(node, _)| node);
+        at.ok().map(|at| &tags[at])
+    }
+
     /// The tag that the node is written with, or a standard one.
     #[cfg(feature = "cli")]
     pub(crate) fn tag(self) -> Option<&'a str> {
-        let tags = &self.tree.tags;
-        let at = tags.binary_search_by_key(&self.index, |&(node, _)| node);
-        at.ok().map(|at| tags[at].1.as_str())
+        self.tag_entry().map(|entry| entry.1.as_str())
     }
 
     /// The value of a scalar and how it is written.

@@ -75,7 +75,7 @@ fn skip_string_rest(bytes: &[u8], from: usize) -> usize {
 
 /// Skip a JSON value. `pos` points to the first byte of the value.
 #[inline]
-pub(super) fn skip_value(bytes: &[u8], pos: usize) -> usize {
+pub(crate) fn skip_value(bytes: &[u8], pos: usize) -> usize {
     if pos >= bytes.len() {
         return pos;
     }
@@ -218,7 +218,7 @@ fn pack_rare_flags(flags: &[u8; BLOCK_LEN]) -> u64 {
 /// This is simdjson's trick: adding the odd-position run starts to the backslash mask carries
 /// through each run, flipping the parity of the byte after it.
 #[inline(always)]
-fn escaped_bytes(backslashes: u64, escaped: &mut bool) -> u64 {
+pub(crate) fn escaped_bytes(backslashes: u64, escaped: &mut bool) -> u64 {
     const EVEN_BITS: u64 = 0x5555_5555_5555_5555;
     let carried = u64::from(*escaped);
     // An escaped first byte is never itself an escape.

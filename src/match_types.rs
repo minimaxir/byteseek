@@ -151,6 +151,17 @@ pub enum SearchError {
         /// Validation detail for the rejected pattern.
         message: String,
     },
+    /// Object extraction requires every pattern to be a comparison.
+    #[error(
+        "objects=True returns the objects that comparisons hold in, but pattern {index} isn't a comparison"
+    )]
+    PredicateObjectPattern {
+        /// Position of the non-comparison pattern.
+        index: usize,
+    },
+    /// Strict predicate errors cannot be ignored by the object scanner.
+    #[error("objects=True isn't supported with structured predicate ERROR handling")]
+    PredicateObjectsStrict,
     /// Structured predicate evaluation encountered null or invalid typed data.
     #[error("structured predicate at pattern index {pattern_index} failed at {path}: {message}")]
     StructuredPredicate {

@@ -17,8 +17,12 @@ use super::{
 };
 use crate::chunks::{adopt_first_chunk, map_chunks, merge_chunks, release_unused_capacity};
 use crate::json_scanner::bytes::may_hold_lines;
+#[cfg(feature = "python")]
+use crate::json_scanner::bytes::skip_value;
 #[cfg(feature = "cli")]
 use crate::json_scanner::bytes::skip_ws;
+#[cfg(feature = "python")]
+use crate::json_scanner::json_fold_objects_with_paths;
 use crate::json_scanner::{
     HitPath, JSON_PARALLEL_SCAN_LEN, JsonStream, decoded_json_key, has_escaped, is_whole_json,
     json_fold_small_document, json_fold_values_with_paths, json_line_value_start,
@@ -148,7 +152,7 @@ fn is_yaml_preamble_line(line: &[u8]) -> bool {
 
 /// `path.ends_with(suffix)`, rejecting early on the last byte.
 #[inline(always)]
-fn path_ends_with(path: &[u8], suffix: &[u8]) -> bool {
+pub(super) fn path_ends_with(path: &[u8], suffix: &[u8]) -> bool {
     path.len() >= suffix.len()
         && path.last() == suffix.last()
         && short_bytes_eq(&path[path.len() - suffix.len()..], suffix)
@@ -242,7 +246,7 @@ fn line_value_starts(
 
 /// `error`, met in the value after `before` in a JSON stream, with its line and column in the
 /// stream instead of in the value.
-fn error_in_stream(error: SearchError, before: &str) -> SearchError {
+pub(super) fn error_in_stream(error: SearchError, before: &str) -> SearchError {
     let SearchError::StructuredParse { mode, message } = error else {
         return error;
     };
@@ -513,6 +517,76 @@ impl StructuredEngine {
         let states = merge_predicate_chunks(chunks)?;
         self.finish_predicate_states::<P>(haystack, &states, &mut matches);
         Some(matches)
+    }
+
+    /// Finds JSON predicate containers sequentially, without path lookups or parallel chunks.
+    #[cfg(feature = "python")]
+    pub(super) fn fast_predicate_objects<'a>(
+        &self,
+        haystack: &'a str,
+        limit: usize,
+    ) -> Vec<StructuredMatch<'a>> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut states = self.new_predicate_states();
+        let mut visit = |states: &mut Vec<PredicateState<'_>>,
+                         path: &[u8],
+                         start: usize,
+                         end: usize,
+                         depth: usize,
+                         containers: &[usize]| {
+            if !self.predicate_path_matches(path) {
+                return;
+            }
+            let Some(value) = parse_json_predicate_value(haystack, start, end) else {
+                return;
+            };
+            for (pattern, objects) in states {
+                for clause in &pattern.clauses {
+                    if !path_ends_with(path, &clause.suffix_bytes)
+                        || !matches!(evaluate_clause(&value, &clause.operator), Ok(true))
+                    {
+                        continue;
+                    }
+                    let Some(object_depth) = depth.checked_sub(clause.segments.len()) else {
+                        continue;
+                    };
+                    let Some(&object_start) = containers.get(object_depth) else {
+                        continue;
+                    };
+                    objects.record(
+                        &object_start.to_ne_bytes(),
+                        clause.clause_index,
+                        (start, end),
+                    );
+                }
+            }
+        };
+        json_fold_objects_with_paths(haystack.as_bytes(), &mut states, &mut visit);
+
+        let mut matches = Vec::new();
+        for (pattern, objects) in &states {
+            matches.extend(objects.map_complete(|object_key, _| {
+                let start = usize::from_ne_bytes(
+                    object_key
+                        .try_into()
+                        .expect("object keys are start offsets"),
+                );
+                let end = skip_value(haystack.as_bytes(), start);
+                make_structured_match(
+                    &haystack[start..end],
+                    (start, end),
+                    pattern.pattern_index,
+                    String::new(),
+                    StructuredMatchKind::Predicate,
+                )
+            }));
+        }
+        matches.sort_unstable_by_key(|matched| matched.start);
+        matches.dedup_by_key(|matched| matched.start);
+        matches.truncate(limit);
+        matches
     }
 
     /// Whether JSON values are parsed only once a clause's path matches theirs, which pays

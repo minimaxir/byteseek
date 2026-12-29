@@ -284,6 +284,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn nonmatching_counts_equal_total_minus_matching() {
         let searcher = Searcher::new(["ERROR", "warn"], SearchConfig::default())
@@ -315,6 +316,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn presence_reader_finds_matches_across_read_boundaries() {
         let long = "a".repeat(STREAM_CHUNK_LEN + 17);
@@ -349,6 +351,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn presence_reader_handles_ascii_insensitive_boundaries() {
         let config = SearchConfig::builder()

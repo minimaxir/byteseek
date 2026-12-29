@@ -184,10 +184,10 @@ for result in searcher.find_path("src"):
     print(result.path, len(result.matches))
 ```
 
-`find_path` skips hidden, binary, and `.gitignore`d files. Patterns are literal text unless `SearchConfig` sets `regex=True`, and it also takes options such as `whole_word`, `max_matches`, `max_edit_distance` for fuzzy matching, and `boolean_queries`. Enum options also accept their string values, such as `structured_mode="json"`. For structured search, set `structured_mode`:
+In a directory, `find_path` skips hidden, binary, and `.gitignore`d files unless `SearchConfig` says otherwise. Patterns are literal text unless you set `regex=True` or `boolean_queries=True`. Other options include `whole_word`, `max_matches`, and `max_edit_distance` for fuzzy matching. Enum options also accept their string values, such as `structured_mode="json"`. For structured search, set `structured_mode`:
 
 ```py3
-from byteseek import StructuredMode
+from byteseek import SearchConfig, Searcher, StructuredMode
 
 events = Searcher(
     ["failed", "$.payload.latency_ms > 1000"],
@@ -204,6 +204,59 @@ $.events[1].payload.status "failed"
 $.events[4].payload.latency_ms 2200
 $.events[4].payload.status "failed"
 ```
+
+#### Loading and reading structured values
+
+`byteseek.loads(data, mode)` parses one complete JSON, YAML, or TOML document; `mode` is `json`, `yaml`, or `toml`. `data` can be `str`, `bytes`, `bytearray`, or `memoryview`; byte input must be UTF-8. It returns the root value: objects and tables become `dict`s, arrays become `list`s, and scalars become their Python values. TOML input returns a `dict`; YAML input must contain one document.
+
+Values can be nested 127 levels deep in JSON, 512 in YAML, and 256 in TOML. Deeper documents raise `SearchError`.
+
+```py3
+import byteseek
+
+documents = [
+    ("json", b'{"count": 2}'),
+    ("yaml", b"count: 2\n"),
+    ("toml", b"count = 2\n"),
+]
+for mode, data in documents:
+    assert byteseek.loads(data, mode) == {"count": 2}
+
+raw = b'{"count": 2}'
+assert byteseek.loads(raw.decode(), "json") == {"count": 2}
+assert byteseek.loads(bytearray(raw), "json") == {"count": 2}
+assert byteseek.loads(memoryview(raw), "json") == {"count": 2}
+```
+
+Searches with `structured_mode="json"` also read JSON Lines; `loads` reads one document only.
+
+If a JSON object repeats a key, `loads` keeps the last value, as Python's `json` does. JSON strings with half of a surrogate pair, such as `"\ud800"`, are rejected. To load small JSON documents quickly, byteseek remembers up to 1,024 object keys of at most 64 bytes until the process ends, also from invalid documents; values are never kept. (orjson does the same with 2,048.)
+
+`Searcher.find_structured_values(data)` accepts the same `str`, `bytes`, `bytearray`, and `memoryview` inputs and returns a list of values rather than match objects:
+
+```py3
+from byteseek import SearchConfig, Searcher
+
+searcher = Searcher("$.count > 0", SearchConfig(structured_mode="json"))
+assert searcher.find_structured_values(b'{"count": 2}') == [2]
+```
+
+With `objects=True`, comparison patterns return the objects that contain a match, each once and in document order, up to `max_matches`. Every pattern must be a comparison, and strict predicate-error handling is not supported. YAML streams are always read completely, so an error in a later document is raised even after `max_matches` is reached.
+
+```py3
+from byteseek import SearchConfig, Searcher
+
+documents = [
+    ("json", b'{"count": 2}'),
+    ("yaml", b"count: 2\n"),
+    ("toml", b"count = 2\n"),
+]
+for mode, data in documents:
+    searcher = Searcher("$.count > 0", SearchConfig(structured_mode=mode))
+    assert searcher.find_structured_values(data, objects=True) == [{"count": 2}]
+```
+
+Invalid UTF-8 and invalid documents raise `byteseek.SearchError`, a `ValueError` with location information. Invalid patterns or options raise `ValueError`. JSON integers beyond 64 bits become floats, and JSON and YAML timestamps remain strings. YAML aliases are independent copies, and unknown tags are ignored. In YAML, `0755` is `755`, while `0o755` is `493`; `yes`, `no`, `on`, and `off` are booleans, and keys are always text. TOML dates and times become `datetime`, `date`, or `time` objects, truncated to microseconds.
 
 View the [Jupyter Notebook](notebooks/byteseek_demo.ipynb) for more examples.
 

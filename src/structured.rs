@@ -7,19 +7,27 @@ use smallvec::SmallVec;
 use self::collector::MatchCollector;
 #[cfg(feature = "cli")]
 pub(crate) use self::compact::one_line_value;
+use self::error::toml_parse_error;
+#[cfg(feature = "python")]
+use self::fast::error_in_stream;
 use self::fast::{append_task_matches, document_tasks};
 use self::json_parser::read_json;
 pub(crate) use self::loose::LoosePath;
+pub(crate) use self::loose::Stretch;
 pub(crate) use self::path::format_path_from_segments;
 #[cfg(feature = "cli")]
 pub(crate) use self::resolved::Documents;
 use self::yaml_parser::parse_yaml_document;
 use self::yaml_stream::{YamlStream, read_with_libyaml};
+#[cfg(feature = "python")]
+use crate::StructuredPredicateHandling;
 use crate::exact::{MultiPatternEngine, SinglePatternEngine};
 use crate::json_scanner::{
     HitPath, JsonPathBatch, ParsedPathQuery, PathSegment, SHORT_STREAM_PROBE_LEN, STREAM_PROBE_LEN,
     has_wildcard, json_stream_extent, json_stream_of, parse_path_pattern, whole_json_escapes,
 };
+#[cfg(feature = "python")]
+use crate::json_scanner::{JsonStream, json_stream_value};
 use crate::occurrences::Needle;
 use crate::structured_predicate::{
     PredicateLiteral, PredicateOperator, PredicatePattern, is_predicate_pattern,
@@ -31,14 +39,20 @@ use crate::{
     BYTE_ORDER_MARK, CaseMode, SearchConfig, SearchError, StructuredMatch, StructuredMatchKind,
     StructuredMode, normalize_pattern,
 };
+#[cfg(feature = "python")]
+use pyo3::Python;
 
 mod collector;
 #[cfg(feature = "cli")]
 mod compact;
+mod error;
 mod fast;
+mod json_marks;
 mod json_parser;
 mod json_parts;
 mod loose;
+#[cfg(feature = "python")]
+mod object_tree;
 mod objects;
 mod path;
 mod predicate;
@@ -259,6 +273,10 @@ const STACK_RED_ZONE: usize = 1 << 20;
 /// committed as they are touched.
 const STACK_SEGMENT: usize = 4 << 20;
 
+/// JSON documents below this size are searched for spans by one thread, since splitting them
+/// gains little and most can't be split.
+const SPAN_WALK_MAX_LEN: usize = 4 << 20;
+
 /// Runs `work` with at least [`STACK_RED_ZONE`] bytes of stack, moving it onto a new heap
 /// segment when the current thread's stack runs low, so deeply nested documents can't
 /// overflow small thread stacks.
@@ -267,6 +285,26 @@ pub(crate) fn with_stack_room<R>(work: impl FnOnce() -> R) -> R {
 }
 
 impl StructuredEngine {
+    pub(crate) fn select_paths(&self) -> Option<&[LoosePath]> {
+        (self.parsed_path_queries.is_empty()
+            && self.parsed_path_value_queries.is_empty()
+            && self.value_matcher.is_none()
+            && self.compiled_predicates.is_empty()
+            && !self.loose_paths.is_empty())
+        .then_some(self.loose_paths.as_slice())
+    }
+
+    #[cfg(feature = "python")]
+    pub(crate) fn select_json<'py>(
+        &self,
+        py: Python<'py>,
+        haystack: &str,
+        config: SearchConfig,
+        limit: usize,
+    ) -> Option<self::python_value::Selection<'py>> {
+        self::python_value::select_json(py, self, haystack, config, limit)
+    }
+
     pub(crate) fn new(patterns: &[Vec<u8>], config: SearchConfig) -> Result<Self, SearchError> {
         let mut value_patterns = Vec::new();
         let mut compiled_predicates = Vec::new();
@@ -389,6 +427,126 @@ impl StructuredEngine {
         Ok(matches)
     }
 
+    /// Validates the pattern set for object extraction.
+    #[cfg(feature = "python")]
+    pub(crate) fn validate_objects(
+        &self,
+        pattern_count: usize,
+        config: SearchConfig,
+    ) -> Result<(), SearchError> {
+        let mut predicates = vec![false; pattern_count];
+        for pattern in &self.compiled_predicates {
+            predicates[pattern.pattern_index] = true;
+        }
+        if let Some(index) = predicates.iter().position(|&predicate| !predicate) {
+            return Err(SearchError::PredicateObjectPattern { index });
+        }
+        if config.structured_predicate_handling() != StructuredPredicateHandling::Ignore {
+            return Err(SearchError::PredicateObjectsStrict);
+        }
+        Ok(())
+    }
+
+    /// Finds JSON predicate containers without entering an ordinary structured search.
+    #[cfg(feature = "python")]
+    pub(crate) fn search_json_objects<'a>(
+        &self,
+        haystack: &'a str,
+        config: SearchConfig,
+        limit: usize,
+    ) -> Result<Vec<StructuredMatch<'a>>, SearchError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let (document, offset) = haystack
+            .strip_prefix(BYTE_ORDER_MARK)
+            .map_or((haystack, 0), |document| (document, BYTE_ORDER_MARK.len()));
+        if document.trim_ascii_start().is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut matches = with_stack_room(|| {
+            let probe_len = if self.can_use_fast_predicates(config) {
+                SHORT_STREAM_PROBE_LEN
+            } else {
+                STREAM_PROBE_LEN
+            };
+            if let Some(extent) = json_stream_extent(document.as_bytes(), probe_len) {
+                return self.search_json_objects_stream(document, extent, config, limit);
+            }
+            let searched = self.search_json_objects_document(document, config, limit);
+            if matches!(searched, Err(SearchError::StructuredParse { .. }))
+                && let Some(extent) = json_stream_of(document.as_bytes())
+            {
+                return self.search_json_objects_stream(document, extent, config, limit);
+            }
+            searched
+        })?;
+        shift_matches(&mut matches, offset);
+        Ok(matches)
+    }
+
+    #[cfg(feature = "python")]
+    fn search_json_objects_document<'a>(
+        &self,
+        haystack: &'a str,
+        config: SearchConfig,
+        limit: usize,
+    ) -> Result<Vec<StructuredMatch<'a>>, SearchError> {
+        let scans = match whole_json_escapes(haystack.as_bytes()) {
+            Some(escapes) => !self.escapes_hide_value(haystack, escapes, config),
+            None => false,
+        };
+        if !scans {
+            // Match the ordinary predicate gate. If it cannot establish one complete value,
+            // the parser supplies the same error as an ordinary search.
+            read_json(haystack)?;
+        }
+        Ok(self.fast_predicate_objects(haystack, limit))
+    }
+
+    #[cfg(feature = "python")]
+    fn search_json_objects_stream<'a>(
+        &self,
+        haystack: &'a str,
+        extent: JsonStream,
+        config: SearchConfig,
+        limit: usize,
+    ) -> Result<Vec<StructuredMatch<'a>>, SearchError> {
+        let stream = &haystack[..extent.end];
+        let bytes = stream.as_bytes();
+        let mut spans = Vec::new();
+        let mut next = extent.first.0;
+        while next < bytes.len() {
+            let value = json_stream_value(bytes, next, bytes.len())
+                .or(Some(((next, bytes.len()), bytes.len())));
+            let Some(((start, end), following)) = value else {
+                break;
+            };
+            spans.push(start..end);
+            next = following;
+        }
+        let tasks = document_tasks(&spans);
+        let search_task = |task: usize| {
+            with_stack_room(|| {
+                let mut found = Vec::new();
+                for index in tasks[task].clone() {
+                    let span = spans[index].clone();
+                    let document = &stream[span.clone()];
+                    let mut matches = self
+                        .search_json_objects_document(document, config, usize::MAX)
+                        .map_err(|error| error_in_stream(error, &stream[..span.start]))?;
+                    shift_matches(&mut matches, span.start);
+                    found.append(&mut matches);
+                }
+                Ok(found)
+            })
+        };
+        let mut matches = Vec::new();
+        append_task_matches(tasks.len(), search_task, &mut matches)?;
+        matches.truncate(limit);
+        Ok(matches)
+    }
+
     fn search_document<'a, P: HitPath>(
         &self,
         haystack: &'a str,
@@ -469,31 +627,56 @@ impl StructuredEngine {
         if let Some(result) = scanned {
             return Ok(truncate_structured_matches(result?, limit));
         }
+        // Searches for one span keep to the tree search, which can stop early.
+        let spans_only = mode == StructuredMode::Json && !P::KEEPS_PATH && limit > 1;
+        if spans_only
+            && (haystack.len() < SPAN_WALK_MAX_LEN || !crate::profiles::has_parallel_workers())
+            && let Some(matches) =
+                self::json_marks::select::span_search_json(self, haystack, config, limit)
+        {
+            return Ok(matches
+                .into_iter()
+                .map(|matched| StructuredMatch {
+                    start: matched.start,
+                    end: matched.end,
+                    pattern_index: matched.pattern_index,
+                    path: String::new(),
+                    node_text: &haystack[matched.start..matched.end],
+                    match_kind: StructuredMatchKind::Path,
+                })
+                .collect());
+        }
         if mode == StructuredMode::Json
+            && (P::KEEPS_PATH || spans_only)
             && let Some(result) = self.search_json_parts(haystack, config, limit)
         {
             return result;
         }
 
         if mode == StructuredMode::Yaml {
-            return self.search_yaml_stream(haystack, config, limit);
+            return self.search_yaml_stream::<P>(haystack, config, limit);
         }
-        let mut collector = MatchCollector::new(
-            self,
-            (haystack, 0..haystack.len()),
-            config,
-            self.most(limit),
-        );
+        let mut collector = if P::KEEPS_PATH {
+            MatchCollector::new(
+                self,
+                (haystack, 0..haystack.len()),
+                config,
+                self.most(limit),
+            )
+        } else {
+            MatchCollector::new_spans(
+                self,
+                (haystack, 0..haystack.len()),
+                config,
+                self.most(limit),
+            )
+        };
         if mode == StructuredMode::Json {
             collector.visit_document(&read_json(haystack)?, None)?;
         } else {
             let arena = toml_spanner::Arena::new();
-            let document = toml_spanner::parse(haystack, &arena).map_err(|error| {
-                SearchError::StructuredParse {
-                    mode: StructuredMode::Toml,
-                    message: error.to_string(),
-                }
-            })?;
+            let document = toml_spanner::parse(haystack, &arena)
+                .map_err(|error| toml_parse_error(haystack, &error))?;
             collector.visit_toml(document.table().as_item())?;
         }
         Ok(collector.finish(limit))
@@ -524,7 +707,7 @@ impl StructuredEngine {
     /// # Errors
     ///
     /// Returns the error of the first document that doesn't parse or whose search fails.
-    fn search_yaml_stream<'a>(
+    fn search_yaml_stream<'a, P: HitPath>(
         &self,
         haystack: &'a str,
         config: SearchConfig,
@@ -532,7 +715,7 @@ impl StructuredEngine {
     ) -> Result<Vec<StructuredMatch<'a>>, SearchError> {
         let stream = YamlStream::new(haystack);
         let Some(spans) = stream.spans() else {
-            return self.search_yaml_in_order(haystack, config, limit);
+            return self.search_yaml_in_order::<P>(haystack, config, limit);
         };
         let is_stream = spans.len() > 1;
         // Only values are searched where a stream of one document has them, not at aliases.
@@ -552,8 +735,11 @@ impl StructuredEngine {
                 unread.store(true, Ordering::Relaxed);
                 return Ok(Vec::new());
             };
-            let mut collector =
-                MatchCollector::new(self, (haystack, span), config, self.most(room));
+            let mut collector = if P::KEEPS_PATH {
+                MatchCollector::new(self, (haystack, span), config, self.most(room))
+            } else {
+                MatchCollector::new_spans(self, (haystack, span), config, self.most(room))
+            };
             collector.skips_aliases = skips_aliases;
             collector.visit_document(&tree, is_stream.then_some(index))?;
             Ok(collector.finish(room))
@@ -583,7 +769,7 @@ impl StructuredEngine {
         };
         // libyaml tells what is wrong with the first such document.
         if unread.into_inner() {
-            return self.search_yaml_in_order(haystack, config, limit);
+            return self.search_yaml_in_order::<P>(haystack, config, limit);
         }
         searched.map(|()| matches)
     }
@@ -593,18 +779,27 @@ impl StructuredEngine {
     /// # Errors
     ///
     /// Returns the error of the first document that doesn't parse or whose search fails.
-    fn search_yaml_in_order<'a>(
+    fn search_yaml_in_order<'a, P: HitPath>(
         &self,
         haystack: &'a str,
         config: SearchConfig,
         limit: usize,
     ) -> Result<Vec<StructuredMatch<'a>>, SearchError> {
-        let mut collector = MatchCollector::new(
-            self,
-            (haystack, 0..haystack.len()),
-            config,
-            self.most(limit),
-        );
+        let mut collector = if P::KEEPS_PATH {
+            MatchCollector::new(
+                self,
+                (haystack, 0..haystack.len()),
+                config,
+                self.most(limit),
+            )
+        } else {
+            MatchCollector::new_spans(
+                self,
+                (haystack, 0..haystack.len()),
+                config,
+                self.most(limit),
+            )
+        };
         // Whether there are several documents, which paths tell, is known at the second.
         let mut first = None;
         let mut count = 0;
@@ -788,6 +983,63 @@ fn truncate_structured_matches<'a>(
 mod tests {
     use super::*;
     use crate::json_scanner::json_value_stream;
+
+    #[test]
+    fn json_span_walk_matches_tree_count_and_find() {
+        let cases: [(&[&str], &str); 15] = [
+            (&["$.*"], r#"{"a":1,"b":[2,3]}"#),
+            (&["$..a"], r#"{"a":1,"nested":{"a":2}}"#),
+            (&["$..*"], r#"{"a":{"b":1},"c":[2]}"#),
+            (&["$.a[*]"], r#"{"a":[1,{"b":2}]}"#),
+            (&["$.a[*].b"], r#"{"a":[{"b":1},{"b":2}]}"#),
+            (&["$..[0]"], r#"{"a":[[1],{"b":[2]}]}"#),
+            (&["$.*"], r#"{"a":1,"\u0061":2}"#),
+            (&["$.*"], r#"{"a":1,"a":2}"#),
+            (&["$.*"], r#"{"a":1} trailing"#),
+            (&["$..a"], r#"{"a":1}{"a":2}"#),
+            (&["$.*"], " \n {\"a\":[true,false,null,-12.34e+5]} \t"),
+            (&["$..*"], r#"{"a":"x\u0042","b":"q\"uote"}"#),
+            (&["$.*"], r#"{"a":1,"b":2,}"#),
+            (&["$..a"], r#"[{"a":1},{"a":2},]"#),
+            (&["$.*"], r#"{"a":1,"b":2}"#),
+        ];
+
+        for (patterns, document) in cases {
+            for max_matches in [None, Some(2)] {
+                let config = SearchConfig::builder()
+                    .structured_mode(Some(StructuredMode::Json))
+                    .max_matches(max_matches)
+                    .build();
+                let searcher = crate::Searcher::new(patterns.iter().copied(), config)
+                    .expect("the JSON patterns compile");
+                let expected = searcher
+                    .find_structured(document)
+                    .map(|matches| {
+                        matches
+                            .into_iter()
+                            .map(|matched| (matched.start, matched.end, matched.pattern_index))
+                            .collect::<Vec<_>>()
+                    })
+                    .map_err(|error| error.to_string());
+                let found = searcher
+                    .try_find(document)
+                    .map(|matches| {
+                        matches
+                            .into_iter()
+                            .map(|matched| (matched.start, matched.end, matched.pattern_index))
+                            .collect::<Vec<_>>()
+                    })
+                    .map_err(|error| error.to_string());
+                let counted = searcher
+                    .try_count(document)
+                    .map_err(|error| error.to_string());
+                let expected_count = expected.as_ref().map(Vec::len).map_err(Clone::clone);
+
+                assert_eq!(found, expected, "{patterns:?} {document:?}");
+                assert_eq!(counted, expected_count, "{patterns:?} {document:?}");
+            }
+        }
+    }
 
     #[test]
     fn shifted_matches_point_into_the_haystack_their_slice_was_cut_from() {

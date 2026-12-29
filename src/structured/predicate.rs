@@ -5,6 +5,8 @@ use memchr::memchr;
 use toml_spanner::{Item as TomlItem, Value as TomlValue};
 
 use super::tree::{NodeData, NodeRef};
+#[cfg(feature = "python")]
+use super::value::is_yaml_decimal;
 use super::value::{
     PlainYamlScalarKind, classify_yaml_plain_scalar, is_yaml_merge_key, key_text, mapping_entries,
     yaml_base_60, yaml_special_float,
@@ -15,9 +17,9 @@ use crate::json_scanner::json_scalar_text_at;
 use crate::structured_predicate::{Number, PredicateTypeError, PredicateValue, evaluate_clause};
 
 pub(super) struct ResolvedPredicateScalar<'value> {
-    start: usize,
-    end: usize,
-    value: PredicateValue<'value>,
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) value: PredicateValue<'value>,
 }
 
 type PredicateEvaluationError<'a> = (&'a [PathSegment], PredicateTypeError);
@@ -180,6 +182,43 @@ pub(super) fn parse_numeric_text(raw_text: &str) -> Result<Number, PredicateType
         .or_else(|| yaml_special_float(&normalized).map(Number::Float))
         .or_else(|| yaml_base_60(&normalized))
         .ok_or(PredicateTypeError::InvalidNumber)
+}
+
+/// The normalized text and radix of a YAML integer, including integers too large for `Number`.
+#[cfg(feature = "python")]
+pub(super) fn yaml_integer_text(raw_text: &str) -> Option<(Cow<'_, str>, u32)> {
+    let normalized = if raw_text.contains('_') {
+        Cow::Owned(raw_text.replace('_', ""))
+    } else {
+        Cow::Borrowed(raw_text)
+    };
+    let unsigned = normalized
+        .strip_prefix(['+', '-'])
+        .unwrap_or(normalized.as_ref());
+    let valid_digits = |digits: &[u8], radix: u32| {
+        !digits.is_empty()
+            && digits.iter().all(|byte| match radix {
+                16 => byte.is_ascii_hexdigit(),
+                8 => matches!(byte, b'0'..=b'7'),
+                2 => matches!(byte, b'0' | b'1'),
+                _ => false,
+            })
+    };
+    let radix = match unsigned.as_bytes() {
+        [b'0', b'x' | b'X', digits @ ..] if valid_digits(digits, 16) => 16,
+        [b'0', b'o' | b'O', digits @ ..] if valid_digits(digits, 8) => 8,
+        [b'0', b'b' | b'B', digits @ ..] if valid_digits(digits, 2) => 2,
+        bytes
+            if is_yaml_decimal(bytes)
+                && !bytes.contains(&b'.')
+                && !bytes.contains(&b'e')
+                && !bytes.contains(&b'E') =>
+        {
+            10
+        }
+        _ => return None,
+    };
+    Some((normalized, radix))
 }
 
 /// Parses YAML and TOML integers written with a `0x`, `0o`, or `0b` prefix.
@@ -359,6 +398,38 @@ mod tests {
         }
         for text in ["", "-", "+1", "1.5", "1_000", "0x1F", "1234567890123456789"] {
             assert_eq!(parse_small_integer(text.as_bytes()), None, "{text}");
+        }
+    }
+
+    #[cfg(feature = "python")]
+    #[test]
+    fn yaml_integer_text_recognizes_arbitrary_size_integers() {
+        for (raw, expected, radix) in [
+            ("9223372036854775808", "9223372036854775808", 10),
+            (
+                "+1_000_000_000_000_000_000_000",
+                "+1000000000000000000000",
+                10,
+            ),
+            ("-0xFFFF_FFFF", "-0xFFFFFFFF", 16),
+            ("0o777_777", "0o777777", 8),
+            ("0b1010_1010", "0b10101010", 2),
+        ] {
+            let (text, found_radix) = yaml_integer_text(raw).expect("an integer");
+            assert_eq!(text, expected, "{raw}");
+            assert_eq!(found_radix, radix, "{raw}");
+        }
+        for raw in [
+            "1.0",
+            "1e3",
+            "0x",
+            "1:30",
+            "1000000000000000000000:20:30",
+            "1:60",
+            ".inf",
+            "1:30.5",
+        ] {
+            assert!(yaml_integer_text(raw).is_none(), "{raw}");
         }
     }
 

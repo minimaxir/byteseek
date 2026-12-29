@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import copy
+import json
 import pickle
+import random
+import struct
 import threading
+import tomllib
 from collections.abc import Callable
 from datetime import date, datetime, time, timedelta, timezone
 from enum import StrEnum
@@ -10,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from byteseek import (
     CaseMode,
@@ -24,6 +29,7 @@ from byteseek import (
     StructuredMatchKind,
     StructuredMode,
     StructuredPredicateHandling,
+    loads,
 )
 
 
@@ -578,14 +584,159 @@ def test_structured_values_are_whole_after_a_byte_order_mark() -> None:
     assert [match.value() for match in matches] == [{"a": 1, "b": 2}]
 
 
-def test_structured_values_raise_when_text_needs_the_rest_of_its_document() -> None:
+def test_structured_values_read_yaml_aliases_from_their_document() -> None:
     document = "base: &base\n  retries: 3\njob:\n  <<: *base\n  name: build\n"
     searcher = Searcher(["$.job"], SearchConfig(structured_mode=StructuredMode.YAML))
 
     (match,) = searcher.find_structured(document)
 
+    assert match.value() == {"retries": 3, "name": "build"}
+    assert searcher.find_structured_values(document) == [match.value()]
+
+
+def test_yaml_alias_values_use_the_searched_document() -> None:
+    document = (
+        "x-env: &env {A: '1'}\n"
+        "services:\n"
+        "  web:\n"
+        "    image: postgres\n"
+        "    environment: *env\n"
+        "  api:\n"
+        "    <<: *env\n"
+        "    image: redis\n"
+    )
+    searcher = Searcher("$.services.*", SearchConfig(structured_mode="yaml"))
+    expected = [
+        {"image": "postgres", "environment": {"A": "1"}},
+        {"A": "1", "image": "redis"},
+    ]
+
+    assert searcher.find_structured_values(document) == expected
+    assert [match.value() for match in searcher.find_structured(document)] == expected
+
+
+@pytest.mark.parametrize(
+    ("document", "path", "expected"),
+    [
+        (
+            "base: &base [1, 2]\nroot:\n  copy: *base\n",
+            "$.root",
+            {"copy": [1, 2]},
+        ),
+        (
+            "base: &base [1, 2]\nnested: &nested [*base]\nroot:\n  copy: *nested\n",
+            "$.root",
+            {"copy": [[1, 2]]},
+        ),
+        (
+            "a: &a {x: 1}\nb: &b {y: 2}\nc:\n  <<: [*a, *b]\n  z: 3\n",
+            "$.c",
+            {"x": 1, "y": 2, "z": 3},
+        ),
+    ],
+)
+def test_yaml_alias_values_cover_sequences_nested_aliases_and_merge_lists(
+    document: str, path: str, expected: object
+) -> None:
+    searcher = Searcher(path, SearchConfig(structured_mode="yaml"))
+
+    assert searcher.find_structured_values(document) == [expected]
+    assert [match.value() for match in searcher.find_structured(document)] == [expected]
+
+
+@pytest.mark.parametrize(
+    ("document", "path", "expected"),
+    [
+        ("a: &x 5\nb: *x\n", "$.b", 5),
+        ("a: &x [1]\nb: *x\n", "$.b", [1]),
+        ("a: &x {k: 1}\nb: *x\n", "$.b", {"k": 1}),
+        ("a: &x [1]\nr:\n  - *x\n", "$.r[0]", [1]),
+        ("a: &x {k: 1}\nr:\n  <<: *x\n", "$.r.k", 1),
+        ("a: &x 1\nb: *x\nc: &x 2\nd: *x\n", "$.d", 2),
+        (
+            "? [complex]\n: ignored\na: &a {x: 1}\nb: &b {y: *a}\nroot: [*b]\n",
+            "$.root[0]",
+            {"y": {"x": 1}},
+        ),
+    ],
+)
+def test_yaml_alias_match_values_follow_alias_occurrences(
+    document: str, path: str, expected: object
+) -> None:
+    searcher = Searcher(path, SearchConfig(structured_mode="yaml"))
+
+    assert searcher.find_structured_values(document) == [expected]
+    assert [match.value() for match in searcher.find_structured(document)] == [expected]
+
+
+def test_yaml_alias_match_value_in_second_document() -> None:
+    document = "---\na: &x 1\n---\na: &x 2\nb: *x\n"
+    searcher = Searcher("$[1].b", SearchConfig(structured_mode="yaml"))
+
+    assert searcher.find_structured_values(document) == [2]
+    assert [match.value() for match in searcher.find_structured(document)] == [2]
+
+
+def test_yaml_deep_flow_nesting_is_rejected_in_loads_and_search() -> None:
+    document = "[" * 1001 + "]" * 1001
+
+    with pytest.raises(SearchError, match="nested too deeply"):
+        loads(document, "yaml")
+    with pytest.raises(SearchError, match="nested too deeply"):
+        Searcher("$", SearchConfig(structured_mode="yaml")).find_structured(document)
+
+
+def test_yaml_deep_block_nesting_is_rejected_in_loads_and_search() -> None:
+    document = "\n".join("  " * level + "a:" for level in range(1001))
+
+    with pytest.raises(SearchError, match="nested too deeply"):
+        loads(document, "yaml")
+    with pytest.raises(SearchError, match="nested too deeply"):
+        Searcher("$.a", SearchConfig(structured_mode="yaml")).find_structured(document)
+
+
+def test_yaml_deep_compact_block_nesting_is_rejected_in_loads_and_search() -> None:
+    document = "- " * 1001 + "x"
+
+    with pytest.raises(SearchError, match="nested too deeply"):
+        loads(document, "yaml")
+    with pytest.raises(SearchError, match="nested too deeply"):
+        Searcher("$", SearchConfig(structured_mode="yaml")).find_structured(document)
+
+
+def test_yaml_alias_match_pickles_with_its_document() -> None:
+    document = "base: &base {x: 1}\nroot:\n  copy: *base\n"
+    searcher = Searcher("$.root", SearchConfig(structured_mode="yaml"))
+    (match,) = searcher.find_structured(document)
+
+    restored = pickle.loads(pickle.dumps(match))
+
+    assert restored.value() == match.value() == {"copy": {"x": 1}}
+
+
+def test_yaml_alias_values_in_multiple_documents() -> None:
+    document = (
+        "---\na: &a {x: 1}\nservices:\n  web:\n    environment: *a\n"
+        "---\na: &a {y: 2}\nservices:\n  web:\n    environment: *a\n"
+    )
+    searcher = Searcher(
+        ["$[0].services.web", "$[1].services.web"],
+        SearchConfig(structured_mode="yaml"),
+    )
+    expected = [{"environment": {"x": 1}}, {"environment": {"y": 2}}]
+
+    assert searcher.find_structured_values(document) == expected
+    assert [match.value() for match in searcher.find_structured(document)] == expected
+
+
+@pytest.mark.parametrize("api", ["loads", "values"])
+def test_yaml_undefined_alias_still_raises(api: str) -> None:
+    document = "a: *missing\n"
     with pytest.raises(ValueError, match="undefined alias"):
-        match.value()
+        if api == "loads":
+            loads(document, "yaml")
+        else:
+            Searcher("$.a", SearchConfig(structured_mode="yaml")).find_structured_values(document)
 
 
 @pytest.mark.parametrize(
@@ -801,7 +952,8 @@ def test_public_methods_have_docstrings() -> None:
     for owner in (Searcher, SearchConfig, Match, StructuredMatch):
         assert owner.__doc__
     for method in ("find", "find_first", "contains", "count", "find_lines", "find_path",
-                   "find_structured", "find_structured_path", "patterns", "config"):
+                   "find_structured", "find_structured_values", "find_structured_path",
+                   "patterns", "config"):
         assert getattr(Searcher, method).__doc__, method
 
 
@@ -895,3 +1047,516 @@ def test_structured_line_searches_find_every_line_and_reject_bad_input() -> None
     for search in (searcher.find_lines, searcher.find, searcher.count, searcher.contains):
         with pytest.raises(SearchError, match="not valid JSON"):
             search("{oops")
+
+
+def input_variants(document: str) -> list[object]:
+    raw = document.encode("utf-8")
+    return [document, raw, bytearray(raw), memoryview(raw)]
+
+
+@pytest.mark.parametrize(
+    ("mode", "document", "expected"),
+    [
+        ("json", '{"a": 1, "b": [true, null]}', {"a": 1, "b": [True, None]}),
+        ("yaml", "a: 1\nb: [true, null]\n", {"a": 1, "b": [True, None]}),
+        ("toml", "a = 1\nb = [true]\n", {"a": 1, "b": [True]}),
+    ],
+)
+def test_loads_accepts_every_text_input_type(
+    mode: str, document: str, expected: object
+) -> None:
+    for value in input_variants(document):
+        assert loads(value, mode) == expected
+        assert loads(data=value, mode=mode) == expected
+
+
+@pytest.mark.parametrize(
+    ("mode", "document"),
+    [
+        ("json", '{"a": [1, 2]}'),
+        ("yaml", "a: [1, 2]\n"),
+        ("toml", "a = [1, 2]\n"),
+    ],
+)
+def test_loads_equals_root_match_value(mode: str, document: str) -> None:
+    searcher = Searcher("$", SearchConfig(structured_mode=mode))
+    (match,) = searcher.find_structured(document)
+
+    assert loads(document, mode) == match.value()
+
+
+def test_json_floats_match_python_json_bit_for_bit() -> None:
+    rng = random.Random(1)
+    values = [
+        43.474709000000132,
+        0.1,
+        5e-324,
+        1.7976931348623157e308,
+        -0.0,
+        123456789.12345678,
+    ] + [rng.uniform(-180, 180) for _ in range(1000)]
+    document = json.dumps(values)
+    expected = json.loads(document)
+    (match,) = Searcher("$", SearchConfig(structured_mode="json")).find_structured(document)
+
+    for actual in (loads(document, "json"), match.value()):
+        assert [struct.pack("<d", value) for value in actual] == [
+            struct.pack("<d", value) for value in expected
+        ]
+
+
+@pytest.mark.parametrize(
+    ("mode", "document", "expected"),
+    [
+        (
+            "json",
+            '{"text": "café 中", "escaped": "\\u0041\\n"}',
+            {"text": "café 中", "escaped": "A\n"},
+        ),
+        (
+            "yaml",
+            'text: "café 中"\nescaped: "\\u0041\\n"\n',
+            {"text": "café 中", "escaped": "A\n"},
+        ),
+        (
+            "toml",
+            'text = "café 中"\nescaped = "\\u0041\\n"\n',
+            {"text": "café 中", "escaped": "A\n"},
+        ),
+    ],
+)
+def test_loads_reads_non_ascii_text_and_escapes(
+    mode: str, document: str, expected: object
+) -> None:
+    assert loads(document, mode) == expected
+
+
+def test_loads_empty_documents() -> None:
+    assert loads("", "yaml") is None
+    assert loads("", "toml") == {}
+    with pytest.raises(SearchError, match=r"line \d+ column \d+"):
+        loads("", "json")
+
+
+@pytest.mark.parametrize(
+    ("mode", "document"),
+    [
+        ("json", ""),
+        ("json", "NaN"),
+        ("json", "Infinity"),
+        ("json", '{"a": 1,}'),
+        ("json", "1 2"),
+        ("yaml", "a: [\n"),
+        ("yaml", "\x00"),
+        ("toml", "a = [\n"),
+    ],
+)
+def test_loads_invalid_documents_have_locations(mode: str, document: str) -> None:
+    with pytest.raises(SearchError, match=r"line \d+ column \d+"):
+        loads(document, mode)
+
+
+@pytest.mark.parametrize(
+    ("mode", "document", "column"),
+    [
+        ("json", '{"é": 1} x', 11),
+        ("yaml", 'a: "é" "x"\n', 8),
+        ("toml", '"é" = @\n', 8),
+    ],
+)
+def test_loads_error_column_matches_find_structured_after_non_ascii(
+    mode: str, document: str, column: int
+) -> None:
+    searcher = Searcher("$", SearchConfig(structured_mode=mode))
+    with pytest.raises(SearchError) as found:
+        searcher.find_structured(document)
+    with pytest.raises(SearchError) as loaded:
+        loads(document, mode)
+
+    location = f"line 1 column {column}"
+    assert location in str(found.value)
+    assert location in str(loaded.value)
+
+
+def test_loads_json_is_one_strict_value_with_last_duplicate_key() -> None:
+    assert loads('{"a": 1, "a": 2}', "json") == {"a": 2}
+
+
+def test_loads_rejects_multiple_yaml_documents() -> None:
+    with pytest.raises(SearchError, match="multiple YAML documents"):
+        loads("a: 1\n---\nb: 2\n", "yaml")
+
+
+@pytest.mark.parametrize("value", [b"\xff", bytearray(b"\xff"), memoryview(b"\xff")])
+def test_loads_rejects_invalid_utf8(value: object) -> None:
+    with pytest.raises(SearchError, match="byte offset 0"):
+        loads(value, "json")
+
+
+@pytest.mark.parametrize("value", [1, None, object()])
+def test_structured_text_rejects_wrong_types(value: object) -> None:
+    with pytest.raises(TypeError, match="str, bytes, bytearray, or memoryview"):
+        loads(value, "json")
+    with pytest.raises(TypeError, match="str, bytes, bytearray, or memoryview"):
+        Searcher("$", SearchConfig(structured_mode="json")).find_structured(value)
+
+
+def test_loads_honors_explicit_yaml_strings() -> None:
+    assert loads("a: !!str 1\n", "yaml") == {"a": "1"}
+    assert loads("- !!str\n", "yaml") == [""]
+    assert loads("? ''\n: x\na: 1\n", "yaml") == {"": "x", "a": 1}
+    assert loads("? ''\n: type: array\ndefault: 100\n", "yaml") == {
+        "": {"type": "array"},
+        "default": 100,
+    }
+
+
+@pytest.mark.parametrize(
+    "document",
+    ["a: &x !!str 1\n", "a: !!str &x 1\n", "a: !!str 1\n"],
+)
+def test_explicit_yaml_string_tag_with_anchor_order(document: str) -> None:
+    for source in (document, f"%YAML 1.2\n---\n{document}"):
+        searcher = Searcher("$.a", SearchConfig(structured_mode="yaml"))
+        (match,) = searcher.find_structured(source)
+
+        assert loads(source, "yaml") == {"a": "1"}
+        assert match.value() == "1"
+
+
+@pytest.mark.parametrize(
+    ("mode", "document", "expected"),
+    [
+        ("json", '{"a": 1}', {"a": 1}),
+        ("yaml", "a: 1\n", {"a": 1}),
+        ("toml", "a = 1\n", {"a": 1}),
+    ],
+)
+def test_loads_ignores_a_leading_byte_order_mark(
+    mode: str, document: str, expected: object
+) -> None:
+    assert loads("\ufeff" + document, mode) == expected
+
+
+def test_find_structured_values_equals_match_values_for_all_pattern_kinds() -> None:
+    cases = [
+        (
+            "json",
+            '{"a":{"b":[1,2,{"b":3}]},"text":"hello"}',
+        ),
+        (
+            "yaml",
+            "a:\n  b:\n    - 1\n    - 2\n    - b: 3\ntext: hello\n",
+        ),
+        (
+            "toml",
+            '[a]\nb = [1, 2]\ntext = "hello"\n[[a.items]]\nb = 3\n',
+        ),
+    ]
+    patterns = [
+        "$",
+        "$.a.b[*]",
+        "$..b",
+        "$.a.b[1] = 2",
+        "$.a.b[0] > 0",
+        "hello",
+    ]
+    for mode, document in cases:
+        for pattern in patterns:
+            searcher = Searcher(pattern, SearchConfig(structured_mode=mode))
+            expected = [match.value() for match in searcher.find_structured(document)]
+            for value in input_variants(document):
+                assert searcher.find_structured_values(value) == expected, (
+                    mode,
+                    pattern,
+                    type(value),
+                )
+
+
+def structured_object_values(
+    mode: str, pattern: str | list[str], document: str, **config: Any
+) -> list[Any]:
+    searcher = Searcher(pattern, SearchConfig(structured_mode=mode, **config))
+    return searcher.find_structured_values(document, objects=True)
+
+
+def object_values(
+    pattern: str | list[str], document: str, **config: Any
+) -> list[Any]:
+    return structured_object_values("json", pattern, document, **config)
+
+
+def test_json_predicate_objects_match_probe_cases() -> None:
+    document = json.dumps([
+        {"a": 1, "b": {"c": 5}},
+        {"a": 2, "b": {"c": 9}},
+        {"a": 3, "né": 7, "x y": 1},
+    ])
+    first = {"a": 1, "b": {"c": 5}}
+    second = {"a": 2, "b": {"c": 9}}
+    third = {"a": 3, "né": 7, "x y": 1}
+    cases = [
+        ("$.a > 1", document, [second, third]),
+        ("$.a > 1 AND $.b.c > 5", document, [second]),
+        ("$.b.c > 5", document, [second]),
+        (["$.a > 1", "$.b.c > 5"], document, [second, third]),
+        ("$.a > 1", document.replace('"a"', '"\\u0061"'), [second, third]),
+        ("$.né > 1", document, [third]),
+        ("$.a > 1", "", []),
+        ("$.a > 1", '{"a": 2}', [{"a": 2}]),
+        ("$.a > 1", '{"a": 2, "a": 0}', [{"a": 0}]),
+        ("$.a > 1", '{"a": [1, 2, 3]}', []),
+        ("$.a > 1", '{"k": {"a": 5}, "k": {"a": 0}}', [{"a": 5}]),
+        ("$.a = \"x\"", '[{"a":"x"},{"a":"\\u0078"}]', [{"a": "x"}, {"a": "x"}]),
+    ]
+    for pattern, source, expected in cases:
+        assert object_values(pattern, source) == expected
+
+    assert object_values("$.a > 0", document, max_matches=1) == [first]
+    assert object_values("$.a > 0", document, max_matches=0) == []
+    assert object_values(
+        ["$.a > 1", "$.b.c > 5"], '[{"a":2,"b":{"c":9}},{"a":3}]', max_matches=1
+    ) == [{"a": 2, "b": {"c": 9}}]
+    assert object_values(
+        "$.a > 0", '{"a":1}\n{"a":2}\n{"a":3}\n', max_matches=2
+    ) == [{"a": 1}, {"a": 2}]
+    assert object_values("$.a > 0", '{"outer":{"a":1,"inner":{"a":2}}}') == [
+        {"a": 1, "inner": {"a": 2}},
+        {"a": 2},
+    ]
+    assert object_values(
+        ["$.a > 1", "$.b.c > 5"], '{"a":2,"b":{"c":9}}'
+    ) == [{"a": 2, "b": {"c": 9}}]
+
+
+@pytest.mark.parametrize(
+    ("pattern", "index"),
+    [("$[*].a", 0), (["$.a > 1", "$[*].b"], 1), ("5", 0), ("$[0].a=1", 0)],
+)
+def test_json_predicate_objects_require_comparisons(pattern: str | list[str], index: int) -> None:
+    with pytest.raises(SearchError) as error:
+        object_values(pattern, "not JSON")
+    assert str(error.value) == (
+        "objects=True returns the objects that comparisons hold in, "
+        f"but pattern {index} isn't a comparison"
+    )
+
+
+def test_json_predicate_objects_reject_strict_predicate_errors() -> None:
+    searcher = Searcher(
+        "$.a > 1",
+        SearchConfig(
+            structured_mode="json",
+            structured_predicate_handling=StructuredPredicateHandling.ERROR,
+        ),
+    )
+    with pytest.raises(SearchError, match="structured predicate ERROR handling"):
+        searcher.find_structured_values('{"a": 2}', objects=True)
+
+
+@pytest.mark.parametrize("document", ["[{\"a\":1}", "[{\"a\":1}] x"])
+def test_json_predicate_objects_report_invalid_json_like_ordinary_search(document: str) -> None:
+    pattern = "$.a > 0"
+    with pytest.raises(SearchError) as object_error:
+        object_values(pattern, document)
+    with pytest.raises(SearchError) as ordinary_error:
+        Searcher(pattern, SearchConfig(structured_mode="json")).find_structured_values(document)
+    assert str(object_error.value) == str(ordinary_error.value)
+
+
+def test_json_predicate_objects_reject_malformed_returned_object() -> None:
+    document = json.dumps([
+        {"a": 1, "b": {"c": 5}},
+        {"a": 2, "b": {"c": 9}},
+        {"a": 3, "né": 7, "x y": 1},
+    ]).replace('"b"', "b")
+    with pytest.raises(SearchError, match="not valid JSON"):
+        object_values("$.a > 1", document)
+
+
+def test_json_predicate_objects_json_lines_broken_line_matches_ordinary_error() -> None:
+    document = '{"a":1}\n{"a":2}\n{"a":'
+    pattern = "$.a > 0"
+    with pytest.raises(SearchError) as object_error:
+        object_values(pattern, document)
+    with pytest.raises(SearchError) as ordinary_error:
+        Searcher(pattern, SearchConfig(structured_mode="json")).find_structured_values(document)
+    assert str(object_error.value) == str(ordinary_error.value)
+
+
+def test_json_predicate_objects_parallel_json_lines_order_limit_and_error() -> None:
+    rows = [{"a": index, "pad": "x" * 64} for index in range(2_500)]
+    document = "\n".join(json.dumps(row, separators=(",", ":")) for row in rows) + "\n"
+    pattern = "$.a >= 0"
+
+    assert object_values(pattern, document) == rows
+    assert object_values(pattern, document, max_matches=17) == rows[:17]
+
+    with pytest.raises(SearchError) as object_error:
+        object_values(pattern, document + '{"a":')
+    with pytest.raises(SearchError) as ordinary_error:
+        Searcher(pattern, SearchConfig(structured_mode="json")).find_structured_values(
+            document + '{"a":'
+        )
+    assert str(object_error.value) == str(ordinary_error.value)
+
+
+def test_yaml_predicate_objects_match_csafe_loader() -> None:
+    document = """root:
+  a: 1
+  inner:
+    a: 2
+items:
+  - a: 3
+    b:
+      c: 9
+  - a: 4
+    b:
+      c: 1
+"""
+    loaded = yaml.load(document, Loader=yaml.CSafeLoader)
+    objects = [loaded["root"], loaded["root"]["inner"], *loaded["items"]]
+
+    assert structured_object_values("yaml", "$.a > 0", document) == objects
+    assert structured_object_values(
+        "yaml", "$.a > 2 AND $.b.c > 5", document
+    ) == [loaded["items"][0]]
+    assert structured_object_values(
+        "yaml", ["$.a > 3", "$.b.c > 5"], document
+    ) == loaded["items"]
+    assert structured_object_values("yaml", "$.a > 0", document, max_matches=2) == objects[:2]
+
+
+def test_yaml_predicate_objects_preserve_alias_occurrences_and_merges() -> None:
+    document = """a: &a {x: 1, y: 2}
+b: *a
+c:
+  <<: *a
+  z: 3
+"""
+    loaded = yaml.load(document, Loader=yaml.CSafeLoader)
+    objects = [loaded["a"], loaded["b"], loaded["c"]]
+
+    assert structured_object_values("yaml", "$.x > 0", document) == objects
+    assert structured_object_values("yaml", "$.y > 0", document) == objects
+    assert structured_object_values("yaml", "$.z > 0", document) == [loaded["c"]]
+
+
+def test_yaml_predicate_objects_match_every_csafe_loader_document() -> None:
+    document = """---
+- a: 1
+- a: 2
+---
+- a: 3
+"""
+    documents = list(yaml.load_all(document, Loader=yaml.CSafeLoader))
+    expected = [item for document in documents for item in document if item["a"] > 1]
+
+    assert structured_object_values("yaml", "$.a > 1", document) == expected
+    assert structured_object_values("yaml", "$.a > 1", document, max_matches=1) == expected[:1]
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        """[[items]]
+a = 2
+[items.b]
+c = 9
+[[items]]
+a = 3
+[items.b]
+c = 1
+[[items]]
+a = 4
+""",
+        "items = [{a = 2, b.c = 9}, {a = 3, b.c = 1}]\n",
+        "items = [{a = 2, b = {c = 9}}, {a = 3, b = {c = 1}}]\n",
+    ],
+)
+def test_toml_predicate_objects_match_tomllib(document: str) -> None:
+    loaded = tomllib.loads(document)
+    items = loaded["items"]
+    expected = [
+        item
+        for item in items
+        if item["a"] > 1 and item.get("b", {}).get("c", 0) > 5
+    ]
+    expected_multiple = [
+        item
+        for item in items
+        if item["a"] > 3 or item.get("b", {}).get("c", 0) > 5
+    ]
+
+    assert structured_object_values(
+        "toml", "$.a > 1 AND $.b.c > 5", document
+    ) == expected
+    assert structured_object_values(
+        "toml", ["$.a > 3", "$.b.c > 5"], document
+    ) == expected_multiple
+
+
+@pytest.mark.parametrize(
+    ("mode", "document"), [("yaml", "a: [\n"), ("toml", "a = [\n")]
+)
+def test_tree_predicate_objects_report_invalid_documents_like_ordinary(
+    mode: str, document: str
+) -> None:
+    pattern = "$.a > 0"
+    with pytest.raises(SearchError) as object_error:
+        structured_object_values(mode, pattern, document)
+    with pytest.raises(SearchError) as ordinary_error:
+        Searcher(pattern, SearchConfig(structured_mode=mode)).find_structured_values(document)
+
+    assert str(object_error.value) == str(ordinary_error.value)
+
+
+@pytest.mark.parametrize("mode", ["yaml", "toml"])
+def test_tree_predicate_objects_require_comparisons_and_ignore_mode(mode: str) -> None:
+    with pytest.raises(SearchError, match="pattern 0 isn't a comparison"):
+        structured_object_values(mode, "$.a", "not a document")
+
+    searcher = Searcher(
+        "$.a > 1",
+        SearchConfig(
+            structured_mode=mode,
+            structured_predicate_handling=StructuredPredicateHandling.ERROR,
+        ),
+    )
+    with pytest.raises(SearchError, match="structured predicate ERROR handling"):
+        searcher.find_structured_values("a: 1\n" if mode == "yaml" else "a = 1\n", objects=True)
+
+
+@pytest.mark.parametrize(
+    ("mode", "document", "path"),
+    [
+        ("json", '{"a": {"b": 1}}', "$.a"),
+        ("yaml", "a:\n  b: 1\n", "$.a"),
+        ("toml", "[a]\nb = 1\n", "$.a"),
+    ],
+)
+def test_structured_match_from_bytes_pickles_with_its_document(
+    mode: str, document: str, path: str
+) -> None:
+    searcher = Searcher(path, SearchConfig(structured_mode=mode))
+    (match,) = searcher.find_structured(document.encode("utf-8"))
+
+    restored = pickle.loads(pickle.dumps(match))
+
+    assert restored.value() == match.value()
+
+
+def test_structured_match_from_bytearray_keeps_its_original_text() -> None:
+    document = bytearray(b"[a]\nb = 1\n")
+    searcher = Searcher("$.a", SearchConfig(structured_mode="toml"))
+    (match,) = searcher.find_structured(document)
+
+    document[:] = b"[a]\nb = 2\n"
+
+    assert match.value() == {"b": 1}
+
+
+def test_loads_requires_mode_and_supports_keyword_arguments() -> None:
+    assert loads(data="{}", mode="json") == {}
+    with pytest.raises(TypeError):
+        loads("{}")  # type: ignore[call-arg]

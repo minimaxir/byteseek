@@ -116,9 +116,11 @@ impl StructuredEngine {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::OnceLock;
+
     use super::super::json_parser::read_json;
     use super::*;
-    use crate::{StructuredMode, StructuredPredicateHandling};
+    use crate::{Searcher, StructuredMode, StructuredPredicateHandling};
 
     const PATTERNS: &[&[&str]] = &[
         &["$..name"],
@@ -161,7 +163,9 @@ mod tests {
         let config = SearchConfig::builder()
             .structured_mode(Some(StructuredMode::Json))
             .structured_predicate_handling(StructuredPredicateHandling::Error)
+            .max_matches(Some(limit))
             .build();
+        let searcher = Searcher::new(patterns.iter().copied(), config).expect("the patterns parse");
         let patterns: Vec<Vec<u8>> = patterns.iter().map(|&text| text.into()).collect();
         let engine: &'static StructuredEngine = Box::leak(Box::new(
             StructuredEngine::new(&patterns, config).expect("the patterns parse"),
@@ -174,6 +178,29 @@ mod tests {
         });
         let in_parts = engine.search_json_parts(document, config, limit);
         let in_parts = in_parts.unwrap_or_else(|| read_json(document).map(|_| Vec::new()));
+
+        let find = searcher
+            .try_find(document)
+            .map_err(|error| error.to_string());
+        let count = searcher
+            .try_count(document)
+            .map_err(|error| error.to_string());
+        static WHOLE_DOCUMENT_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+        let pool = WHOLE_DOCUMENT_POOL.get_or_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .expect("the whole-document pool builds")
+        });
+        let whole_find = pool
+            .install(|| searcher.try_find(document))
+            .map_err(|error| error.to_string());
+        let whole_count = pool
+            .install(|| searcher.try_count(document))
+            .map_err(|error| error.to_string());
+        assert_eq!(find, whole_find, "find: {patterns:?} {limit}");
+        assert_eq!(count, whole_count, "count: {patterns:?} {limit}");
+
         [in_parts, whole].map(|found| found.map_err(|error| error.to_string()))
     }
 
@@ -210,7 +237,7 @@ mod tests {
         let mut count = 0;
         for document in &documents {
             for patterns in PATTERNS {
-                for limit in [usize::MAX, 3] {
+                for limit in [usize::MAX, 3, 1] {
                     let [in_parts, whole] = search_both(document, patterns, limit);
 
                     assert!(

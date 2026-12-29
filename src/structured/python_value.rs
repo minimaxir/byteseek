@@ -7,24 +7,22 @@
 use std::fmt;
 use std::sync::Arc;
 
-use libyaml_safer::ScalarStyle as YamlScalarStyle;
-use pyo3::IntoPyObjectExt;
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDate, PyDateTime, PyDelta, PyDict, PyList, PyString, PyTime, PyTzInfo};
-use serde::de::{DeserializeSeed, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
-use toml_spanner::{
-    DateTime as TomlDateTime, Item as TomlItem, TimeOffset as TomlTimeOffset, Value as TomlValue,
-};
+use pyo3::types::{PyDict, PyList, PyString};
 
-use super::predicate::parse_numeric_text;
-use super::tree::{NodeData, Tree};
-use super::value::{PlainYamlScalarKind, classify_yaml_plain_scalar, mapping_entries};
 use super::with_stack_room;
-use super::yaml_stream::read_yaml;
-use crate::json_scanner::{PathSegment, parse_path_pattern};
-use crate::structured_predicate::Number;
-use crate::{SearchError, StructuredMode};
+use crate::Match;
+use crate::StructuredMode;
+use crate::python_bindings::SearchText;
+
+mod json;
+mod toml;
+
+pub(crate) use self::json::selection::{Selection, select as select_json, selection_values};
+mod yaml;
+
+pub(crate) use self::toml::{toml_objects, toml_values};
+pub(crate) use self::yaml::{yaml_objects, yaml_values, yaml_values_from_full};
 
 /// The text a TOML match was found in.
 ///
@@ -33,14 +31,14 @@ use crate::{SearchError, StructuredMode};
 /// lines, so their `node_text` can't be read alone. They are read from this document by their
 /// path instead, which TOML's unique keys make exact.
 #[derive(Debug)]
-pub(crate) enum TomlSource {
-    /// The `str` given to `find_structured`.
-    Text(Py<PyString>),
+pub(crate) enum DocumentSource {
+    /// The text given to `find_structured`, retained for later value reads.
+    Text(SearchText),
     /// A file's contents, shared by the matches found in it.
     File(Arc<str>),
 }
 
-impl TomlSource {
+impl DocumentSource {
     fn clone_ref(&self, py: Python<'_>) -> Self {
         match self {
             Self::Text(text) => Self::Text(text.clone_ref(py)),
@@ -50,11 +48,34 @@ impl TomlSource {
 
     fn text<'a>(&'a self, py: Python<'a>) -> PyResult<&'a str> {
         match self {
-            Self::Text(text) => text.bind(py).to_str(),
+            Self::Text(text) => text.text(py),
             Self::File(contents) => Ok(contents),
         }
     }
 }
+
+/// Whether a TOML node at `start` begins its line, ignoring a leading byte order mark.
+pub(crate) fn toml_starts_line(haystack: &str, start: usize) -> bool {
+    let before = &haystack[..start];
+    let before = before.strip_prefix('\u{feff}').unwrap_or(before);
+    before
+        .trim_end_matches([' ', '\t'])
+        .bytes()
+        .next_back()
+        .is_none_or(|byte| byte == b'\n')
+}
+
+/// The part of a structured match needed to read its value.
+#[derive(Clone, Copy)]
+pub(crate) struct MatchValue<'a> {
+    pub(crate) node_text: &'a str,
+    pub(crate) path: &'a str,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+}
+
+/// What a pickled match holds of its document and value-reading context.
+pub(crate) type ContextState = (Option<u32>, Option<(Py<PyAny>, bool)>);
 
 /// What reading a match's `node_text` needs from the text around it.
 #[derive(Debug)]
@@ -65,10 +86,11 @@ pub(crate) enum NodeContext {
     /// line. The lines after it keep their indentation, so the first line needs it back. For
     /// a block scalar, it is where the key or the list item that the scalar belongs to
     /// starts, which its indentation counts from.
-    YamlColumn(u32),
+    /// A YAML node's indentation, with its document only when `*` may need alias fallback.
+    YamlColumn(u32, Option<DocumentSource>),
     /// A TOML node, with the document it was found in.
     Toml {
-        source: TomlSource,
+        source: DocumentSource,
         /// Whether the text starts its line, as headers and arrays of tables do.
         starts_line: bool,
     },
@@ -76,82 +98,99 @@ pub(crate) enum NodeContext {
 
 impl NodeContext {
     /// Finds what the node at `start` in `haystack`, written as `node_text`, needs to be read.
-    /// `toml_source` gives the searched document, and is called only for TOML.
+    /// `document_source` gives the searched document, and is called only when it is needed.
     pub(crate) fn of(
         mode: StructuredMode,
         haystack: &str,
         start: usize,
         node_text: &str,
-        toml_source: impl FnOnce() -> TomlSource,
+        document_source: impl FnOnce() -> DocumentSource,
     ) -> Self {
         let before = &haystack[..start];
         // A byte order mark takes no column.
         let before = before.strip_prefix('\u{feff}').unwrap_or(before);
         match mode {
             StructuredMode::Json => Self::Standalone,
-            StructuredMode::Yaml if memchr::memchr(b'\n', node_text.as_bytes()).is_some() => {
-                let line_start = before.rfind('\n').map_or(0, |newline| newline + 1);
-                let line = &before[line_start..];
-                let column = if is_block_scalar(node_text) {
-                    owner_column(line)
+            StructuredMode::Yaml => {
+                let multiline = memchr::memchr(b'\n', node_text.as_bytes()).is_some();
+                let column = if multiline {
+                    let line_start = before.rfind('\n').map_or(0, |newline| newline + 1);
+                    let line = &before[line_start..];
+                    if is_block_scalar(node_text) {
+                        owner_column(line)
+                    } else {
+                        line.chars().count()
+                    }
                 } else {
-                    line.chars().count()
+                    0
                 };
-                match column {
-                    0 => Self::Standalone,
-                    column => u32::try_from(column).map_or(Self::Standalone, Self::YamlColumn),
+                let column = u32::try_from(column).ok();
+                if node_text.as_bytes().contains(&b'*') {
+                    return Self::YamlColumn(column.unwrap_or(0), Some(document_source()));
+                }
+                match (multiline, column) {
+                    (true, Some(column)) if column > 0 => Self::YamlColumn(column, None),
+                    _ => Self::Standalone,
                 }
             }
-            StructuredMode::Yaml => Self::Standalone,
             StructuredMode::Toml => Self::Toml {
-                source: toml_source(),
-                starts_line: before
-                    .trim_end_matches([' ', '\t'])
-                    .bytes()
-                    .next_back()
-                    .is_none_or(|byte| byte == b'\n'),
+                source: document_source(),
+                starts_line: toml_starts_line(haystack, start),
             },
         }
     }
 
-    /// The first column of a YAML node, and the document of a TOML node with whether the node
-    /// starts its line, as [`Self::from_parts`] takes them.
-    pub(crate) fn parts(&self, py: Python<'_>) -> (Option<u32>, Option<(Py<PyString>, bool)>) {
+    /// The YAML column, and the document and TOML starts-line flag in a pickle.
+    pub(crate) fn parts(&self, py: Python<'_>) -> ContextState {
         match self {
             Self::Standalone => (None, None),
-            Self::YamlColumn(column) => (Some(*column), None),
+            Self::YamlColumn(column, source) => match source {
+                Some(source) => (
+                    Some(*column),
+                    Some((Self::document_object(source, py), false)),
+                ),
+                None => (Some(*column), None),
+            },
             Self::Toml {
                 source,
                 starts_line,
-            } => {
-                let document = match source {
-                    TomlSource::Text(text) => text.clone_ref(py),
-                    TomlSource::File(contents) => PyString::new(py, contents).unbind(),
-                };
-                (None, Some((document, *starts_line)))
-            }
+            } => (
+                None,
+                Some((Self::document_object(source, py), *starts_line)),
+            ),
         }
     }
 
-    /// Like [`Self::parts`], with `document` as the `str` of a TOML node's document.
-    pub(crate) fn parts_in(
-        &self,
-        py: Python<'_>,
-        document: &Py<PyString>,
-    ) -> (Option<u32>, Option<(Py<PyString>, bool)>) {
+    fn document_object(source: &DocumentSource, py: Python<'_>) -> Py<PyAny> {
+        match source {
+            DocumentSource::Text(text) => text.object(py),
+            DocumentSource::File(contents) => PyString::new(py, contents).into_any().unbind(),
+        }
+    }
+
+    /// Like [`Self::parts`], with `document` as the searched text of a node's document.
+    pub(crate) fn parts_in(&self, py: Python<'_>, document: &Py<PyAny>) -> ContextState {
         match self {
+            Self::YamlColumn(column, source) => (
+                Some(*column),
+                source.as_ref().map(|_| (document.clone_ref(py), false)),
+            ),
             Self::Toml { starts_line, .. } => (None, Some((document.clone_ref(py), *starts_line))),
-            Self::Standalone | Self::YamlColumn(_) => self.parts(py),
+            Self::Standalone => self.parts(py),
         }
     }
 
-    pub(crate) fn from_parts((column, toml): (Option<u32>, Option<(Py<PyString>, bool)>)) -> Self {
-        match (column, toml) {
-            (_, Some((document, starts_line))) => Self::Toml {
-                source: TomlSource::Text(document),
+    pub(crate) fn from_parts((column, document): ContextState) -> Self {
+        match (column, document) {
+            (Some(column), Some((document, _))) => Self::YamlColumn(
+                column,
+                Some(DocumentSource::Text(SearchText::from_object(document))),
+            ),
+            (None, Some((document, starts_line))) => Self::Toml {
+                source: DocumentSource::Text(SearchText::from_object(document)),
                 starts_line,
             },
-            (Some(column), None) => Self::YamlColumn(column),
+            (Some(column), None) => Self::YamlColumn(column, None),
             (None, None) => Self::Standalone,
         }
     }
@@ -160,7 +199,9 @@ impl NodeContext {
     pub(crate) fn clone_ref(&self, py: Python<'_>) -> Self {
         match self {
             Self::Standalone => Self::Standalone,
-            Self::YamlColumn(column) => Self::YamlColumn(*column),
+            Self::YamlColumn(column, source) => {
+                Self::YamlColumn(*column, source.as_ref().map(|source| source.clone_ref(py)))
+            }
             Self::Toml {
                 source,
                 starts_line,
@@ -172,36 +213,68 @@ impl NodeContext {
     }
 }
 
-/// Reads `node_text`, found at `path` in a document of format `mode`, into Python objects.
+/// Reads a match in a document of format `mode` into Python objects.
 ///
 /// # Errors
 ///
-/// Returns `ValueError` when the text doesn't read as a value of its format, such as a YAML
-/// alias whose anchor lies outside it, or JSON nested more than 128 levels deep.
+/// Returns `ValueError` when the value cannot be read or its alias expansion is too large.
 pub(crate) fn node_value<'py>(
     py: Python<'py>,
     mode: StructuredMode,
-    node_text: &str,
-    path: &str,
+    matched: MatchValue<'_>,
     context: &NodeContext,
 ) -> PyResult<Bound<'py, PyAny>> {
     // The JSON and TOML parsers recurse per nesting level.
     with_stack_room(|| match (mode, context) {
-        (StructuredMode::Json, _) => json_value(py, node_text),
-        (StructuredMode::Yaml, NodeContext::YamlColumn(column)) => {
-            yaml_value(py, node_text, *column)
+        (StructuredMode::Json, _) => json::json_value(py, matched.node_text),
+        (StructuredMode::Yaml, NodeContext::YamlColumn(column, source)) => {
+            if let Some(source) = source {
+                let document = source.text(py)?;
+                yaml::yaml_match_value(py, matched, document, *column)
+            } else {
+                yaml::yaml_value(py, matched.node_text, *column)
+            }
         }
-        (StructuredMode::Yaml, _) => yaml_value(py, node_text, 0),
+        (StructuredMode::Yaml, _) => yaml::yaml_value(py, matched.node_text, 0),
         (
             StructuredMode::Toml,
             NodeContext::Toml {
                 source,
                 starts_line,
             },
-        ) => toml_value(py, node_text, path, *starts_line, source),
-        (StructuredMode::Toml, NodeContext::Standalone | NodeContext::YamlColumn(_)) => Err(
+        ) => toml::toml_value(py, matched.node_text, matched.path, *starts_line, source),
+        (StructuredMode::Toml, NodeContext::Standalone | NodeContext::YamlColumn(..)) => Err(
             unreadable(StructuredMode::Toml, "the searched document is unavailable"),
         ),
+    })
+}
+
+/// Reads every matched JSON span through one call from the Python binding.
+///
+/// # Errors
+///
+/// Returns `ValueError` when a span doesn't read as one JSON value.
+pub(crate) fn json_values<'py>(
+    py: Python<'py>,
+    source: &str,
+    matches: Vec<Match>,
+) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    matches
+        .into_iter()
+        .map(|matched| json::json_value(py, &source[matched.start..matched.end]))
+        .collect()
+}
+
+/// Reads a whole document into the Python value of its root path.
+pub(crate) fn document_value<'py>(
+    py: Python<'py>,
+    mode: StructuredMode,
+    text: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    with_stack_room(|| match mode {
+        StructuredMode::Json => json::json_document(py, text),
+        StructuredMode::Yaml => yaml::yaml_document(py, text),
+        StructuredMode::Toml => toml::toml_document(py, text),
     })
 }
 
@@ -233,7 +306,7 @@ fn owner_column(line: &str) -> usize {
 }
 
 fn unreadable(mode: StructuredMode, reason: impl fmt::Display) -> PyErr {
-    PyValueError::new_err(format!(
+    pyo3::exceptions::PyValueError::new_err(format!(
         "node_text does not read as a {} value: {reason}",
         mode.name()
     ))
@@ -317,235 +390,6 @@ fn build_python<'py, 'k, N>(
     }
 }
 
-fn json_value<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyAny>> {
-    let mut deserializer = serde_json::Deserializer::from_str(text);
-    PythonValue(py)
-        .deserialize(&mut deserializer)
-        .and_then(|value| deserializer.end().map(|()| value))
-        .map_err(|error| unreadable(StructuredMode::Json, error))
-}
-
-/// Builds Python objects as serde_json parses, keeping object keys in document order.
-/// serde_json stops at 128 levels of nesting, which bounds this recursion.
-#[derive(Clone, Copy)]
-struct PythonValue<'py>(Python<'py>);
-
-impl<'py> PythonValue<'py> {
-    fn object<E: serde::de::Error>(
-        self,
-        value: impl IntoPyObject<'py>,
-    ) -> Result<Bound<'py, PyAny>, E> {
-        value.into_bound_py_any(self.0).map_err(E::custom)
-    }
-}
-
-impl<'de, 'py> DeserializeSeed<'de> for PythonValue<'py> {
-    type Value = Bound<'py, PyAny>;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_any(self)
-    }
-}
-
-impl<'de, 'py> Visitor<'de> for PythonValue<'py> {
-    type Value = Bound<'py, PyAny>;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a JSON value")
-    }
-
-    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-        Ok(self.0.None().into_bound(self.0))
-    }
-
-    fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
-        self.object(value)
-    }
-
-    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
-        self.object(value)
-    }
-
-    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
-        self.object(value)
-    }
-
-    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
-        self.object(value)
-    }
-
-    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-        self.object(value)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Self::Value, A::Error> {
-        let list = PyList::empty(self.0);
-        while let Some(item) = items.next_element_seed(self)? {
-            list.append(item).map_err(A::Error::custom)?;
-        }
-        Ok(list.into_any())
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
-        let dict = PyDict::new(self.0);
-        while let Some(key) = entries.next_key_seed(self)? {
-            let value = entries.next_value_seed(self)?;
-            dict.set_item(key, value).map_err(A::Error::custom)?;
-        }
-        Ok(dict.into_any())
-    }
-}
-
-fn yaml_value<'py>(py: Python<'py>, text: &str, column: u32) -> PyResult<Bound<'py, PyAny>> {
-    // A block scalar needs an owner to be indented from.
-    let is_block = is_block_scalar(text) && column > 0;
-    let owner = if is_block { "- " } else { "" };
-    let indented = format!("{:width$}{owner}{text}", "", width = column as usize);
-    // Reading checks nesting depth and alias expansion, which bound the values built here.
-    let (documents, error) = read_yaml(&indented);
-    let Some(root) = documents.first().and_then(Tree::root) else {
-        return match error {
-            None => Ok(py.None().into_bound(py)),
-            Some(SearchError::StructuredParse { message, .. }) => {
-                Err(unreadable(StructuredMode::Yaml, message))
-            }
-            Some(other) => Err(unreadable(StructuredMode::Yaml, other)),
-        };
-    };
-    let item = is_block.then(|| root.items().next()).flatten();
-    build_python(py, item.unwrap_or(root), |node| {
-        Ok(match node.data() {
-            NodeData::Sequence => Expanded::List(node.items().collect()),
-            NodeData::Mapping => Expanded::Dict(mapping_entries(node, &indented, false).collect()),
-            NodeData::Written(_) | NodeData::Read(..) | NodeData::Alias(_) => {
-                Expanded::Value(match node.scalar() {
-                    // A key without a value has null.
-                    Some(("", YamlScalarStyle::Plain)) => py.None().into_bound(py),
-                    Some((value, style)) => yaml_scalar(py, value, style)?,
-                    None => py.None().into_bound(py),
-                })
-            }
-        })
-    })
-}
-
-fn yaml_scalar<'py>(
-    py: Python<'py>,
-    value: &str,
-    style: YamlScalarStyle,
-) -> PyResult<Bound<'py, PyAny>> {
-    match classify_yaml_plain_scalar(value, style) {
-        PlainYamlScalarKind::Null => Ok(py.None().into_bound(py)),
-        PlainYamlScalarKind::Bool(flag) => flag.into_bound_py_any(py),
-        PlainYamlScalarKind::Number => match parse_numeric_text(value) {
-            Ok(Number::Integer(number)) => number.into_bound_py_any(py),
-            Ok(Number::Float(number)) => number.into_bound_py_any(py),
-            // Predicates can't compare it as a number either, so it stays text.
-            Err(_) => value.into_bound_py_any(py),
-        },
-        PlainYamlScalarKind::String => value.into_bound_py_any(py),
-    }
-}
-
-fn toml_value<'py>(
-    py: Python<'py>,
-    text: &str,
-    path: &str,
-    starts_line: bool,
-    source: &TomlSource,
-) -> PyResult<Bound<'py, PyAny>> {
-    let arena = toml_spanner::Arena::new();
-    // Text written after a key, or as an array element, reads after one. Table text, such as
-    // dotted keys in an inline table, doesn't, and falls through to the document.
-    if !(starts_line && text.starts_with('[')) {
-        let assignment = format!("v = {text}");
-        if let Ok(document) = toml_spanner::parse(&assignment, &arena) {
-            let table = document.table();
-            if let Some(item) = table.get("v").filter(|_| table.len() == 1) {
-                return toml_item(py, item);
-            }
-        }
-    }
-    let document = toml_spanner::parse(source.text(py)?, &arena)
-        .map_err(|error| unreadable(StructuredMode::Toml, error))?;
-    let segments = parse_path_pattern(path, 0)
-        .map_err(|error| unreadable(StructuredMode::Toml, error))?
-        .segments;
-    let item = segments
-        .iter()
-        .try_fold(document.table().as_item(), |item, segment| match segment {
-            PathSegment::Key(key) => item.as_table()?.get(key),
-            PathSegment::Index(index) => item.as_array()?.get(*index),
-        })
-        .ok_or_else(|| unreadable(StructuredMode::Toml, "its path isn't in the document"))?;
-    toml_item(py, item)
-}
-
-fn toml_item<'py>(py: Python<'py>, item: &TomlItem<'_>) -> PyResult<Bound<'py, PyAny>> {
-    build_python(py, item, |item| {
-        Ok(match item.value() {
-            TomlValue::String(text) => Expanded::Value(text.into_bound_py_any(py)?),
-            TomlValue::Integer(integer) => {
-                Expanded::Value(integer.as_i128().into_bound_py_any(py)?)
-            }
-            TomlValue::Float(number) => Expanded::Value(number.into_bound_py_any(py)?),
-            TomlValue::Boolean(flag) => Expanded::Value(flag.into_bound_py_any(py)?),
-            TomlValue::DateTime(datetime) => Expanded::Value(toml_datetime(py, datetime)?),
-            TomlValue::Array(items) => Expanded::List(items.iter().collect()),
-            TomlValue::Table(table) => Expanded::Dict(
-                table
-                    .entries()
-                    .iter()
-                    .map(|(key, child)| (key.name, child))
-                    .collect(),
-            ),
-        })
-    })
-}
-
-/// Converts a TOML datetime to `datetime`, `date`, or `time`, with a fixed `tzinfo` when it
-/// has an offset. Python keeps microseconds, so finer fractions are truncated, and a value
-/// Python can't hold, such as year 0 or a leap second, raises `ValueError`.
-fn toml_datetime<'py>(py: Python<'py>, datetime: &TomlDateTime) -> PyResult<Bound<'py, PyAny>> {
-    let tzinfo = match datetime.offset() {
-        None => None,
-        Some(TomlTimeOffset::Z) => Some(PyTzInfo::utc(py)?.to_owned()),
-        Some(TomlTimeOffset::Custom { minutes }) => Some(PyTzInfo::fixed_offset(
-            py,
-            PyDelta::new(py, 0, i32::from(minutes) * 60, 0, true)?,
-        )?),
-    };
-    match (datetime.date(), datetime.time()) {
-        (Some(date), Some(time)) => Ok(PyDateTime::new(
-            py,
-            i32::from(date.year),
-            date.month,
-            date.day,
-            time.hour,
-            time.minute,
-            time.second,
-            time.nanosecond / 1_000,
-            tzinfo.as_ref(),
-        )?
-        .into_any()),
-        (Some(date), None) => {
-            Ok(PyDate::new(py, i32::from(date.year), date.month, date.day)?.into_any())
-        }
-        (None, time) => {
-            let time = time.ok_or_else(|| unreadable(StructuredMode::Toml, "an empty datetime"))?;
-            Ok(PyTime::new(
-                py,
-                time.hour,
-                time.minute,
-                time.second,
-                time.nanosecond / 1_000,
-                tzinfo.as_ref(),
-            )?
-            .into_any())
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,14 +399,14 @@ mod tests {
             .find(node_text)
             .expect("the node is in the haystack");
         NodeContext::of(mode, haystack, start, node_text, || {
-            TomlSource::File(Arc::from(haystack))
+            DocumentSource::File(Arc::from(haystack))
         })
     }
 
     fn starts_line(context: &NodeContext) -> Option<bool> {
         match context {
             NodeContext::Toml { starts_line, .. } => Some(*starts_line),
-            NodeContext::Standalone | NodeContext::YamlColumn(_) => None,
+            NodeContext::Standalone | NodeContext::YamlColumn(..) => None,
         }
     }
 
@@ -570,7 +414,7 @@ mod tests {
     fn yaml_nodes_spanning_lines_keep_their_column_in_characters() {
         let haystack = "spec:\n  - ключ: 1\n    b: 2\n";
         let column = |node_text| match context_at(StructuredMode::Yaml, haystack, node_text) {
-            NodeContext::YamlColumn(column) => Some(column),
+            NodeContext::YamlColumn(column, _) => Some(column),
             NodeContext::Standalone | NodeContext::Toml { .. } => None,
         };
 
@@ -588,7 +432,7 @@ mod tests {
         );
         let toml = context_at(StructuredMode::Toml, "\u{feff}[a]\nb = 1\n", "[a]\nb = 1\n");
 
-        assert!(matches!(yaml, NodeContext::YamlColumn(2)), "{yaml:?}");
+        assert!(matches!(yaml, NodeContext::YamlColumn(2, None)), "{yaml:?}");
         assert_eq!(starts_line(&toml), Some(true));
     }
 
@@ -607,7 +451,7 @@ mod tests {
             let context = context_at(StructuredMode::Yaml, &haystack, "|2\n        x\n");
 
             assert!(
-                matches!(context, NodeContext::YamlColumn(found) if found == column),
+                matches!(context, NodeContext::YamlColumn(found, _) if found == column),
                 "{line}"
             );
         }

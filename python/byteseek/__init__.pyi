@@ -19,6 +19,7 @@ _StructuredValue: TypeAlias = (
     | int
     | float
     | str
+    | bytes
     | datetime
     | date
     | time
@@ -31,9 +32,11 @@ _CaseMode: TypeAlias = CaseMode | Literal["sensitive", "ascii_insensitive"]
 _PathOrder: TypeAlias = PathOrder | Literal["discovery", "path"]
 _StructuredMode: TypeAlias = StructuredMode | Literal["json", "yaml", "toml"]
 _StructuredPredicateHandling: TypeAlias = StructuredPredicateHandling | Literal["ignore", "error"]
+_TextInput: TypeAlias = str | bytes | bytearray | memoryview
 
-# Result objects are created by `Searcher` only. They are read-only, pickle, compare and hash by
-# their fields, and support `match` statements by those fields in order.
+# Result objects are created by `Searcher` only; direct construction raises `TypeError`. They are
+# read-only, pickle, compare and hash by their fields, and support `match` statements by those
+# fields in order.
 
 @final
 class Match:
@@ -108,20 +111,19 @@ class StructuredMatch:
         """How the pattern matched."""
     def __hash__(self) -> int: ...
     def value(self) -> _StructuredValue:
-        """Reads `node_text` into the Python value it means, as byteseek's predicates
-        read it, parsing it again on each call.
+        """Reads `node_text` into the Python value it means, as byteseek's predicates read it.
 
         Objects, mappings, and tables become `dict`s with `str` keys in document order,
         and arrays and sequences become `list`s. YAML plain scalars follow byteseek's
         reading: `yes` and `on` are `True`, `~` is `None`, `0755` is the integer 755, and
         `1:30` is 90. TOML datetimes become `datetime`, `date`, or `time`, truncated to
-        microseconds. JSON integers beyond 64 bits become floats. A TOML table, or a value
-        starting its line with `[`, is read from the searched text by its path, so TOML
-        matches keep that text, or a copy of their file, alive.
+        microseconds. JSON integers that fit in the signed or unsigned 64-bit ranges remain `int`;
+        integers outside both ranges become `float` when representable, and out-of-range numbers
+        are unreadable.
 
-        Raises `ValueError` when `node_text` doesn't read as a value: a YAML alias whose
-        anchor lies outside it or whose expansion is too large, JSON nested more than 128
-        levels deep, or a TOML date or time Python can't hold, such as a leap second."""
+        Raises `ValueError` when the value cannot be read or its alias expansion is too large,
+        JSON is nested more than 128 levels deep, or a TOML date or time Python can't hold,
+        such as a leap second."""
 
 @final
 class StructuredFileMatchResult:
@@ -170,9 +172,8 @@ class SearchConfig:
         * `overlapping` - Report matches that overlap one another.
         * `ignore_gitignore` - Search files that `.gitignore` rules exclude.
         * `hidden` - Search hidden files and directories too.
-        * `max_matches` - Stop after this many matches in each text or file. `find_lines`
-          counts each line's matches apart, except for boolean queries and structured
-          patterns.
+        * `max_matches` - Limit returned matches in each text or file. `find_lines` counts
+          each line's matches apart, except for boolean queries and structured patterns.
         * `max_edit_distance` - Also match text within this many insertions, deletions,
           or substitutions of a pattern.
         * `structured_mode` - Parse texts and files as this format for structured search.
@@ -220,22 +221,39 @@ class SearchConfig:
     def __getnewargs_ex__(self) -> tuple[tuple[()], dict[str, Any]]: ...
 
 class SearchError(ValueError):
-    """Raised when patterns or options are invalid, or a searched text or file can't be
-    read."""
+    """Raised for invalid search patterns, unreadable searched input, or structured parse
+    errors."""
+
+def loads(data: _TextInput, mode: _StructuredMode) -> _StructuredValue:
+    """Parses one complete document and returns its root value.
+
+    Objects, mappings, tables, arrays, sequences, and scalars become their Python values. YAML
+    plain scalars use the reading rules described by `StructuredMatch.value()`. A leading UTF-8
+    byte order mark is ignored.
+
+    To load small JSON documents quickly, byteseek remembers up to 1,024 object keys of at
+    most 64 bytes until the process ends, also from invalid documents; values are never kept.
+    (orjson does the same with 2,048.)
+
+    Raises `SearchError` when byte input is not valid UTF-8, the document cannot be parsed, or a
+    JSON number is out of range. YAML input must contain one document; TOML input returns a `dict`. Value conversion can
+    raise `ValueError`. A Python `str` containing a lone surrogate raises `UnicodeEncodeError`."""
 
 @final
 class Searcher:
     """Compiled search patterns, reused for every search of strings, files, or directories.
-    Searchers compare and hash by their patterns and options.
+    Searchers compare by their patterns and options, and hash by their patterns.
 
     Searches release the GIL, so threads can search at once. Search methods raise
-    `SearchError` for structured input that doesn't parse."""
+    `SearchError` for structured parse errors; reading a match value can raise `ValueError`.
+    Python `str` input containing a lone surrogate raises `UnicodeEncodeError`."""
 
     def __init__(self, patterns: str | Iterable[str], config: SearchConfig | None = None) -> None:
         """Compiles `patterns`, a string or an iterable of strings, with `config`.
 
         Raises `SearchError` when there are no patterns, a pattern is empty, or a pattern
-        isn't valid for the configured mode."""
+        isn't valid for the configured mode. A pattern containing a lone surrogate raises
+        `UnicodeEncodeError`."""
     @property
     def patterns(self) -> tuple[str, ...]:
         """The patterns as a tuple, in the order `pattern_index` counts them."""
@@ -245,7 +263,7 @@ class Searcher:
     def __hash__(self) -> int: ...
     def __getnewargs__(self) -> tuple[tuple[str, ...], SearchConfig]: ...
     def find(self, text: str) -> list[Match]:
-        """Returns every match in `text`, in order."""
+        """Returns matches in `text`, in order, up to `max_matches`."""
     def find_first(self, text: str) -> Match | None:
         """Returns the first match in `text`, or `None`."""
     def contains(self, text: str) -> bool:
@@ -258,20 +276,31 @@ class Searcher:
         With `parallel`, large texts are searched on several threads; the lines are the
         same either way."""
     def find_path(self, path: str | PathLike[str]) -> list[FileMatchResult]:
-        """Searches a file, or every file under a directory, skipping hidden and binary
-        files and files `.gitignore` excludes. Returns one result per file with a match.
+        """Searches a file, or every file under a directory. During directory traversal, skips
+        hidden, non-UTF-8, NUL-containing, and `.gitignore`-excluded files by default. A directly
+        named file bypasses directory filtering. Returns one result per file with a match.
 
         Files under a directory that are not valid UTF-8 count as binary; a path naming such
         a file raises `SearchError`, as does any file without read permission. Raises
         `FileNotFoundError` when `path` doesn't exist."""
-    def find_structured(self, text: str) -> list[StructuredMatch]:
-        """Parses `text` in the configured structured format and returns every match.
+    def find_structured(self, text: _TextInput) -> list[StructuredMatch]:
+        """Parses `text` in the configured structured format and returns matches in document
+        order, up to `max_matches`.
 
-        Raises `SearchError` when structured mode is off or `text` doesn't parse."""
+        Raises `SearchError` when structured mode is off or a structured parse error occurs."""
+    def find_structured_values(self, text: _TextInput, *, objects: bool = False) -> list[_StructuredValue]:
+        """Returns the Python values of the structured matches, up to `max_matches`.
+
+        With `objects=True`, every pattern must be a comparison and strict predicate errors are
+        unsupported. Each containing object or array is returned once in document order for JSON,
+        YAML, and TOML, up to `max_matches`. YAML streams are parsed completely before the limit
+        applies, and JSON Lines can be read beyond it, so later errors may be raised; a zero JSON
+        Lines limit can return before parsing. Raises the same errors as `find_structured` and
+        `StructuredMatch.value()`."""
     def find_structured_path(self, path: str | PathLike[str]) -> list[StructuredFileMatchResult]:
         """Parses a file in the configured structured format, or every file under a directory
         whose extension names that format, and returns one result per file with a match.
 
-        Under a directory, files are skipped as `find_path` skips them. Raises `SearchError`
-        for a file that doesn't parse or can't be read, and `FileNotFoundError` when `path`
-        doesn't exist."""
+        During directory traversal, files are skipped as `find_path` skips them. Raises
+        `SearchError` for a structured parse error or a file that can't be read, and
+        `FileNotFoundError` when `path` doesn't exist."""

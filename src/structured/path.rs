@@ -3,8 +3,8 @@ use libyaml_safer::{
 };
 
 use super::tree::{NodeData, Tree};
-use super::value::{call_libyaml, is_yaml_merge_key};
-use super::yaml_stream::libyaml_input;
+use super::value::{MAX_NESTING, call_libyaml, is_yaml_merge_key};
+use super::yaml_stream::{libyaml_input, yaml_nesting_error};
 use crate::SearchError;
 use crate::jq_path::{append_array_segment, append_key_segment};
 use crate::json_scanner::PathSegment;
@@ -74,6 +74,7 @@ pub(super) fn yaml_event_navigate(
     let mut cursor: Option<YamlCursor> = None;
     let mut matched = 0_usize;
     let mut skip_depth = 0_usize;
+    let mut depth = 0_usize;
     // The target collection's start and nesting depth, once it opens.
     let mut target: Option<(usize, usize)> = None;
 
@@ -86,8 +87,15 @@ pub(super) fn yaml_event_navigate(
             |index: u64| usize::try_from(index).map_or(haystack.len(), |at| at.min(haystack.len()));
         let (start, end) = (mark(event.start_mark.index), mark(event.end_mark.index));
         let opens = match &event.data {
-            YamlEventData::MappingStart { .. } | YamlEventData::SequenceStart { .. } => true,
+            YamlEventData::MappingStart { .. } | YamlEventData::SequenceStart { .. } => {
+                if depth >= MAX_NESTING {
+                    return Some(Err(yaml_nesting_error(haystack, start)));
+                }
+                depth += 1;
+                true
+            }
             YamlEventData::MappingEnd | YamlEventData::SequenceEnd => {
+                depth = depth.saturating_sub(1);
                 match (&mut target, skip_depth) {
                     (Some((target_start, 1)), _) => return Some(Ok(Some((*target_start, end)))),
                     (Some((_, depth)), _) => *depth -= 1,
@@ -96,7 +104,12 @@ pub(super) fn yaml_event_navigate(
                 }
                 continue;
             }
-            YamlEventData::Scalar { .. } | YamlEventData::Alias { .. } => false,
+            YamlEventData::Scalar { .. } | YamlEventData::Alias { .. } => {
+                if depth >= MAX_NESTING {
+                    return Some(Err(yaml_nesting_error(haystack, start)));
+                }
+                false
+            }
             YamlEventData::StreamEnd | YamlEventData::DocumentEnd { .. } => return Some(Ok(None)),
             YamlEventData::StreamStart { .. } | YamlEventData::DocumentStart { .. } => continue,
         };

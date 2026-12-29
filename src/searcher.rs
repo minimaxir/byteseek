@@ -490,6 +490,43 @@ impl Searcher {
         }
     }
 
+    /// Returns the structured engine used by tree-based object searches.
+    #[cfg(feature = "python")]
+    pub(crate) fn structured_engine(&self) -> Option<&StructuredEngine> {
+        match &self.engine {
+            Engine::Structured(engine) => Some(engine),
+            _ => None,
+        }
+    }
+
+    /// Validates object extraction before the search starts.
+    #[cfg(feature = "python")]
+    pub(crate) fn validate_objects(&self) -> Result<(), SearchError> {
+        let Engine::Structured(engine) = &self.engine else {
+            return Err(SearchError::StructuredModeDisabled);
+        };
+        engine.validate_objects(self.pattern_count, self.config())
+    }
+
+    /// Finds JSON predicate containers for the Python value API, reading in order on one thread.
+    #[cfg(feature = "python")]
+    pub(crate) fn find_json_objects(&self, haystack: &str) -> Result<Vec<Match>, SearchError> {
+        let Engine::Structured(engine) = &self.engine else {
+            return Err(SearchError::StructuredModeDisabled);
+        };
+        let config = self.config();
+        let limit = effective_limit(config.max_matches(), None);
+        let matches = engine.search_json_objects(haystack, config, limit)?;
+        Ok(matches
+            .into_iter()
+            .map(|matched| Match {
+                start: matched.start,
+                end: matched.end,
+                pattern_index: matched.pattern_index,
+            })
+            .collect())
+    }
+
     /// Finds up to `limit` structured matches in `lines`, whole lines of longer JSON Lines, on
     /// this thread. Their paths are left empty unless `with_paths`.
     ///

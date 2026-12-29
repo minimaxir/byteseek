@@ -17,6 +17,8 @@ mod traversal;
 
 pub(crate) use batch::JsonPathBatch;
 pub(crate) use parallel::{PARALLEL_SCAN_LEN as JSON_PARALLEL_SCAN_LEN, SplitScan, split_array};
+#[cfg(feature = "python")]
+pub(crate) use traversal::json_fold_objects_with_paths;
 pub(crate) use traversal::{
     json_fold_small_document, json_fold_values_with_paths, json_scan_values,
     json_scan_values_prefiltered, json_scan_values_with_paths,

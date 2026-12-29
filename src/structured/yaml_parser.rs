@@ -13,6 +13,7 @@ use libyaml_safer::ScalarStyle;
 use memchr::{memchr, memchr2, memchr3};
 
 use super::tree::{NodeData, Tree};
+use super::value::MAX_NESTING;
 
 /// Deepest nesting read here. Reading recurses per level.
 const MAX_DEPTH: usize = 200;
@@ -49,6 +50,59 @@ pub(super) fn has_plain_characters(text: &str) -> bool {
     let rest = &bytes[start..];
     let at = |index: usize| rest.get(index).copied().unwrap_or(0);
     !(0..rest.len()).any(|index| is_odd(rest[index], at(index + 1), at(index + 2)))
+}
+
+/// Whether `text` may exceed the YAML collection-depth limit. This is deliberately conservative:
+/// brackets in quoted text can cause an extra event scan, but cannot hide a deep document.
+pub(super) fn yaml_may_exceed_nesting(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut openings = 0;
+    let mut indentation = 0;
+    let mut compact_markers = 0;
+    let mut prefix = true;
+    let mut after_dash = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if matches!(byte, b'\n' | b'\r') {
+            indentation = 0;
+            compact_markers = 0;
+            prefix = true;
+            after_dash = false;
+            index += 1;
+            continue;
+        }
+        if matches!(byte, b'[' | b'{') {
+            openings += 1;
+            if openings >= MAX_NESTING {
+                return true;
+            }
+        }
+        if prefix {
+            if matches!(byte, b' ' | b'\t') {
+                if !after_dash && byte == b' ' {
+                    indentation += 1;
+                    if indentation >= MAX_NESTING - 1 {
+                        return true;
+                    }
+                }
+                index += 1;
+                continue;
+            }
+            if byte == b'-' && matches!(bytes.get(index + 1), Some(b' ' | b'\t')) {
+                compact_markers += 1;
+                if compact_markers >= MAX_NESTING {
+                    return true;
+                }
+                after_dash = true;
+                index += 1;
+                continue;
+            }
+            prefix = false;
+        }
+        index += 1;
+    }
+    false
 }
 
 /// Starts of the documents of the YAML stream `text`: the stream's start, then each line that
@@ -293,6 +347,12 @@ impl<'t> Parser<'t> {
                 self.push_scalar(start, scalar, properties);
                 self.may_start_key = true;
             }
+            b'?' if is_blank_or_end(self.byte(self.pos + 1)) => {
+                if !self.may_start_key || !properties.is_empty() {
+                    return None;
+                }
+                self.explicit_block_mapping(start, column)?;
+            }
             _ => {
                 let same_line = self.line_start == line;
                 // Properties on the line of a key are the key's.
@@ -321,10 +381,51 @@ impl<'t> Parser<'t> {
                 let node = self.tree.open(start, NodeData::Mapping);
                 self.name(node, mapping);
                 self.push_scalar(key_start, scalar, key);
+                self.pos = colon + 1;
+                self.may_start_key = false;
                 self.block_mapping(node, column, colon)?;
                 self.depth -= 1;
             }
         }
+        Some(())
+    }
+
+    /// Reads a block mapping whose first key uses the explicit `?` indicator. Only a single-line
+    /// scalar key and a colon on the following line are accepted; more complex keys stay with
+    /// libyaml.
+    // Explicit keys are rare; keep their fallback out of the normal mapping path.
+    #[cold]
+    #[inline(never)]
+    fn explicit_block_mapping(&mut self, start: usize, column: isize) -> Option<()> {
+        let question_line = self.line_start;
+        self.pos += 1;
+        self.skip_to_token(false)?;
+        if self.line_start != question_line {
+            return None;
+        }
+        let key_start = self.pos;
+        let scalar = self.scalar(column + 1, false)?;
+        if self.line_start != question_line || scalar.spans_lines {
+            return None;
+        }
+        self.skip_to_token(false)?;
+        let colon = self.pos;
+        if self.column() != column
+            || self.byte(colon) != Some(b':')
+            || !is_blank_or_end(self.byte(colon + 1))
+        {
+            return None;
+        }
+        if self.depth == MAX_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let node = self.tree.open(start, NodeData::Mapping);
+        self.push_scalar(key_start, scalar, Properties::default());
+        self.pos = colon + 1;
+        self.may_start_key = true;
+        self.block_mapping(node, column, colon)?;
+        self.depth -= 1;
         Some(())
     }
 
@@ -339,10 +440,9 @@ impl<'t> Parser<'t> {
     }
 
     /// Reads the rest of the block mapping `node` at `column`, from its first key's `colon`.
+    #[inline]
     fn block_mapping(&mut self, node: u32, column: isize, mut colon: usize) -> Option<()> {
         loop {
-            self.pos = colon + 1;
-            self.may_start_key = false;
             self.skip_to_token(false)?;
             self.block_node(column, true, colon + 1)?;
             self.skip_to_token(false)?;
@@ -365,6 +465,8 @@ impl<'t> Parser<'t> {
                 return None;
             }
             self.push_scalar(start, scalar, properties);
+            self.pos = colon + 1;
+            self.may_start_key = false;
         }
         self.tree.close(node, self.pos);
         Some(())

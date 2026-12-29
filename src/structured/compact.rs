@@ -6,7 +6,7 @@ use std::io::BufRead;
 use libyaml_safer::{EventData as YamlEvent, Parser as YamlParser, ScalarStyle as YamlScalarStyle};
 use toml_spanner::{Item as TomlItem, Value as TomlValue};
 
-use super::value::{PlainYamlScalarKind, classify_yaml_plain_scalar};
+use super::value::{MAX_NESTING, PlainYamlScalarKind, classify_yaml_plain_scalar};
 use super::with_stack_room;
 use crate::StructuredMode;
 use crate::json_scanner::{PathSegment, parse_path_pattern};
@@ -121,7 +121,7 @@ fn flow_yaml(text: &str, column: usize) -> Option<String> {
             YamlEvent::StreamStart { .. } | YamlEvent::DocumentStart { .. } => {}
             event => {
                 let mut flow = String::with_capacity(text.len());
-                write_yaml(&mut flow, &mut parser, event)?;
+                write_yaml(&mut flow, &mut parser, event, 0)?;
                 return Some(flow);
             }
         }
@@ -133,7 +133,19 @@ fn write_yaml<R: BufRead>(
     out: &mut String,
     parser: &mut YamlParser<R>,
     event: YamlEvent,
+    depth: usize,
 ) -> Option<()> {
+    if depth >= MAX_NESTING
+        && matches!(
+            &event,
+            YamlEvent::SequenceStart { .. }
+                | YamlEvent::MappingStart { .. }
+                | YamlEvent::Scalar { .. }
+                | YamlEvent::Alias { .. }
+        )
+    {
+        return None;
+    }
     match event {
         YamlEvent::Alias { anchor } => {
             out.push('*');
@@ -159,7 +171,7 @@ fn write_yaml<R: BufRead>(
                     YamlEvent::SequenceEnd => break,
                     event => {
                         let mut item = String::new();
-                        write_yaml(&mut item, parser, event)?;
+                        write_yaml(&mut item, parser, event, depth + 1)?;
                         items.push(item);
                     }
                 }
@@ -175,12 +187,17 @@ fn write_yaml<R: BufRead>(
                 let mut entry = String::new();
                 match parser.parse().ok()?.data {
                     YamlEvent::MappingEnd => break,
-                    YamlEvent::Scalar { value, .. } => write_plain(&mut entry, &value),
-                    event => write_yaml(&mut entry, parser, event)?,
+                    YamlEvent::Scalar { value, .. } => {
+                        if depth + 1 >= MAX_NESTING {
+                            return None;
+                        }
+                        write_plain(&mut entry, &value);
+                    }
+                    event => write_yaml(&mut entry, parser, event, depth + 1)?,
                 }
                 entry.push_str(": ");
                 let value = parser.parse().ok()?.data;
-                write_yaml(&mut entry, parser, value)?;
+                write_yaml(&mut entry, parser, value, depth + 1)?;
                 entries.push(entry);
             }
             write_list(out, ('{', '}'), entries.iter(), |out, entry| {
