@@ -177,6 +177,14 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    /// Starts at a value outside a string and consumes its first mark.
+    pub(crate) fn seek_value(&mut self, at: usize) -> bool {
+        self.marks = Marks::new(self.marks.bytes);
+        self.marks.next_block = at;
+        self.decoded.clear();
+        self.marks.next() == at
+    }
+
     #[inline]
     fn byte(&self, at: usize) -> Option<u8> {
         self.marks.bytes.get(at).copied()
@@ -258,7 +266,10 @@ impl<'a> Scanner<'a> {
                 let after = self.marks.next();
                 match self.byte(after) {
                     Some(b',') => at = self.marks.next(),
-                    Some(b']') => break,
+                    Some(b']') => {
+                        at = after;
+                        break;
+                    }
                     _ => return Err(ScanError::Syntax),
                 }
             }
@@ -296,7 +307,10 @@ impl<'a> Scanner<'a> {
                 let after = self.marks.next();
                 match self.byte(after) {
                     Some(b',') => at = self.marks.next(),
-                    Some(b'}') => break,
+                    Some(b'}') => {
+                        at = after;
+                        break;
+                    }
                     _ => return Err(ScanError::Syntax),
                 }
             }

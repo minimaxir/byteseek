@@ -2348,6 +2348,16 @@ impl FileSearcher<'_> {
     /// Searches a structured document; each match prints as `path:JQ_PATH:text`. Lines of JSON
     /// that don't parse keep none of the others from printing.
     fn search_structured(&self, path: &[u8], text: &str, out: &mut Vec<u8>) -> Result<bool> {
+        if matches!(self.mode, Mode::Count | Mode::CountMatches)
+            && self.tally.is_none()
+            && self.detail.is_none()
+            && self.pretty.is_none()
+            && self.each.is_empty()
+            && self.report.is_none()
+            && let Ok(count) = self.searcher_for(path, text)?.try_count(text)
+        {
+            return Ok(self.write_count(path, self.capped(count), out));
+        }
         let (mut found, error) = self.find_structured(path, text)?;
         if let Some(max_count) = self.selection.max_count {
             found.truncate(max_count);

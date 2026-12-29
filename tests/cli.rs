@@ -482,6 +482,64 @@ fn structured_mistakes_are_explained() {
 }
 
 #[test]
+fn structured_counts_keep_fallbacks_and_format_semantics() {
+    let root = tempfile::tempdir().expect("temporary directory should be created");
+    for (relative, contents) in [
+        ("event.json", r#"{"id":1,"nested":{"id":2}}"#),
+        ("events.jsonl", "{\"id\":1}\nnot json\n{\"id\":2}\n"),
+        ("alias.yml", "base: &base\n  id: 1\ncopy: *base\n"),
+        ("items.toml", "[[items]]\nid = 1\n[[items]]\nid = 2\n"),
+    ] {
+        fs::write(root.path().join(relative), contents).expect("fixture file should be written");
+    }
+
+    let json = byteseek(
+        root.path(),
+        &["--parse", "json", "--count", "$..id", "event.json"],
+    );
+    assert_eq!(json.status.code(), Some(0));
+    assert_eq!(stdout(&json), "2\n");
+    assert!(json.stderr.is_empty());
+
+    let broken = byteseek(
+        root.path(),
+        &["--parse", "json", "--count", "$..id", "events.jsonl"],
+    );
+    assert_eq!(broken.status.code(), Some(2));
+    assert_eq!(stdout(&broken), "2\n");
+    assert!(String::from_utf8_lossy(&broken.stderr).contains("line 2 is not valid JSON"));
+
+    let capped = byteseek(
+        root.path(),
+        &[
+            "--parse",
+            "json",
+            "--count",
+            "--max-count",
+            "1",
+            "$..id",
+            "event.json",
+        ],
+    );
+    assert_eq!(capped.status.code(), Some(0));
+    assert_eq!(stdout(&capped), "1\n");
+
+    let alias = byteseek(
+        root.path(),
+        &["--parse", "yaml", "--count", "$.copy.id", "alias.yml"],
+    );
+    assert_eq!(alias.status.code(), Some(0));
+    assert_eq!(stdout(&alias), "1\n");
+
+    let toml = byteseek(
+        root.path(),
+        &["--parse", "toml", "--count", "$.items[*].id", "items.toml"],
+    );
+    assert_eq!(toml.status.code(), Some(0));
+    assert_eq!(stdout(&toml), "2\n");
+}
+
+#[test]
 fn reports_follow_the_filters_of_the_search() {
     let root = fixture();
 

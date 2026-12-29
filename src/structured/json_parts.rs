@@ -1,8 +1,9 @@
 //! Searches a large JSON document in parts, each read into a small tree of its own.
 
-use super::StructuredEngine;
 use super::collector::MatchCollector;
+use super::json_marks::select::{Selector, Spans, Walk, make_walk, prepare};
 use super::json_parser::JsonReader;
+use super::{StructuredEngine, span_matches, with_stack_room};
 use crate::json_scanner::{JSON_PARALLEL_SCAN_LEN, PathSegment, SplitScan, split_array};
 use crate::{SearchConfig, SearchError, StructuredMatch, profiles};
 
@@ -12,12 +13,14 @@ struct PartsSearch<'a, 't> {
     haystack: &'t str,
     config: SearchConfig,
     limit: usize,
+    selector: Option<Selector>,
 }
 
 /// A run of parts and what was found in them.
 struct Run<'a, 't> {
     reader: JsonReader<'t>,
     collector: MatchCollector<'a, 't>,
+    walk: Option<Walk<'t>>,
     /// How the search went, or `None` if a part is not valid JSON.
     outcome: Option<Result<(), SearchError>>,
 }
@@ -30,11 +33,34 @@ impl<'a, 't> SplitScan for PartsSearch<'a, 't> {
         Run {
             reader: JsonReader::new(self.haystack),
             collector: MatchCollector::new(self.engine, document, self.config, self.limit),
+            walk: self.selector.as_ref().map(|_| {
+                let selector =
+                    Selector::new(self.engine.select_paths().expect("prepared")).expect("prepared");
+                make_walk(selector, self.haystack)
+            }),
             outcome: Some(Ok(())),
         }
     }
 
     fn scan(&self, run: &mut Run<'a, 't>, pos: usize, depth: usize, path: &mut Vec<u8>) -> usize {
+        if let Some(selector) = &self.selector {
+            let result = (|| {
+                let _ = run.outcome.as_ref()?;
+                let walk = run.walk.as_mut().expect("span runs have walks");
+                let (state, accepted) = selector.path_state(path)?;
+                if !walk.scanner.seek_value(pos) {
+                    return None;
+                }
+                let end = with_stack_room(|| walk.value(&mut Spans, pos, depth, state, accepted))?;
+                walk.matches.truncate(self.limit);
+                (!walk.scanner.marks.invalid).then_some(end)
+            })();
+            let Some(end) = result else {
+                run.outcome = None;
+                return self.haystack.len();
+            };
+            return end;
+        }
         run.reader.clear();
         let Some(end) = run.reader.read_value(pos, depth) else {
             run.outcome = None;
@@ -49,6 +75,23 @@ impl<'a, 't> SplitScan for PartsSearch<'a, 't> {
 }
 
 impl StructuredEngine {
+    /// Searches a large JSON document for spans, splitting arrays without reading their trees.
+    pub(super) fn search_json_parts_spans<'t>(
+        &self,
+        input: &'t str,
+        config: SearchConfig,
+        limit: usize,
+    ) -> Option<Result<Vec<StructuredMatch<'t>>, SearchError>> {
+        let (selector, document, offset) = prepare(self, input, config, limit)?;
+        self.search_json_parts(document, config, limit, Some(selector))
+            .map(|result| {
+                result.map(|mut found| {
+                    super::shift_matches(&mut found, offset);
+                    found
+                })
+            })
+    }
+
     /// Searches the large JSON document `haystack` in parts, those of an array in parallel.
     ///
     /// # Returns
@@ -60,6 +103,7 @@ impl StructuredEngine {
         haystack: &'t str,
         config: SearchConfig,
         limit: usize,
+        selector: Option<Selector>,
     ) -> Option<Result<Vec<StructuredMatch<'t>>, SearchError>> {
         let predicates = &self.compiled_predicates;
         // Arrays that are split are not there for predicates to index.
@@ -74,6 +118,7 @@ impl StructuredEngine {
             haystack,
             config,
             limit: self.most(limit),
+            selector,
         };
         let clauses = predicates.iter().flat_map(|each| &each.clauses);
         let compared: Vec<&str> = clauses
@@ -94,14 +139,37 @@ impl StructuredEngine {
                 let end = split_array(haystack.as_bytes(), &search, pos, depth, path, &mut runs);
                 // The items are in runs of their own, without the array.
                 if runs.len() > before + 1 {
-                    runs[before]
-                        .collector
-                        .visit_container_part((pos, end), path);
+                    if let Some(selector) = &search.selector {
+                        if let Some((_, accepted)) = selector.path_state(path) {
+                            let walk = runs[before].walk.as_mut().expect("span runs have walks");
+                            let first = walk.matches.len();
+                            walk.record(pos, accepted, &mut Vec::new());
+                            for matched in &mut walk.matches[first..] {
+                                matched.end = end;
+                            }
+                            walk.matches.truncate(limit);
+                        } else {
+                            runs[before].outcome = None;
+                        }
+                    } else {
+                        runs[before]
+                            .collector
+                            .visit_container_part((pos, end), path);
+                    }
                 }
                 end
             },
-            |key| compared.contains(&key),
+            |key| search.selector.is_none() && compared.contains(&key),
         )?;
+        if search.selector.is_some() {
+            let mut matches = Vec::new();
+            for run in runs {
+                let _ = run.outcome.as_ref()?;
+                matches.extend(run.walk.expect("span runs have walks").matches);
+            }
+            matches.truncate(limit);
+            return Some(Ok(span_matches(haystack, matches)));
+        }
         let mut outcome = root.collector.visit_root_object(root.reader.tree());
         for run in runs {
             outcome = outcome.and(run.outcome?);
@@ -144,7 +212,7 @@ mod tests {
         let patterns = ["$[7].id == 7", "$.items"].map(|pattern| pattern.into());
         let engine = StructuredEngine::new(&patterns, config).expect("the patterns parse");
 
-        let in_parts = engine.search_json_parts(&document, config, usize::MAX);
+        let in_parts = engine.search_json_parts(&document, config, usize::MAX, None);
         let found = engine.search(&document, config, usize::MAX);
 
         assert!(in_parts.is_none());
@@ -176,15 +244,40 @@ mod tests {
             collector.visit_document(&tree, None)?;
             Ok(collector.finish(limit))
         });
-        let in_parts = engine.search_json_parts(document, config, limit);
+        let in_parts = engine.search_json_parts(document, config, limit, None);
         let in_parts = in_parts.unwrap_or_else(|| read_json(document).map(|_| Vec::new()));
 
-        let find = searcher
-            .try_find(document)
-            .map_err(|error| error.to_string());
-        let count = searcher
-            .try_count(document)
-            .map_err(|error| error.to_string());
+        static PARTS_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+        let parts_pool = PARTS_POOL.get_or_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(8)
+                .build()
+                .expect("the parts pool builds")
+        });
+        let (find, count, span_parts) = parts_pool.install(|| {
+            let find = searcher
+                .try_find(document)
+                .map_err(|error| error.to_string());
+            let count = searcher
+                .try_count(document)
+                .map_err(|error| error.to_string());
+            let span_parts =
+                engine
+                    .search_json_parts_spans(document, config, limit)
+                    .map(|result| {
+                        result
+                            .map(|found| {
+                                found
+                                    .into_iter()
+                                    .map(|matched| {
+                                        (matched.start, matched.end, matched.pattern_index)
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .map_err(|error| error.to_string())
+                    });
+            (find, count, span_parts)
+        });
         static WHOLE_DOCUMENT_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
         let pool = WHOLE_DOCUMENT_POOL.get_or_init(|| {
             rayon::ThreadPoolBuilder::new()
@@ -198,6 +291,18 @@ mod tests {
         let whole_count = pool
             .install(|| searcher.try_count(document))
             .map_err(|error| error.to_string());
+        let whole_spans = whole_find
+            .as_ref()
+            .map(|found| {
+                found
+                    .iter()
+                    .map(|matched| (matched.start, matched.end, matched.pattern_index))
+                    .collect::<Vec<_>>()
+            })
+            .map_err(Clone::clone);
+        if let Some(span_parts) = span_parts {
+            assert_eq!(span_parts, whole_spans, "span parts: {patterns:?} {limit}");
+        }
         assert_eq!(find, whole_find, "find: {patterns:?} {limit}");
         assert_eq!(count, whole_count, "count: {patterns:?} {limit}");
 
@@ -233,11 +338,24 @@ mod tests {
             format!("{{\"id\": 9, \"items\": [{mixed}], \"kind\": \"list\", \"more\": [{mixed}]}}"),
             format!("{{\"items\": {{\"items\": [{plain}]}}}}"),
             format!("[[{plain}], [{plain}]]"),
+            format!("{{\"items\": [{plain}], \"a\": 1, \"a\": 2}}"),
+            format!(
+                "{{\"items\": [{}]}}",
+                items(4000, |id| (id == 2500).then_some("{\"id\": 1, \"id\": 2}"))
+            ),
+            format!(
+                "[{}]",
+                items(4000, |id| match id {
+                    1 => Some(r#""bracket ] , [ \"quoted\" \\ slash \u005d""#),
+                    3999 => Some(r#""last ] , [ \"quoted\" \\ slash \u005d""#),
+                    _ => None,
+                })
+            ),
         ];
         let mut count = 0;
         for document in &documents {
             for patterns in PATTERNS {
-                for limit in [usize::MAX, 3, 1] {
+                for limit in [usize::MAX, 2, 50, 1] {
                     let [in_parts, whole] = search_both(document, patterns, limit);
 
                     assert!(
@@ -262,9 +380,13 @@ mod tests {
             "{\"id\" 1}",
             "nul",
         ];
-        let mut documents: Vec<String> = broken
+        let mut documents: Vec<String> = [0, 2000, 3999]
             .into_iter()
-            .map(|broken| format!("[{}]", items(4000, |id| (id == 2500).then_some(broken))))
+            .enumerate()
+            .map(|(index, position)| {
+                let broken = broken[index];
+                format!("[{}]", items(4000, |id| (id == position).then_some(broken)))
+            })
             .collect();
         let plain = items(4000, |_| None);
         documents.extend([
@@ -276,10 +398,26 @@ mod tests {
             format!("{{\"a\": [{plain}] \"b\": 1}}"),
         ]);
         for document in &documents {
-            let [in_parts, whole] = search_both(document, &["$..name"], usize::MAX);
-
-            assert!(whole.is_err(), "{}", &document[document.len() - 60..]);
-            assert_eq!(in_parts, whole);
+            for limit in [2, 50] {
+                let [in_parts, whole] = search_both(document, &["$..name"], limit);
+                assert!(whole.is_err(), "{}", &document[document.len() - 60..]);
+                assert_eq!(in_parts, whole);
+            }
+        }
+        for depth in 126..=129 {
+            let mut nested = "{\"name\": \"deep\"}".to_owned();
+            for _ in 0..depth {
+                nested = format!("[{nested}]");
+            }
+            let nested: &'static str = nested.leak();
+            let document = format!(
+                "{{\"items\": [{}]}}",
+                items(4000, |id| (id == 2500).then_some(nested))
+            );
+            for limit in [2, 50] {
+                let [in_parts, whole] = search_both(&document, &["$..name"], limit);
+                assert_eq!(in_parts, whole, "depth {depth} limit {limit}");
+            }
         }
     }
 }

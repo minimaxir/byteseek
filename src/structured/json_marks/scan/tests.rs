@@ -518,3 +518,27 @@ fn random_texts_match_serde_json() {
     assert!(!negative_zero_differences.is_empty());
     assert!(differences.is_empty(), "{differences:?}");
 }
+
+#[test]
+fn a_value_ends_after_its_last_byte() {
+    for text in [
+        "[]",
+        "{}",
+        "[1, [2, 3 ] ]",
+        r#"{"a": [1], "b": {"c": "]"} }"#,
+        r#""text""#,
+        "-1.5e3",
+        "null",
+    ] {
+        let document = format!("{}[{text} , 0]", " ".repeat(61));
+        let start = 62;
+        let mut scanner = Scanner::new(&document);
+        let mut visitor = TestVisitor::default();
+
+        assert!(scanner.seek_value(start), "{text}");
+        let end = scanner.value(&mut visitor, start, 0);
+
+        assert_eq!(end.ok(), Some(start + text.len()), "{text}");
+        assert!(visitor.finish().is_ok(), "{text}");
+    }
+}

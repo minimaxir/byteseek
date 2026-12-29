@@ -275,13 +275,28 @@ const STACK_SEGMENT: usize = 4 << 20;
 
 /// JSON documents below this size are searched for spans by one thread, since splitting them
 /// gains little and most can't be split.
-const SPAN_WALK_MAX_LEN: usize = 4 << 20;
+pub(crate) const SPAN_WALK_MAX_LEN: usize = 1 << 20;
 
 /// Runs `work` with at least [`STACK_RED_ZONE`] bytes of stack, moving it onto a new heap
 /// segment when the current thread's stack runs low, so deeply nested documents can't
 /// overflow small thread stacks.
 pub(crate) fn with_stack_room<R>(work: impl FnOnce() -> R) -> R {
     stacker::maybe_grow(STACK_RED_ZONE, STACK_SEGMENT, work)
+}
+
+fn span_matches<'a>(haystack: &'a str, matches: Vec<crate::Match>) -> Vec<StructuredMatch<'a>> {
+    matches
+        .into_iter()
+        .map(|matched| {
+            self::fast::make_structured_match(
+                &haystack[matched.start..matched.end],
+                (matched.start, matched.end),
+                matched.pattern_index,
+                String::new(),
+                StructuredMatchKind::Path,
+            )
+        })
+        .collect()
 }
 
 impl StructuredEngine {
@@ -634,21 +649,14 @@ impl StructuredEngine {
             && let Some(matches) =
                 self::json_marks::select::span_search_json(self, haystack, config, limit)
         {
-            return Ok(matches
-                .into_iter()
-                .map(|matched| StructuredMatch {
-                    start: matched.start,
-                    end: matched.end,
-                    pattern_index: matched.pattern_index,
-                    path: String::new(),
-                    node_text: &haystack[matched.start..matched.end],
-                    match_kind: StructuredMatchKind::Path,
-                })
-                .collect());
+            return Ok(span_matches(haystack, matches));
+        }
+        if spans_only && let Some(result) = self.search_json_parts_spans(haystack, config, limit) {
+            return result;
         }
         if mode == StructuredMode::Json
             && (P::KEEPS_PATH || spans_only)
-            && let Some(result) = self.search_json_parts(haystack, config, limit)
+            && let Some(result) = self.search_json_parts(haystack, config, limit, None)
         {
             return result;
         }

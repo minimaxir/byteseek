@@ -14,6 +14,8 @@ use pyo3::types::{
 };
 use smallvec::SmallVec;
 
+use crate::profiles::has_parallel_workers;
+use crate::structured::SPAN_WALK_MAX_LEN;
 use crate::structured::python_value::{
     ContextState, DocumentSource, MatchValue, NodeContext, Selection, document_value, json_values,
     node_value, selection_values, toml_objects, toml_values, yaml_objects, yaml_values,
@@ -1054,7 +1056,11 @@ impl PySearcher {
             let full = search(py, || self.inner.find_structured(source))?;
             return PyList::new(py, yaml_values_from_full(py, &text, full)?);
         }
-        if let Some(engine) = self.inner.structured_engine() {
+        // One pass builds values as it finds them. In a large document, finding their spans on
+        // several threads first is faster.
+        if (source.len() < 4 * SPAN_WALK_MAX_LEN || !has_parallel_workers())
+            && let Some(engine) = self.inner.structured_engine()
+        {
             let config = self.inner.config();
             let limit = effective_limit(config.max_matches(), None);
             if let Some(selection) = engine.select_json(py, source, config, limit) {

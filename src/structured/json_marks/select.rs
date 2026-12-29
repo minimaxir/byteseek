@@ -112,6 +112,19 @@ impl Selector {
         self.close(state)
     }
 
+    pub(crate) fn path_state(&self, path: &[u8]) -> Option<(u64, u64)> {
+        let query = parse_path_pattern(std::str::from_utf8(path).ok()?, 0).ok()?;
+        Some(
+            query.segments.into_iter().fold(
+                (self.initial(), 0),
+                |(state, _), segment| match segment {
+                    PathSegment::Key(key) => self.child(state, Relation::Key(&key)),
+                    PathSegment::Index(index) => self.child(state, Relation::Index(index)),
+                },
+            ),
+        )
+    }
+
     fn close(&self, mut state: u64) -> u64 {
         let mut pending = state;
         while pending != 0 {
@@ -200,7 +213,7 @@ fn key_hash(text: &str) -> u64 {
 pub(crate) struct Walk<'a> {
     pub(crate) scanner: Scanner<'a>,
     pub(crate) selector: Selector,
-    matches: Vec<Match>,
+    pub(crate) matches: Vec<Match>,
     keys: Vec<u64>,
 }
 
@@ -300,7 +313,7 @@ impl<'a> Walk<'a> {
         Some((value_at, key))
     }
 
-    fn record(&mut self, start: usize, mut accepted: u64, open: &mut Vec<usize>) {
+    pub(crate) fn record(&mut self, start: usize, mut accepted: u64, open: &mut Vec<usize>) {
         while accepted != 0 {
             let bit = accepted.trailing_zeros() as usize;
             open.push(self.matches.len());
@@ -457,7 +470,7 @@ impl<'a> Walk<'a> {
     }
 }
 
-struct Spans;
+pub(crate) struct Spans;
 
 impl<'a> Sink<'a> for Spans {
     fn value(

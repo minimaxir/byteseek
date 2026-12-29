@@ -1,9 +1,10 @@
 use pyo3::prelude::*;
 use serde::de::Error as _;
 
-use crate::StructuredMode;
 use crate::python_bindings::structured_parse_error;
+use crate::structured::json_marks::scan::Scanner;
 use crate::structured::with_stack_room;
+use crate::{Match, StructuredMode};
 
 use super::unreadable;
 
@@ -47,6 +48,30 @@ fn read_value<'py>(
 
 pub(super) fn json_value<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyAny>> {
     read_value(py, text, value_error)
+}
+
+/// Reads the values at the spans `matches` of `source`, which is one JSON document or a stream.
+pub(super) fn json_values<'py>(
+    py: Python<'py>,
+    source: &str,
+    matches: Vec<Match>,
+) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    let mut strings = builder::KEYS.try_lock().ok();
+    let mut builder = builder::Builder::new(py, strings.as_deref_mut(), false);
+    let mut scanner = Scanner::new(source);
+    matches
+        .into_iter()
+        .map(|Match { start, end, .. }| {
+            let is_read = scanner.seek_value(start)
+                && scanner.value(&mut builder, start, 0).ok() == Some(end)
+                && !scanner.marks.invalid;
+            match builder.finish_value() {
+                Ok(value) if is_read => Ok(value),
+                // Alone, the value is read the same way, or its error is worded.
+                _ => json_value(py, &source[start..end]),
+            }
+        })
+        .collect()
 }
 
 pub(super) fn json_document<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyAny>> {

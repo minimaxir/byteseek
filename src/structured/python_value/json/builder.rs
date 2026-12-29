@@ -252,9 +252,9 @@ impl<V, const N: usize> Table<V, N> {
     }
 
     fn slot(first: u64, last: u64, len: usize) -> usize {
-        let pair = ((first as u128) << 64) | last as u128;
-        let product = pair.wrapping_mul(len as u128);
-        ((product >> 64) as usize) & (N - 1)
+        let mixed = (first ^ last.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ len as u64)
+            .wrapping_mul(0xff51_afd7_ed55_8ccd);
+        (mixed >> (u64::BITS - N.trailing_zeros())) as usize
     }
 
     fn get_or_insert_with<F>(&mut self, text: &str, make: F) -> &V
@@ -267,28 +267,32 @@ impl<V, const N: usize> Table<V, N> {
         if self.entries.is_empty() {
             self.entries.resize_with(N, || None);
         }
-        let hit = self.entries[index].as_ref().is_some_and(|entry| {
-            entry.first == first
-                && entry.last == last
-                && entry.len as usize == bytes.len()
-                && (bytes.len() <= MAX_WORD_LEN || entry.text.as_deref() == Some(text))
-        });
-        if hit {
-            return &self.entries[index].as_ref().expect("entry exists").value;
-        }
-        let value = make();
-        let stored_text = (bytes.len() > MAX_WORD_LEN).then(|| Box::<str>::from(text));
-        self.entries[index] = Some(Entry {
-            first,
-            last,
-            len: bytes.len() as u8,
-            value,
-            text: stored_text,
-        });
-        &self.entries[index]
-            .as_ref()
-            .expect("entry was inserted")
-            .value
+        let holds = |entry: &Option<Entry<V>>| {
+            entry.as_ref().is_some_and(|entry| {
+                entry.first == first
+                    && entry.last == last
+                    && entry.len as usize == bytes.len()
+                    && (bytes.len() <= MAX_WORD_LEN || entry.text.as_deref() == Some(text))
+            })
+        };
+        // Each text has two slots, so that two frequent keys can't keep replacing each other.
+        let other = index ^ 1;
+        let found = if holds(&self.entries[index]) {
+            index
+        } else if holds(&self.entries[other]) {
+            other
+        } else {
+            self.entries.swap(index, other);
+            self.entries[index] = Some(Entry {
+                first,
+                last,
+                len: bytes.len() as u8,
+                value: make(),
+                text: (bytes.len() > MAX_WORD_LEN).then(|| Box::<str>::from(text)),
+            });
+            index
+        };
+        &self.entries[found].as_ref().expect("entry exists").value
     }
 }
 
@@ -321,6 +325,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn two_texts_with_the_same_slot_stay_cached() {
+        let slot = |text: &str| {
+            let (first, last) = words(text.as_bytes());
+            Table::<usize, 1024>::slot(first, last, text.len())
+        };
+        let texts: Vec<String> = (0..4000).map(|id| format!("key {id}")).collect();
+        let other = texts[1..]
+            .iter()
+            .find(|text| slot(text) == slot(&texts[0]))
+            .expect("4,000 texts share 1,024 slots");
+        let mut table = Table::<usize, 1024>::new();
+
+        table.get_or_insert_with(&texts[0], || 1);
+        table.get_or_insert_with(other, || 2);
+
+        assert_eq!(*table.get_or_insert_with(&texts[0], || 3), 1);
+        assert_eq!(*table.get_or_insert_with(other, || 4), 2);
     }
 
     #[test]

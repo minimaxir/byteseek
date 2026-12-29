@@ -1560,3 +1560,23 @@ def test_loads_requires_mode_and_supports_keyword_arguments() -> None:
     assert loads(data="{}", mode="json") == {}
     with pytest.raises(TypeError):
         loads("{}")  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("path", ["$.items[*].name", "$.items[*]", "$.items[*].list", "$..deep"])
+def test_structured_values_of_large_documents(path: str) -> None:
+    items = [
+        {
+            "name": f'caf\u00e9 "{index}"\n' if index % 3 else f"plain {index}",
+            "list": [index, -1.5, None, [], {}, "]", "}"],
+            "deep": {"deep": index, "text": "x" * 60},
+        }
+        for index in range(30_000)
+    ]
+    text = json.dumps({"items": items}, ensure_ascii=False)
+    assert len(text) > 4 << 20
+    searcher = Searcher(path, SearchConfig(structured_mode="json"))
+
+    values = searcher.find_structured_values(text)
+
+    assert values == [match.value() for match in searcher.find_structured(text)]
+    assert len(values) == (60_000 if path == "$..deep" else 30_000)

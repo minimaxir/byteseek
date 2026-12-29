@@ -259,10 +259,7 @@ pub(crate) fn json_values<'py>(
     source: &str,
     matches: Vec<Match>,
 ) -> PyResult<Vec<Bound<'py, PyAny>>> {
-    matches
-        .into_iter()
-        .map(|matched| json::json_value(py, &source[matched.start..matched.end]))
-        .collect()
+    json::json_values(py, source, matches)
 }
 
 /// Reads a whole document into the Python value of its root path.
