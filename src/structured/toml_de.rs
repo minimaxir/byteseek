@@ -18,6 +18,10 @@ impl<'item, 'source> ValueNode<'source> for &'item TomlItem<'source> {
         TomlEntry<'item, 'source>,
     >;
 
+    fn is_collection(self) -> bool {
+        matches!(self.value(), TomlValue::Array(_) | TomlValue::Table(_))
+    }
+
     fn shape(self) -> Result<Shape<'source, Self>, ValueDeError> {
         let shape = match self.value() {
             TomlValue::String(text) => Shape::Text(Cow::Borrowed(*text)),
@@ -82,7 +86,7 @@ where
     let items = engine.toml_value_items(document.table().as_item(), text, config, limit)?;
     let mut values = Vec::with_capacity(items.len());
     for item in items {
-        let value = T::deserialize(ValueDeserializer::new(item)).map_err(|error| {
+        let value = T::deserialize(ValueDeserializer::new(item, None)).map_err(|error| {
             let (start, end) = error.span().unwrap_or_else(|| item_span(item));
             SearchError::StructuredParse {
                 mode: StructuredMode::Toml,

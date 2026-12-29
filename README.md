@@ -258,7 +258,7 @@ for mode, data in documents:
     assert searcher.find_structured_values(data, objects=True) == [{"count": 2}]
 ```
 
-Invalid UTF-8 and invalid documents raise `byteseek.SearchError`, a `ValueError` with location information. Invalid patterns or options raise `ValueError`. JSON integers beyond 64 bits become floats, and JSON and YAML timestamps remain strings. YAML aliases are independent copies, and unknown tags are ignored. In YAML, `0755` is `755`, while `0o755` is `493`; `yes`, `no`, `on`, and `off` are booleans, and keys are always text. TOML dates and times become `datetime`, `date`, or `time` objects, truncated to microseconds.
+Invalid UTF-8 and invalid documents raise `byteseek.SearchError`, a `ValueError` with location information. Invalid patterns or options raise `ValueError`. JSON integers beyond 64 bits become floats, and JSON and YAML timestamps remain strings. YAML aliases are independent copies, unknown tags are ignored, `!!binary` becomes `bytes`, merges are applied, and integers retain arbitrary precision. In YAML, `0755` is `755`, while `0o755` is `493`; `yes`, `no`, `on`, and `off` are booleans, and keys are always text. TOML dates and times become `datetime`, `date`, or `time` objects, truncated to microseconds.
 
 View the [Jupyter Notebook](notebooks/byteseek_demo.ipynb) for more examples.
 
@@ -287,7 +287,7 @@ let report = searcher.report_path("logs")?;
 println!("{}", report.render_top_files_table(10));
 ```
 
-`find_structured_values` reads the JSON values that a pattern matches into any type that implements serde's `Deserialize`:
+`find_structured_values` reads the JSON, YAML, or TOML values that a pattern matches into any type that implements serde's `Deserialize`:
 
 ```rust
 use byteseek::{SearchConfig, Searcher, StructuredMode};
@@ -302,7 +302,7 @@ let names: Vec<String> = searcher.find_structured_values(r#"{"users": [{"name": 
 
 It searches documents of about 1 MiB and more on several threads. For smaller ones, deserializing the whole document with `serde_json` into a type that names only the needed fields is often faster.
 
-Invalid JSON is an error wherever it is in the document, and so are objects that repeat a key. `find` and `count` don't check the parts of a document that a path without wildcards skips.
+Invalid JSON, YAML, and TOML is an error wherever it is in the document, and so are repeated mapping keys. In YAML, a `String` also accepts unquoted numbers and booleans as they are written, so `version: 3.10` gives `"3.10"`. YAML aliases are copied within the document's expansion limit; integers outside `i128`/`u128` are errors. `find` and `count` don't check the parts of a document that a path without wildcards skips.
 
 ## Performance
 

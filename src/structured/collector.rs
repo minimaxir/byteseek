@@ -18,6 +18,15 @@ use crate::{
     SearchConfig, SearchError, StructuredMatch, StructuredMatchKind, StructuredPredicateHandling,
 };
 
+macro_rules! current_node {
+    ($collector:ident, $node:ident) => {
+        None
+    };
+    ($collector:ident, $node:ident, $id:expr) => {
+        Some($id)
+    };
+}
+
 // Generates the same traversal for each parser's AST without type erasure.
 macro_rules! visit_ast {
     ($method:ident($collector:ident, $node:ident: $node_type:ty) {
@@ -26,12 +35,13 @@ macro_rules! visit_ast {
         sequence: $sequence:pat => $children:expr,
         mapping: $mapping:pat => $entries:expr,
         key: $key:ident => $key_segment:expr,
-        leaf: $leaf:pat $(,)?
+        leaf: $leaf:pat $(, node_id: $node_id:expr)?
     }) => {
         pub(super) fn $method(&mut $collector, $node: $node_type) -> Result<(), SearchError> {
             if $collector.is_full() {
                 return Ok(());
             }
+            $collector.current_node = current_node!($collector, $node $(, $node_id)?);
             $collector.charge(NODE_WORK + $collector.path.len())?;
             let (start, end) = $span;
             if $collector.record_nodes {
@@ -90,8 +100,11 @@ pub(super) struct MatchCollector<'engine, 'haystack> {
     haystack: &'haystack str,
     config: SearchConfig,
     record_nodes: bool,
+    record_node_ids: bool,
+    current_node: Option<u32>,
     keep_paths: bool,
     matches: Vec<StructuredMatch<'haystack>>,
+    node_ids: Vec<Option<u32>>,
     path: Vec<u8>,
     /// Length of the path of the document being read: `$`, or `$[i]` in a stream.
     document_path_len: usize,
@@ -191,6 +204,18 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
         Self::new_inner(engine, (haystack, span), config, limit, false)
     }
 
+    pub(super) fn new_values(
+        engine: &'engine StructuredEngine,
+        (haystack, span): (&'haystack str, Range<usize>),
+        config: SearchConfig,
+        limit: usize,
+    ) -> Self {
+        let mut collector = Self::new_inner(engine, (haystack, span), config, limit, true);
+        collector.record_node_ids = true;
+        collector.node_ids.reserve(limit.min(64));
+        collector
+    }
+
     fn new_inner(
         engine: &'engine StructuredEngine,
         (haystack, span): (&'haystack str, Range<usize>),
@@ -215,8 +240,11 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
                 || !engine.parsed_path_queries.is_empty()
                 || !engine.parsed_path_value_queries.is_empty()
                 || !engine.loose_paths.is_empty(),
+            record_node_ids: false,
+            current_node: None,
             keep_paths,
             matches: Vec::with_capacity(limit.min(64)),
+            node_ids: Vec::new(),
             path,
             document_path_len: 1,
             node_text: Vec::with_capacity(128),
@@ -247,22 +275,47 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
         })
     }
 
-    /// The first `limit` matches in document order.
-    pub(super) fn finish(mut self, limit: usize) -> Vec<StructuredMatch<'haystack>> {
+    fn finish_inner(&mut self, limit: usize) {
         if !self.engine.compiled_predicates.is_empty() {
-            self.matches
-                .sort_by_key(|matched| (matched.start, matched.pattern_index));
-            if self.engine.has_alternatives {
-                self.matches.dedup();
+            if self.record_node_ids {
+                let mut paired: Vec<_> = std::mem::take(&mut self.matches)
+                    .into_iter()
+                    .zip(std::mem::take(&mut self.node_ids))
+                    .collect();
+                paired.sort_by_key(|(matched, _)| (matched.start, matched.pattern_index));
+                if self.engine.has_alternatives {
+                    paired.dedup_by(|(left, _), (right, _)| left == right);
+                }
+                (self.matches, self.node_ids) = paired.into_iter().unzip();
+            } else {
+                self.matches
+                    .sort_by_key(|matched| (matched.start, matched.pattern_index));
+                if self.engine.has_alternatives {
+                    self.matches.dedup();
+                }
             }
         }
         self.matches.truncate(limit);
+        self.node_ids.truncate(limit);
+    }
+
+    pub(super) fn finish(mut self, limit: usize) -> Vec<StructuredMatch<'haystack>> {
+        self.finish_inner(limit);
         self.matches
+    }
+
+    pub(super) fn finish_with_nodes(
+        mut self,
+        limit: usize,
+    ) -> (Vec<StructuredMatch<'haystack>>, Vec<Option<u32>>) {
+        self.finish_inner(limit);
+        (self.matches, self.node_ids)
     }
 
     /// Adds what `other` found in a later part of the document.
     pub(super) fn append(&mut self, mut other: Self) {
         self.matches.append(&mut other.matches);
+        self.node_ids.append(&mut other.node_ids);
         self.work = self.work.saturating_add(other.work);
     }
 
@@ -407,6 +460,9 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
                 path.clone(),
                 match_kind,
             ));
+            if self.record_node_ids {
+                self.node_ids.push(self.current_node);
+            }
         }
 
         self.matches.push(make_structured_match(
@@ -416,6 +472,9 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
             path,
             match_kind,
         ));
+        if self.record_node_ids {
+            self.node_ids.push(self.current_node);
+        }
     }
 
     fn with_array_index<T>(&mut self, index: usize, visit: impl FnOnce(&mut Self) -> T) -> T {
@@ -475,7 +534,7 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
                 continue;
             }
             match evaluate_compiled_predicate(node, self.haystack, predicate) {
-                Ok(Some((start, end))) => {
+                Ok(Some((start, end, node_id))) => {
                     let path = if self.keep_paths {
                         self.predicate_path_string(&predicate.clauses[0].segments)
                     } else {
@@ -488,6 +547,9 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
                         path,
                         StructuredMatchKind::Predicate,
                     ));
+                    if self.record_node_ids {
+                        self.node_ids.push(node_id);
+                    }
                 }
                 Ok(None) => {}
                 Err((segments, error)) => {
@@ -564,6 +626,7 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
         mapping: NodeData::Mapping => mapping_entries(node, self.haystack, self.skips_aliases),
         key: key => key,
         leaf: NodeData::Written(_) | NodeData::Read(..) | NodeData::Alias(_),
+        node_id: node.index()
     });
 
     // toml-spanner keeps entries in source order, so they need no sorting. A table's text
@@ -576,7 +639,7 @@ impl<'engine, 'haystack> MatchCollector<'engine, 'haystack> {
         mapping: TomlValue::Table(entries) => entries,
         key: key => key.name,
         leaf: TomlValue::String(_) | TomlValue::Integer(_) | TomlValue::Float(_)
-            | TomlValue::Boolean(_) | TomlValue::DateTime(_),
+            | TomlValue::Boolean(_) | TomlValue::DateTime(_)
     });
 }
 

@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::num::NonZeroU32;
+use std::sync::OnceLock;
 
 use libyaml_safer::{
     Document as YamlDocument, Node as YamlNode, NodeData as YamlNodeData, ScalarStyle,
@@ -23,6 +24,8 @@ pub(crate) struct Tree<'t> {
     tags: Vec<(u32, String)>,
     has_aliases: bool,
     repeats_anchors: bool,
+    /// What [`Self::has_special_keys`] says, once it was asked.
+    special_keys: OnceLock<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -56,6 +59,28 @@ pub(crate) struct NodeRef<'a, 't> {
     index: u32,
 }
 
+pub(crate) struct NodeIter<'a, 't> {
+    tree: &'a Tree<'t>,
+    index: u32,
+    end: u32,
+}
+
+impl<'a, 't> Iterator for NodeIter<'a, 't> {
+    type Item = NodeRef<'a, 't>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.index >= self.end {
+            return None;
+        }
+        let child = NodeRef {
+            tree: self.tree,
+            index: self.index,
+        };
+        self.index = child.node().next;
+        Some(child)
+    }
+}
+
 /// Most values that aliases may add to a document read without libyaml, whose checks are exact
 /// but slow.
 const MOST_ALIASED_VALUES: usize = 1 << 15;
@@ -72,6 +97,7 @@ impl<'t> Tree<'t> {
             tags: Vec::new(),
             has_aliases: false,
             repeats_anchors: false,
+            special_keys: OnceLock::new(),
         }
     }
 
@@ -79,6 +105,7 @@ impl<'t> Tree<'t> {
     pub(super) fn clear(&mut self) {
         self.nodes.clear();
         self.values.clear();
+        self.special_keys.take();
     }
 
     /// Removes the nodes from `node` on.
@@ -151,6 +178,10 @@ impl<'t> Tree<'t> {
         self.tags.push((node, tag));
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
     /// The document's root, unless it has no nodes.
     pub(crate) fn root(&self) -> Option<NodeRef<'_, 't>> {
         (!self.nodes.is_empty()).then_some(NodeRef {
@@ -166,27 +197,34 @@ impl<'t> Tree<'t> {
             .filter(|node| !matches!(node.data(), NodeData::Alias(_)))
     }
 
-    #[cfg(any(feature = "cli", feature = "python"))]
     pub(crate) fn get(&self, index: u32) -> NodeRef<'_, 't> {
         NodeRef { tree: self, index }
     }
 
     /// Whether some mapping has a key that is a collection, an alias, or YAML's merge key.
-    pub(super) fn has_special_keys(&self) -> bool {
-        self.nodes().any(|node| {
-            let keys = matches!(node.data(), NodeData::Mapping)
-                .then(|| node.children().step_by(2))
-                .into_iter()
-                .flatten();
-            keys.into_iter().any(|key| {
-                key.scalar()
-                    .is_none_or(|key| key == ("<<", ScalarStyle::Plain))
+    pub(crate) fn has_special_keys(&self) -> bool {
+        *self.special_keys.get_or_init(|| {
+            self.nodes().any(|node| {
+                let keys = matches!(node.data(), NodeData::Mapping)
+                    .then(|| node.children().step_by(2))
+                    .into_iter()
+                    .flatten();
+                keys.into_iter().any(|key| {
+                    key.scalar()
+                        .is_none_or(|key| key == ("<<", ScalarStyle::Plain))
+                })
             })
         })
     }
 
+    /// Remembers what [`Self::has_special_keys`] would find.
+    pub(super) fn set_special_keys(&self, special: bool) {
+        // Whoever was first found the same.
+        let _ = self.special_keys.set(special);
+    }
+
     /// Whether some node is an alias, or some anchor names several nodes.
-    pub(super) fn has_loose_names(&self) -> bool {
+    pub(crate) fn has_loose_names(&self) -> bool {
         self.has_aliases || self.repeats_anchors
     }
 
@@ -403,7 +441,6 @@ impl<'a, 't> NodeRef<'a, 't> {
         matches!(self.data(), NodeData::Alias(_))
     }
 
-    #[cfg(any(feature = "cli", feature = "python"))]
     pub(crate) fn index(self) -> u32 {
         self.index
     }
@@ -412,12 +449,23 @@ impl<'a, 't> NodeRef<'a, 't> {
         self.node().data
     }
 
+    pub(crate) fn tree_has_special_keys(self) -> bool {
+        self.tree.has_special_keys()
+    }
+
     /// The start and end of the node in the text.
     pub(crate) fn span(self) -> (usize, usize) {
         (self.node().start, self.node().end)
     }
 
-    #[cfg(feature = "cli")]
+    pub(crate) fn text(self) -> &'t str {
+        self.tree.text
+    }
+
+    pub(crate) fn value_budget(self) -> usize {
+        self.tree.len().saturating_mul(64).max(1 << 16)
+    }
+
     fn tag_entry(self) -> Option<&'a (u32, String)> {
         let tags = &self.tree.tags;
         let at = tags.binary_search_by_key(&self.index, |&(node, _)| node);
@@ -425,7 +473,6 @@ impl<'a, 't> NodeRef<'a, 't> {
     }
 
     /// The tag that the node is written with, or a standard one.
-    #[cfg(feature = "cli")]
     pub(crate) fn tag(self) -> Option<&'a str> {
         self.tag_entry().map(|entry| entry.1.as_str())
     }
@@ -448,14 +495,12 @@ impl<'a, 't> NodeRef<'a, 't> {
 
     /// The nodes right below this one, aliases included.
     #[inline]
-    pub(crate) fn children(self) -> impl Iterator<Item = Self> + use<'a, 't> {
-        let end = self.node().next;
-        let mut index = self.index + 1;
-        std::iter::from_fn(move || {
-            let child = (index < end).then_some(Self { index, ..self })?;
-            index = child.node().next;
-            Some(child)
-        })
+    pub(crate) fn children(self) -> NodeIter<'a, 't> {
+        NodeIter {
+            tree: self.tree,
+            index: self.index + 1,
+            end: self.node().next,
+        }
     }
 
     /// The items of a sequence, with aliases followed.

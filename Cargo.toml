@@ -42,13 +42,13 @@ cli = [
     "dep:unicode-width",
 ]
 # The Python package ships the command line as its `byteseek` console script.
-python = ["cli", "dep:base64", "dep:fast-float2", "dep:pyo3"]
+python = ["cli", "dep:fast-float2", "dep:pyo3"]
 
 [dependencies]
 aho-corasick = "1.1.5"
 anyhow = { version = "1.0.104", optional = true }
-# Decodes YAML !!binary scalars for the Python API only.
-base64 = { version = "0.22.1", optional = true }
+# Decodes YAML !!binary scalars.
+base64 = "0.22.1"
 # Splits bytes that need not be UTF-8 into lines; `ignore` already builds it.
 bstr = { version = "1.14.0", default-features = false, features = ["std"] }
 clap = { version = "4.6.9", features = [
@@ -134,9 +134,14 @@ rustix = { version = "1", optional = true, features = ["process", "stdio", "term
 basic-toml = "0.1.10"
 criterion = { version = "0.8.2", features = ["html_reports"] }
 grep-searcher = "0.1.18"
+indexmap = { version = "2.13.0", features = ["serde"] }
 # Tracks the peak of allocated bytes for the memory comparison benchmark.
 peakmem-alloc = "0.3.0"
 serde = { version = "1.0.229", features = ["derive"] }
+# YAML parsers that reading values is compared with.
+serde-saphyr = "3.2.0"
+serde_norway = "0.9.42"
+serde_yaml_ng = "0.10.0"
 # JSON parser that reading values is compared with.
 sonic-rs = "0.5.12"
 tempfile = "3.27.0"
@@ -200,4 +205,8 @@ harness = false
 
 [[bench]]
 name = "toml_values_comparison"
+harness = false
+
+[[bench]]
+name = "yaml_values_comparison"
 harness = false

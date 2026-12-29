@@ -2,6 +2,7 @@ use super::parallel::{boundary_is_safe, line_split_points};
 use super::{Engine, SearchConfig, Searcher};
 use crate::{CaseMode, Match, SearchError, StructuredMode};
 mod toml_tests;
+mod yaml_tests;
 
 #[test]
 fn non_overlapping_parallel_search_uses_semantics_safe_splits() {
@@ -634,46 +635,6 @@ fn json_searcher(pattern: &str) -> Searcher {
 }
 
 #[test]
-fn yaml_sequence_navigation_handles_empty_items_and_crlf_mappings() {
-    let sequence = "- first\n-\n  a: 1\n- last\n";
-    let found = yaml_searcher("$[1]")
-        .find_structured(sequence)
-        .expect("the empty item reads");
-    assert_eq!(found.len(), 1);
-    assert!(found[0].node_text.contains("a: 1"));
-    assert_eq!(
-        yaml_searcher("$[1]").find_structured_values::<serde_json::Value>(sequence),
-        Ok(vec![serde_json::json!({"a": 1})])
-    );
-    assert_eq!(
-        yaml_searcher("$[2]").find_structured_values::<String>(sequence),
-        Ok(vec!["last".to_owned()])
-    );
-
-    let nested = "a:\n- first\n-\n  b: 2\n- last\n";
-    let found = yaml_searcher("$.a[1]")
-        .find_structured(nested)
-        .expect("the nested empty item reads");
-    assert_eq!(found.len(), 1);
-    assert!(found[0].node_text.contains("b: 2"));
-    assert_eq!(
-        yaml_searcher("$.a[1]").find_structured_values::<serde_json::Value>(nested),
-        Ok(vec![serde_json::json!({"b": 2})])
-    );
-
-    let crlf = "- key:\r\n  nested: 1\r\n- next\r\n";
-    let found = yaml_searcher("$[0]")
-        .find_structured(crlf)
-        .expect("the CRLF mapping reads");
-    assert_eq!(found.len(), 1);
-    assert!(found[0].node_text.contains("key:"));
-    assert_eq!(
-        yaml_searcher("$[1]").find_structured_values::<String>(crlf),
-        Ok(vec!["next".to_owned()])
-    );
-}
-
-#[test]
 fn structured_values_are_read_in_document_order() {
     let text = r#"{"items":[{"name":"é\n","n":2},{"name":"b","n":null}]}"#;
 
@@ -712,27 +673,13 @@ fn many_structured_values_are_read_like_few() {
 }
 
 #[test]
-fn structured_values_need_json() {
-    let yaml = SearchConfig::builder()
-        .structured_mode(Some(StructuredMode::Yaml))
-        .build();
-    let read = |config| {
-        Searcher::new(["$.a"], config)
+fn structured_values_need_a_structured_mode() {
+    let read = || {
+        Searcher::new(["$.a"], SearchConfig::default())
             .expect("pattern compiles")
             .find_structured_values::<u64>("a: 1")
     };
-
-    assert!(matches!(
-        read(yaml),
-        Err(SearchError::StructuredParse {
-            mode: StructuredMode::Yaml,
-            ..
-        })
-    ));
-    assert_eq!(
-        read(SearchConfig::default()),
-        Err(SearchError::StructuredModeDisabled)
-    );
+    assert_eq!(read(), Err(SearchError::StructuredModeDisabled));
 }
 
 #[test]

@@ -498,7 +498,9 @@ impl Searcher {
     ///
     /// Documents of about 1 MiB and more are searched on several threads. For smaller ones,
     /// deserializing the whole document into a type that names only the needed fields is
-    /// often faster. TOML dates and times are read as RFC 3339 text.
+    /// often faster. TOML dates and times are read as RFC 3339 text. YAML numbers and booleans
+    /// also deserialize into a `String`, as written: `3.10` stays `"3.10"`. YAML aliases are
+    /// copied within the document's expansion limit; integers outside `i128`/`u128` are errors.
     ///
     /// # Arguments
     ///
@@ -541,9 +543,7 @@ impl Searcher {
         match mode {
             StructuredMode::Json => {}
             StructuredMode::Toml => return self.find_toml_values(text),
-            StructuredMode::Yaml => {
-                return Err(parse_error("only JSON values can be read".to_owned()));
-            }
+            StructuredMode::Yaml => return self.find_yaml_values(text),
         }
 
         let matches = self.find_checked_json(text)?;
@@ -582,6 +582,18 @@ impl Searcher {
         let config = self.config();
         let limit = effective_limit(config.max_matches(), None);
         crate::structured::read_toml_values(engine, text, config, limit)
+    }
+
+    fn find_yaml_values<T>(&self, text: &str) -> Result<Vec<T>, SearchError>
+    where
+        T: DeserializeOwned,
+    {
+        let Engine::Structured(engine) = &self.engine else {
+            return Err(SearchError::StructuredModeDisabled);
+        };
+        let config = self.config();
+        let limit = effective_limit(config.max_matches(), None);
+        crate::structured::read_yaml_values(engine, text, config, limit)
     }
 
     /// Finds structured matches in `text` like [`Self::try_find`], but reports all invalid JSON.

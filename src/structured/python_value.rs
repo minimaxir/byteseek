@@ -24,7 +24,7 @@ mod yaml;
 use self::json::{KeyCache, MAX_CACHED_KEY_LEN};
 
 pub(crate) use self::toml::{toml_objects, toml_values};
-pub(crate) use self::yaml::{yaml_objects, yaml_values, yaml_values_from_full};
+pub(crate) use self::yaml::{yaml_objects, yaml_values_from_text};
 
 /// The text a TOML match was found in.
 ///

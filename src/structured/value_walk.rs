@@ -44,6 +44,9 @@ fn visit<'source, N: ValueNode<'source>>(
             return Ok(());
         }
     }
+    if !node.is_collection() {
+        return Ok(());
+    }
     match node.shape()? {
         Shape::List(values) => {
             for (index, child) in values.enumerate() {

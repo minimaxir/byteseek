@@ -383,3 +383,69 @@ fn toml_values_cover_untagged_and_internally_tagged_enums() {
         assert_eq!(values, [expected]);
     }
 }
+
+#[test]
+fn keys_of_every_format_deserialize_into_the_type_of_the_map() {
+    use std::collections::BTreeMap;
+
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
+    struct Status(u16);
+
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum Method {
+        Get,
+        Post,
+    }
+
+    for (mode, codes, flags, methods, invalid) in [
+        (
+            StructuredMode::Json,
+            r#"{"a": {"200": "ok", "404": "gone"}}"#,
+            r#"{"a": {"true": 1, "false": 0}}"#,
+            r#"{"a": {"get": 1, "post": 2}}"#,
+            r#"{"a": {"70000": "ok"}}"#,
+        ),
+        (
+            StructuredMode::Yaml,
+            "a:\n  200: ok\n  '404': gone\n",
+            "a:\n  true: 1\n  false: 0\n",
+            "a: {get: 1, post: 2}\n",
+            "a:\n  70000: ok\n",
+        ),
+        (
+            StructuredMode::Toml,
+            "[a]\n200 = 'ok'\n'404' = 'gone'\n",
+            "[a]\ntrue = 1\nfalse = 0\n",
+            "[a]\nget = 1\npost = 2\n",
+            "[a]\n70000 = 'ok'\n",
+        ),
+    ] {
+        let config = SearchConfig::builder().structured_mode(Some(mode)).build();
+        let searcher = Searcher::new(["$.a"], config).expect("pattern compiles");
+        assert_eq!(
+            searcher.find_structured_values(codes),
+            Ok(vec![BTreeMap::from([
+                (Status(200), "ok".to_owned()),
+                (Status(404), "gone".to_owned()),
+            ])]),
+            "{mode:?}"
+        );
+        assert_eq!(
+            searcher.find_structured_values(flags),
+            Ok(vec![BTreeMap::from([(true, 1), (false, 0)])]),
+            "{mode:?}"
+        );
+        assert_eq!(
+            searcher.find_structured_values(methods),
+            Ok(vec![BTreeMap::from([(Method::Get, 1), (Method::Post, 2)])]),
+            "{mode:?}"
+        );
+        assert!(
+            searcher
+                .find_structured_values::<BTreeMap<u16, String>>(invalid)
+                .is_err(),
+            "{mode:?}"
+        );
+    }
+}

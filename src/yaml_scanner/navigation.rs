@@ -68,6 +68,14 @@ pub(crate) fn yaml_navigate_path(bytes: &[u8], segments: &[PathSegment]) -> Opti
                     return extract_yaml_value_span(bytes, item_pos);
                 }
 
+                // What looks like keys below these is their text, or takes the parser.
+                if matches!(
+                    bytes.get(item_pos),
+                    Some(b'|' | b'>' | b'"' | b'\'' | b'[' | b'{' | b'&' | b'!' | b'*')
+                ) {
+                    return None;
+                }
+
                 // The item's keys sit at `dash_indent + 2`, starting on the dash line itself.
                 child_indent = dash_indent + 2;
                 scan_from = item_pos - 2 - dash_indent;
@@ -314,5 +322,25 @@ mod tests {
         assert_eq!(item(0), Some("first"));
         assert_eq!(item(1), None);
         assert_eq!(item(2), None);
+    }
+
+    #[test]
+    fn keys_are_not_found_in_the_text_of_items() {
+        for item in [
+            "|\n  a: 1",
+            ">- # c\n\n  a: 1",
+            "&x |\n  a: 1",
+            "\"x\n  a: 1\"",
+        ] {
+            let document = format!("- {item}\n- a: 2\n");
+            assert_eq!(
+                navigate(&document, &[PathSegment::Index(0), key("a")]),
+                None
+            );
+            assert_eq!(
+                navigate(&document, &[PathSegment::Index(1), key("a")]),
+                Some("2")
+            );
+        }
     }
 }

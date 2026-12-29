@@ -49,17 +49,24 @@ impl<'t> YamlStream<'t> {
     /// Reads the document at `span`, one of [`Self::spans`]. `None` if it can't be read apart
     /// from the others, or at all.
     pub(super) fn document(&self, span: Range<usize>) -> Option<Tree<'t>> {
-        let document = parse_yaml_document(self.text, span.clone());
-        document.filter(Tree::can_follow_aliases).or_else(|| {
-            let mut documents = Vec::new();
-            read_with_libyaml(self.text, span, |document| {
-                documents.push(document);
-                Ok(documents.len() == 1)
-            })
-            .ok()?;
-            let document = documents.pop()?;
-            documents.is_empty().then_some(document)
-        })
+        self.document_checked(span).ok().and_then(|(tree, _)| tree)
+    }
+
+    pub(super) fn document_checked(
+        &self,
+        span: Range<usize>,
+    ) -> Result<(Option<Tree<'t>>, bool), SearchError> {
+        if let Some(document) =
+            parse_yaml_document(self.text, span.clone()).filter(Tree::can_follow_aliases)
+        {
+            return Ok((Some(document), true));
+        }
+        let mut documents = Vec::new();
+        read_with_libyaml(self.text, span, |document| {
+            documents.push(document);
+            Ok(documents.len() == 1)
+        })?;
+        Ok((documents.pop(), false))
     }
 }
 

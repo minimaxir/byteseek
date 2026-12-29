@@ -18,8 +18,7 @@ use crate::profiles::has_parallel_workers;
 use crate::structured::SPAN_WALK_MAX_LEN;
 use crate::structured::python_value::{
     ContextState, DocumentSource, MatchValue, NodeContext, Selection, document_value, json_values,
-    node_value, selection_values, toml_objects, toml_values, yaml_objects, yaml_values,
-    yaml_values_from_full,
+    node_value, selection_values, toml_objects, toml_values, yaml_objects, yaml_values_from_text,
 };
 use crate::{
     CaseMode, Match, OwnedStructuredMatch, PathOrder, SearchConfig, Searcher, StructuredMatch,
@@ -1053,12 +1052,14 @@ impl PySearcher {
             return PyList::new(py, values);
         }
         if mode == StructuredMode::Yaml {
-            let matches = search(py, || self.inner.try_find(source))?;
-            if let Some(values) = yaml_values(py, &text, matches)? {
-                return PyList::new(py, values);
-            }
-            let full = search(py, || self.inner.find_structured(source))?;
-            return PyList::new(py, yaml_values_from_full(py, &text, full)?);
+            let engine = self
+                .inner
+                .structured_engine()
+                .ok_or_else(|| to_python_error(crate::SearchError::StructuredModeDisabled))?;
+            let config = self.inner.config();
+            let limit = effective_limit(config.max_matches(), None);
+            let values = yaml_values_from_text(py, engine, source, config, limit)?;
+            return PyList::new(py, values);
         }
         // One pass builds values as it finds them. In a large document, finding their spans on
         // several threads first is faster.

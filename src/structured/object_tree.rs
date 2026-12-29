@@ -1,3 +1,4 @@
+#[cfg(feature = "python")]
 use toml_spanner::{Item as TomlItem, Value as TomlValue};
 
 use super::fast::path_ends_with;
@@ -126,6 +127,7 @@ fn walk_yaml<'engine, 'text, 'source>(
 }
 
 /// Walks one TOML value, retaining table identities by depth.
+#[cfg(feature = "python")]
 fn walk_toml<'engine, 'text, 'source>(
     walk: &mut ObjectWalk<'engine, 'text, &'text TomlItem<'source>>,
     node: &'text TomlItem<'source>,
@@ -203,6 +205,7 @@ impl StructuredEngine {
     }
 
     /// Finds TOML tables and arrays satisfying every clause of each predicate pattern.
+    #[cfg(feature = "python")]
     pub(crate) fn toml_predicate_objects<'text, 'source>(
         &self,
         root: &'text TomlItem<'source>,

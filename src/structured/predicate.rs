@@ -5,7 +5,6 @@ use memchr::memchr;
 use toml_spanner::{Item as TomlItem, Value as TomlValue};
 
 use super::tree::{NodeData, NodeRef};
-#[cfg(feature = "python")]
 use super::value::is_yaml_decimal;
 use super::value::{
     PlainYamlScalarKind, classify_yaml_plain_scalar, is_yaml_merge_key, key_text, mapping_entries,
@@ -19,6 +18,7 @@ use crate::structured_predicate::{Number, PredicateTypeError, PredicateValue, ev
 pub(super) struct ResolvedPredicateScalar<'value> {
     pub(super) start: usize,
     pub(super) end: usize,
+    pub(super) node_id: Option<u32>,
     pub(super) value: PredicateValue<'value>,
 }
 
@@ -29,7 +29,7 @@ pub(super) fn evaluate_compiled_predicate<'pattern, 'value>(
     node: impl PredicateNode<'value>,
     haystack: &'value str,
     predicate: &'pattern CompiledPredicatePattern,
-) -> Result<Option<(usize, usize)>, PredicateEvaluationError<'pattern>> {
+) -> Result<Option<(usize, usize, Option<u32>)>, PredicateEvaluationError<'pattern>> {
     let mut anchor = None;
     for clause in &predicate.clauses {
         let resolved = resolve(node, haystack, &clause.segments)
@@ -42,7 +42,7 @@ pub(super) fn evaluate_compiled_predicate<'pattern, 'value>(
         {
             return Ok(None);
         }
-        anchor.get_or_insert((resolved.start, resolved.end));
+        anchor.get_or_insert((resolved.start, resolved.end, resolved.node_id));
     }
     Ok(anchor)
 }
@@ -126,7 +126,12 @@ impl<'value> PredicateNode<'value> for NodeRef<'value, '_> {
             PlainYamlScalarKind::Number => PredicateValue::Number(parse_numeric_text(text)?),
             PlainYamlScalarKind::String => PredicateValue::String(Cow::Borrowed(text)),
         };
-        Ok(ResolvedPredicateScalar { start, end, value })
+        Ok(ResolvedPredicateScalar {
+            start,
+            end,
+            node_id: Some(self.index()),
+            value,
+        })
     }
 }
 
@@ -164,7 +169,12 @@ impl<'value> PredicateNode<'value> for &'value TomlItem<'_> {
                 return Err(PredicateTypeError::MissingScalar);
             }
         };
-        Ok(ResolvedPredicateScalar { start, end, value })
+        Ok(ResolvedPredicateScalar {
+            start,
+            end,
+            node_id: None,
+            value,
+        })
     }
 }
 
@@ -185,7 +195,6 @@ pub(super) fn parse_numeric_text(raw_text: &str) -> Result<Number, PredicateType
 }
 
 /// The normalized text and radix of a YAML integer, including integers too large for `Number`.
-#[cfg(feature = "python")]
 pub(super) fn yaml_integer_text(raw_text: &str) -> Option<(Cow<'_, str>, u32)> {
     let normalized = if raw_text.contains('_') {
         Cow::Owned(raw_text.replace('_', ""))

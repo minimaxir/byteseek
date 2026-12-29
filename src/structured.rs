@@ -53,7 +53,6 @@ mod json_marks;
 mod json_parser;
 mod json_parts;
 mod loose;
-#[cfg(feature = "python")]
 mod object_tree;
 mod objects;
 mod path;
@@ -68,7 +67,13 @@ mod value;
 mod value_de;
 mod value_walk;
 mod yaml_parser;
+mod yaml_scalar;
 mod yaml_stream;
+mod yaml_values;
+
+pub(crate) use self::yaml_values::read_values as read_yaml_values;
+#[cfg(feature = "python")]
+pub(crate) use self::yaml_values::{YamlValuesError, yaml_values_mode};
 
 /// Pattern indexes keyed by the node text (path, or `path=value`) they name. Most node texts
 /// have a length no name has, which rejects them before hashing.
@@ -307,9 +312,15 @@ fn span_matches<'a>(haystack: &'a str, matches: Vec<crate::Match>) -> Vec<Struct
 }
 
 impl StructuredEngine {
+    /// The patterns, if all are paths with wildcards.
     pub(crate) fn select_paths(&self) -> Option<&[LoosePath]> {
-        ((self.parsed_path_queries.is_empty() || !self.toml_paths.is_empty())
-            && self.parsed_path_value_queries.is_empty()
+        self.value_paths()
+            .filter(|_| self.parsed_path_queries.is_empty())
+    }
+
+    /// The patterns, if all are paths, which a walk over a parsed document can follow.
+    pub(crate) fn value_paths(&self) -> Option<&[LoosePath]> {
+        (self.parsed_path_value_queries.is_empty()
             && self.value_matcher.is_none()
             && self.compiled_predicates.is_empty()
             && !self.selector_paths.is_empty())
@@ -727,7 +738,7 @@ impl StructuredEngine {
             return Ok(Vec::new());
         }
         if let Some(selector) = self
-            .select_paths()
+            .value_paths()
             .and_then(self::json_marks::select::Selector::new)
         {
             return self::value_walk::items(root, &selector, limit).map_err(|error| {
