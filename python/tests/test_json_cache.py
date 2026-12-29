@@ -102,3 +102,15 @@ def test_threads_parse_with_shared_cache() -> None:
     for thread in threads:
         thread.join(timeout=30)
         assert not thread.is_alive()
+
+
+def test_yaml_and_toml_keys_are_shared() -> None:
+    yaml = byteseek.loads(
+        "first:\n  yaml_shared_key: 1\nsecond:\n  yaml_shared_key: 2\n", "yaml"
+    )
+    assert next(iter(yaml["first"])) is next(iter(yaml["second"]))
+
+    toml = byteseek.loads(
+        "[first]\ntoml_shared_key = 1\n[second]\ntoml_shared_key = 2\n", "toml"
+    )
+    assert next(iter(toml["first"])) is next(iter(toml["second"]))

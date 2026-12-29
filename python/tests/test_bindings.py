@@ -760,6 +760,20 @@ def test_structured_values_read_toml_text_that_reads_two_ways_by_its_path(
     assert values_at(StructuredMode.TOML, document, [path]) == {path: expected}
 
 
+def test_toml_values_validate_the_whole_document_and_honor_the_limit() -> None:
+    document = "[[items]]\nn = 1\n[[items]]\nn = 2\n[[items]]\nn = 3\n"
+    searcher = Searcher(
+        "$.items[*].n", SearchConfig(structured_mode="toml", max_matches=2)
+    )
+    assert searcher.find_structured_values(document) == [1, 2]
+
+    for invalid in ["a = 1\na = 2\n", "[a]\nx = 1\n[a]\ny = 2\n", "a = 1\nb = @\n"]:
+        with pytest.raises(SearchError):
+            Searcher("$.missing", SearchConfig(structured_mode="toml")).find_structured_values(
+                invalid
+            )
+
+
 def test_structured_values_refuse_what_python_cannot_hold() -> None:
     laughs = "root:\n  a: &a [x,x,x,x,x,x,x,x,x]\n" + "".join(
         f"  {name}: &{name} [{', '.join([f'*{previous}'] * 9)}]\n"
@@ -1236,6 +1250,12 @@ def test_loads_ignores_a_leading_byte_order_mark(
     mode: str, document: str, expected: object
 ) -> None:
     assert loads("\ufeff" + document, mode) == expected
+
+
+@pytest.mark.parametrize("document", ["\ufeff\ufeff", "\ufeff\ufeffa = 1\n"])
+def test_loads_rejects_repeated_toml_byte_order_marks(document: str) -> None:
+    with pytest.raises(SearchError, match="repeated byte order mark"):
+        loads(document, "toml")
 
 
 def test_find_structured_values_equals_match_values_for_all_pattern_kinds() -> None:

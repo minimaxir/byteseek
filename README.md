@@ -230,7 +230,7 @@ assert byteseek.loads(memoryview(raw), "json") == {"count": 2}
 
 Searches with `structured_mode="json"` also read JSON Lines; `loads` reads one document only.
 
-If a JSON object repeats a key, `loads` keeps the last value, as Python's `json` does. JSON strings with half of a surrogate pair, such as `"\ud800"`, are rejected. To load small JSON documents quickly, byteseek remembers up to 1,024 object keys of at most 64 bytes until the process ends, also from invalid documents; values are never kept. (orjson does the same with 2,048.)
+If a JSON object repeats a key, `loads` keeps the last value, as Python's `json` does. JSON strings with half of a surrogate pair, such as `"\ud800"`, are rejected. To load small JSON, YAML, and TOML documents quickly, byteseek remembers up to 1,024 object or mapping keys of at most 64 bytes until the process ends, also from invalid documents; values are never kept. (orjson does the same with 2,048.)
 
 `Searcher.find_structured_values(data)` accepts the same `str`, `bytes`, `bytearray`, and `memoryview` inputs and returns a list of values rather than match objects:
 

@@ -1,6 +1,7 @@
 use super::parallel::{boundary_is_safe, line_split_points};
 use super::{Engine, SearchConfig, Searcher};
 use crate::{CaseMode, Match, SearchError, StructuredMode};
+mod toml_tests;
 
 #[test]
 fn non_overlapping_parallel_search_uses_semantics_safe_splits() {

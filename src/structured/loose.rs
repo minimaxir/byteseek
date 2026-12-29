@@ -17,7 +17,7 @@ pub(crate) enum Stretch {
 }
 
 /// A path pattern with wildcards, or with a value whose case doesn't matter.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct LoosePath {
     /// What follows the `$`.
     stretches: Vec<Stretch>,

@@ -173,9 +173,8 @@ def test_yaml_complex_key_does_not_stringify_scalars(api: str, document: str, ex
     assert_same(read(document, "yaml", api), expected)
 
 
-@pytest.mark.xfail(strict=True, reason="a second leading TOML BOM is invalid")
 def test_toml_rejects_double_bom() -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(SearchError):
         loads(b"\xef\xbb\xbf\xef\xbb\xbfa = 1\n", "toml")
 
 

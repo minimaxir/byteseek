@@ -19,8 +19,10 @@ use crate::structured::yaml_stream::read_yaml;
 use crate::structured_predicate::Number;
 
 use super::super::error::character_line_column;
+use super::json::KEYS;
 use super::{
-    DocumentSource, Expanded, MatchValue, NodeContext, build_python, is_block_scalar, unreadable,
+    DocumentSource, Expanded, MatchValue, NodeContext, build_python, is_block_scalar, python_key,
+    unreadable,
 };
 
 fn explicit_yaml_string(node: NodeRef<'_, '_>, text: &str, tag: Option<&str>) -> bool {
@@ -143,6 +145,7 @@ fn build_yaml_inner<'py, const BUDGET: bool>(
     item: Option<NodeRef<'_, '_>>,
     mut budget: Option<&mut usize>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let mut strings = KEYS.try_lock().ok();
     build_python(py, item.unwrap_or(root), |node| {
         if BUDGET && let Some(remaining) = budget.as_deref_mut() {
             if *remaining == 0 {
@@ -155,7 +158,11 @@ fn build_yaml_inner<'py, const BUDGET: bool>(
         }
         Ok(match node.data() {
             NodeData::Sequence => Expanded::List(node.items().collect()),
-            NodeData::Mapping => Expanded::Dict(mapping_entries(node, text, false).collect()),
+            NodeData::Mapping => Expanded::Dict(
+                mapping_entries(node, text, false)
+                    .map(|(key, child)| (python_key(py, key, strings.as_deref_mut()), child))
+                    .collect(),
+            ),
             NodeData::Written(_) | NodeData::Read(..) | NodeData::Alias(_) => {
                 let tag = node.tag();
                 let scalar = node.scalar();

@@ -17,6 +17,7 @@ pub(crate) use self::loose::Stretch;
 pub(crate) use self::path::format_path_from_segments;
 #[cfg(feature = "cli")]
 pub(crate) use self::resolved::Documents;
+pub(crate) use self::toml_de::read_values as read_toml_values;
 use self::yaml_parser::parse_yaml_document;
 use self::yaml_stream::{YamlStream, read_with_libyaml};
 #[cfg(feature = "python")]
@@ -61,8 +62,11 @@ mod predicate;
 pub(crate) mod python_value;
 #[cfg(feature = "cli")]
 mod resolved;
+mod toml_de;
 mod tree;
 mod value;
+mod value_de;
+mod value_walk;
 mod yaml_parser;
 mod yaml_stream;
 
@@ -120,6 +124,8 @@ pub(crate) struct StructuredEngine {
     /// Paths that several nodes can have, or whose values ignore case, which only parsed
     /// documents are searched for.
     loose_paths: Vec<LoosePath>,
+    /// All path-only patterns, including exact paths, for pruning TOML item walks.
+    selector_paths: Vec<LoosePath>,
     value_matcher: Option<PatternMatcher>,
     /// One entry per alternative of each predicate pattern, in pattern order.
     compiled_predicates: Vec<CompiledPredicatePattern>,
@@ -302,12 +308,12 @@ fn span_matches<'a>(haystack: &'a str, matches: Vec<crate::Match>) -> Vec<Struct
 
 impl StructuredEngine {
     pub(crate) fn select_paths(&self) -> Option<&[LoosePath]> {
-        (self.parsed_path_queries.is_empty()
+        ((self.parsed_path_queries.is_empty() || !self.toml_paths.is_empty())
             && self.parsed_path_value_queries.is_empty()
             && self.value_matcher.is_none()
             && self.compiled_predicates.is_empty()
-            && !self.loose_paths.is_empty())
-        .then_some(self.loose_paths.as_slice())
+            && !self.selector_paths.is_empty())
+        .then_some(self.selector_paths.as_slice())
     }
 
     #[cfg(feature = "python")]
@@ -326,6 +332,7 @@ impl StructuredEngine {
         let mut compiled_predicates = Vec::new();
         let mut has_alternatives = false;
         let mut loose_paths = Vec::new();
+        let mut selector_paths = Vec::new();
         let mut parsed_path_queries = Vec::new();
         let mut parsed_path_value_queries = Vec::new();
         let mut nodes_by_path = PatternsByText::default();
@@ -336,6 +343,10 @@ impl StructuredEngine {
             match kind {
                 StructuredPatternKind::Path(query) => {
                     let path = format_path_from_segments(&query.segments);
+                    selector_paths.push(
+                        LoosePath::new(&path, pattern_index, false)
+                            .expect("formatted paths are valid"),
+                    );
                     nodes_by_path.name(path.into_bytes(), pattern_index);
                     parsed_path_queries.push(query);
                 }
@@ -346,7 +357,10 @@ impl StructuredEngine {
                     nodes_by_path_value.name(named, pattern_index);
                     parsed_path_value_queries.push(query);
                 }
-                StructuredPatternKind::LoosePath(path) => loose_paths.push(path),
+                StructuredPatternKind::LoosePath(path) => {
+                    selector_paths.push(path.clone());
+                    loose_paths.push(path);
+                }
                 StructuredPatternKind::Value => {
                     value_patterns.push((pattern_index, pattern.clone()));
                 }
@@ -397,6 +411,7 @@ impl StructuredEngine {
             predicate_item_text: predicate_item_text(&compiled_predicates),
             predicate_suffix_last_bytes,
             loose_paths,
+            selector_paths,
             value_matcher: PatternMatcher::new(value_patterns, config)?,
             compiled_predicates,
             has_alternatives,
@@ -698,6 +713,63 @@ impl StructuredEngine {
             collector.visit_toml(document.table().as_item())?;
         }
         Ok(collector.finish(limit))
+    }
+
+    /// Finds TOML values from one parse, pruning path-only searches with a selector.
+    pub(crate) fn toml_value_items<'item, 'source>(
+        &self,
+        root: &'item toml_spanner::Item<'source>,
+        haystack: &'item str,
+        config: SearchConfig,
+        limit: usize,
+    ) -> Result<Vec<&'item toml_spanner::Item<'source>>, SearchError> {
+        if haystack.trim_ascii_start().is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(selector) = self
+            .select_paths()
+            .and_then(self::json_marks::select::Selector::new)
+        {
+            return self::value_walk::items(root, &selector, limit).map_err(|error| {
+                SearchError::StructuredParse {
+                    mode: StructuredMode::Toml,
+                    message: error.to_string(),
+                }
+            });
+        }
+        self.toml_value_items_collected(root, haystack, config, limit)
+    }
+
+    fn toml_value_items_collected<'item, 'source>(
+        &self,
+        root: &'item toml_spanner::Item<'source>,
+        haystack: &'item str,
+        config: SearchConfig,
+        limit: usize,
+    ) -> Result<Vec<&'item toml_spanner::Item<'source>>, SearchError> {
+        let mut collector = MatchCollector::new(
+            self,
+            (haystack, 0..haystack.len()),
+            config,
+            self.most(limit),
+        );
+        with_stack_room(|| collector.visit_toml(root))?;
+        let matches = collector.finish(limit);
+        let mut items = Vec::with_capacity(matches.len());
+        for matched in matches {
+            let path =
+                parse_path_pattern(&matched.path, 0).expect("the collector emits valid TOML paths");
+            let item = path
+                .segments
+                .iter()
+                .try_fold(root, |item, segment| match segment {
+                    PathSegment::Key(key) => item.as_table()?.get(key),
+                    PathSegment::Index(index) => item.as_array()?.get(*index),
+                })
+                .expect("collector paths identify a TOML item");
+            items.push(item);
+        }
+        Ok(items)
     }
 
     /// Whether a byte scanner can run the search, on a document that is complete.

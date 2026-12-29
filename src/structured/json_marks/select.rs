@@ -25,6 +25,7 @@ pub(crate) struct Pattern {
     first: usize,
     pub(crate) index: usize,
     bit: u64,
+    root: bool,
 }
 
 pub(crate) struct Selector {
@@ -78,7 +79,19 @@ impl Selector {
                 }
             }
             let end = steps.len();
-            if start == end || end > 64 {
+            if start == end {
+                if !path.stretches().is_empty() {
+                    return None;
+                }
+                patterns.push(Pattern {
+                    first: 0,
+                    index: path.pattern_index(),
+                    bit: 1_u64 << pattern_index,
+                    root: true,
+                });
+                continue;
+            }
+            if end > 64 {
                 return None;
             }
             for (bit, step) in steps.iter_mut().enumerate().take(end).skip(start) {
@@ -88,6 +101,7 @@ impl Selector {
                 first: start,
                 index: path.pattern_index(),
                 bit: 1_u64 << pattern_index,
+                root: false,
             });
         }
         let index_mask = steps.iter().enumerate().fold(0, |mask, (bit, step)| {
@@ -107,9 +121,18 @@ impl Selector {
     pub(crate) fn initial(&self) -> u64 {
         let mut state = 0;
         for pattern in &self.patterns {
-            state |= 1_u64 << pattern.first;
+            if !pattern.root {
+                state |= 1_u64 << pattern.first;
+            }
         }
         self.close(state)
+    }
+
+    pub(crate) fn initial_accepted(&self) -> u64 {
+        self.patterns
+            .iter()
+            .filter(|pattern| pattern.root)
+            .fold(0, |accepted, pattern| accepted | pattern.bit)
     }
 
     pub(crate) fn path_state(&self, path: &[u8]) -> Option<(u64, u64)> {
@@ -147,7 +170,7 @@ impl Selector {
         state & self.index_mask != 0
     }
 
-    fn child(&self, mut state: u64, relation: Relation<'_>) -> (u64, u64) {
+    pub(crate) fn child(&self, mut state: u64, relation: Relation<'_>) -> (u64, u64) {
         let mut next_state = 0;
         let mut accepted = 0;
         while state != 0 {
@@ -178,7 +201,7 @@ impl Selector {
 }
 
 #[derive(Clone, Copy)]
-enum Relation<'a> {
+pub(crate) enum Relation<'a> {
     Key(&'a str),
     Index(usize),
 }
@@ -515,7 +538,7 @@ pub(crate) fn run<'a, S: Sink<'a>>(
     first: usize,
     state: u64,
 ) -> Option<()> {
-    walk.value(sink, first, 0, state, 0)?;
+    walk.value(sink, first, 0, state, walk.selector.initial_accepted())?;
     if walk.scanner.marks.next() != walk.scanner.input.len() || walk.scanner.marks.invalid {
         return None;
     }

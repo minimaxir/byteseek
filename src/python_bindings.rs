@@ -1043,9 +1043,13 @@ impl PySearcher {
             return PyList::new(py, values);
         }
         if mode == StructuredMode::Toml {
-            let matches = search(py, || self.inner.find_structured(source))?;
-            let toml_source = DocumentSource::Text(text.clone_ref(py));
-            let values = toml_values(py, source, matches, &toml_source)?;
+            let engine = self
+                .inner
+                .structured_engine()
+                .ok_or_else(|| to_python_error(crate::SearchError::StructuredModeDisabled))?;
+            let config = self.inner.config();
+            let limit = effective_limit(config.max_matches(), None);
+            let values = toml_values(py, engine, source, config, limit)?;
             return PyList::new(py, values);
         }
         if mode == StructuredMode::Yaml {

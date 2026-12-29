@@ -494,15 +494,15 @@ impl Searcher {
         }
     }
 
-    /// Reads the JSON values that the structured patterns match in `text`.
+    /// Reads the values that the structured patterns match in `text`.
     ///
     /// Documents of about 1 MiB and more are searched on several threads. For smaller ones,
     /// deserializing the whole document into a type that names only the needed fields is
-    /// often faster.
+    /// often faster. TOML dates and times are read as RFC 3339 text.
     ///
     /// # Arguments
     ///
-    /// * `text` - JSON document or JSON Lines to search
+    /// * `text` - JSON, YAML, or TOML document, or JSON Lines to search
     ///
     /// # Returns
     ///
@@ -511,8 +511,8 @@ impl Searcher {
     /// # Errors
     ///
     /// Returns [`SearchError::StructuredModeDisabled`] without a structured mode, and
-    /// [`SearchError::StructuredParse`] for YAML and TOML, for invalid documents, and for the
-    /// first value that doesn't deserialize into `T`.
+    /// [`SearchError::StructuredParse`] for invalid documents, values in an unsupported format,
+    /// and the first value that doesn't deserialize into `T`.
     ///
     /// # Examples
     ///
@@ -538,8 +538,12 @@ impl Searcher {
             .structured_mode()
             .ok_or(SearchError::StructuredModeDisabled)?;
         let parse_error = |message| SearchError::StructuredParse { mode, message };
-        if mode != StructuredMode::Json {
-            return Err(parse_error("only JSON values can be read".to_owned()));
+        match mode {
+            StructuredMode::Json => {}
+            StructuredMode::Toml => return self.find_toml_values(text),
+            StructuredMode::Yaml => {
+                return Err(parse_error("only JSON values can be read".to_owned()));
+            }
         }
 
         let matches = self.find_checked_json(text)?;
@@ -566,6 +570,18 @@ impl Searcher {
             return Ok(values);
         }
         matches.iter().map(read).collect()
+    }
+
+    fn find_toml_values<T>(&self, text: &str) -> Result<Vec<T>, SearchError>
+    where
+        T: DeserializeOwned,
+    {
+        let Engine::Structured(engine) = &self.engine else {
+            return Err(SearchError::StructuredModeDisabled);
+        };
+        let config = self.config();
+        let limit = effective_limit(config.max_matches(), None);
+        crate::structured::read_toml_values(engine, text, config, limit)
     }
 
     /// Finds structured matches in `text` like [`Self::try_find`], but reports all invalid JSON.

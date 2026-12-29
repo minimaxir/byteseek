@@ -8,16 +8,16 @@ use super::number::{Number, number as parse_number};
 use crate::structured::json_marks::scan;
 use crate::structured::json_marks::words::words;
 
-const KEY_CACHE_LEN: usize = 1024;
-const MAX_CACHED_KEY_LEN: usize = 64;
+pub(crate) const KEY_CACHE_LEN: usize = 1024;
+pub(crate) const MAX_CACHED_KEY_LEN: usize = 64;
 const MAX_WORD_LEN: usize = 16;
 
-pub(super) type KeyCache = Table<Py<PyString>, KEY_CACHE_LEN>;
+pub(crate) type KeyCache = Table<Py<PyString>, KEY_CACHE_LEN>;
 
 /// Process-wide key cache, allocated on first use and never cleared between calls.
 /// At most 1,024 keys of at most 64 bytes are retained. Entries occupy about 48 KB;
 /// retained Python strings and long-key text are additional.
-pub(super) static KEYS: Mutex<KeyCache> = Mutex::new(Table::new());
+pub(crate) static KEYS: Mutex<KeyCache> = Mutex::new(Table::new());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BuildError {
@@ -240,7 +240,7 @@ struct Entry<V> {
     len: u8,
 }
 
-pub(super) struct Table<V, const N: usize> {
+pub(crate) struct Table<V, const N: usize> {
     entries: Vec<Option<Entry<V>>>,
 }
 
@@ -257,7 +257,7 @@ impl<V, const N: usize> Table<V, N> {
         (mixed >> (u64::BITS - N.trailing_zeros())) as usize
     }
 
-    fn get_or_insert_with<F>(&mut self, text: &str, make: F) -> &V
+    pub(crate) fn get_or_insert_with<F>(&mut self, text: &str, make: F) -> &V
     where
         F: FnOnce() -> V,
     {

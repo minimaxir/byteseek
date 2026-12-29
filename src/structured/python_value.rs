@@ -21,6 +21,8 @@ mod toml;
 pub(crate) use self::json::selection::{Selection, select as select_json, selection_values};
 mod yaml;
 
+use self::json::{KeyCache, MAX_CACHED_KEY_LEN};
+
 pub(crate) use self::toml::{toml_objects, toml_values};
 pub(crate) use self::yaml::{yaml_objects, yaml_values, yaml_values_from_full};
 
@@ -309,32 +311,49 @@ fn unreadable(mode: StructuredMode, reason: impl fmt::Display) -> PyErr {
     ))
 }
 
+#[inline]
+fn python_key<'py>(
+    py: Python<'py>,
+    text: &str,
+    strings: Option<&mut KeyCache>,
+) -> Bound<'py, PyString> {
+    if let Some(strings) = strings
+        && text.len() <= MAX_CACHED_KEY_LEN
+    {
+        return strings
+            .get_or_insert_with(text, || PyString::new(py, text).unbind())
+            .clone_ref(py)
+            .into_bound(py);
+    }
+    PyString::new(py, text)
+}
+
 /// A node's Python value, or the children of the `list` or `dict` it becomes.
-enum Expanded<'py, 'k, N> {
+enum Expanded<'py, N> {
     Value(Bound<'py, PyAny>),
     List(Vec<N>),
-    Dict(Vec<(&'k str, N)>),
+    Dict(Vec<(Bound<'py, PyString>, N)>),
 }
 
 /// An open `list` or `dict` with the children it has left to build.
-enum OpenContainer<'py, 'k, N> {
+enum OpenContainer<'py, N> {
     List(Bound<'py, PyList>, std::vec::IntoIter<N>),
     /// The key is that of the child being built.
     Dict(
         Bound<'py, PyDict>,
-        std::vec::IntoIter<(&'k str, N)>,
-        Option<&'k str>,
+        std::vec::IntoIter<(Bound<'py, PyString>, N)>,
+        Option<Bound<'py, PyString>>,
     ),
 }
 
 /// Builds the Python value of `root` depth first with a heap stack of open containers,
 /// expanding each node with `expand`.
-fn build_python<'py, 'k, N>(
+fn build_python<'py, N>(
     py: Python<'py>,
     root: N,
-    mut expand: impl FnMut(N) -> PyResult<Expanded<'py, 'k, N>>,
+    mut expand: impl FnMut(N) -> PyResult<Expanded<'py, N>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let mut open: Vec<OpenContainer<'py, 'k, N>> = Vec::new();
+    let mut open: Vec<OpenContainer<'py, N>> = Vec::new();
     let mut node = root;
     loop {
         let mut finished = match expand(node)? {

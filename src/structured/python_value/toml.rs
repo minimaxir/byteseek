@@ -6,20 +6,27 @@ use toml_spanner::{
 };
 
 use crate::json_scanner::{PathSegment, parse_path_pattern};
-use crate::python_bindings::to_python_error;
+use crate::python_bindings::{structured_parse_error, to_python_error};
 use crate::structured::StructuredEngine;
-use crate::{SearchConfig, StructuredMatch, StructuredMode};
+use crate::{SearchConfig, StructuredMode};
 
 use super::super::error::toml_parse_error;
-use super::super::value::toml_item_span;
-use super::{DocumentSource, Expanded, build_python, toml_starts_line, unreadable};
+use super::json::{KEYS, KeyCache};
+use super::{DocumentSource, Expanded, build_python, python_key, unreadable};
 
 pub(super) fn toml_document<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyAny>> {
+    if text.starts_with("\u{feff}\u{feff}") {
+        return Err(structured_parse_error(
+            StructuredMode::Toml,
+            "repeated byte order mark",
+        ));
+    }
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let arena = toml_spanner::Arena::new();
     let document = toml_spanner::parse(text, &arena)
         .map_err(|error| to_python_error(toml_parse_error(text, &error)))?;
-    toml_item(py, document.table().as_item())
+    let mut strings = KEYS.try_lock().ok();
+    toml_item_with_cache(py, document.table().as_item(), strings.as_deref_mut())
 }
 
 /// Builds predicate objects from the items of one parsed TOML document.
@@ -37,48 +44,33 @@ pub(crate) fn toml_objects<'py>(
     let items = engine
         .toml_predicate_objects(document.table().as_item(), text, config, limit)
         .map_err(to_python_error)?;
-    items.into_iter().map(|item| toml_item(py, item)).collect()
+    let mut strings = KEYS.try_lock().ok();
+    items
+        .into_iter()
+        .map(|item| toml_item_with_cache(py, item, strings.as_deref_mut()))
+        .collect()
 }
 
-/// Converts all matches from one parse of their TOML document.
+/// Builds all values from the items of one parsed TOML document.
 pub(crate) fn toml_values<'py>(
     py: Python<'py>,
+    engine: &StructuredEngine,
     text: &str,
-    matches: Vec<StructuredMatch<'_>>,
-    source: &DocumentSource,
+    config: SearchConfig,
+    limit: usize,
 ) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let arena = toml_spanner::Arena::new();
     let document = toml_spanner::parse(text, &arena)
         .map_err(|error| to_python_error(toml_parse_error(text, &error)))?;
-    let mut values = Vec::with_capacity(matches.len());
-    for matched in matches {
-        let starts_line = toml_starts_line(text, matched.start);
-        let item = parse_path_pattern(&matched.path, 0)
-            .ok()
-            .and_then(|parsed| {
-                parsed
-                    .segments
-                    .iter()
-                    .try_fold(document.table().as_item(), |item, segment| match segment {
-                        PathSegment::Key(key) => item.as_table()?.get(key),
-                        PathSegment::Index(index) => item.as_array()?.get(*index),
-                    })
-            });
-        if let Some(item) =
-            item.filter(|item| toml_item_span(item, text) == (matched.start, matched.end))
-        {
-            values.push(toml_item(py, item)?);
-        } else {
-            values.push(toml_value(
-                py,
-                matched.node_text,
-                &matched.path,
-                starts_line,
-                source,
-            )?);
-        }
-    }
-    Ok(values)
+    let items = engine
+        .toml_value_items(document.table().as_item(), text, config, limit)
+        .map_err(to_python_error)?;
+    let mut strings = KEYS.try_lock().ok();
+    items
+        .into_iter()
+        .map(|item| toml_item_with_cache(py, item, strings.as_deref_mut()))
+        .collect()
 }
 
 pub(super) fn toml_value<'py>(
@@ -116,6 +108,14 @@ pub(super) fn toml_value<'py>(
 }
 
 fn toml_item<'py>(py: Python<'py>, item: &TomlItem<'_>) -> PyResult<Bound<'py, PyAny>> {
+    toml_item_with_cache(py, item, None)
+}
+
+fn toml_item_with_cache<'py>(
+    py: Python<'py>,
+    item: &TomlItem<'_>,
+    mut strings: Option<&mut KeyCache>,
+) -> PyResult<Bound<'py, PyAny>> {
     build_python(py, item, |item| {
         Ok(match item.value() {
             TomlValue::String(text) => Expanded::Value(text.into_bound_py_any(py)?),
@@ -130,7 +130,7 @@ fn toml_item<'py>(py: Python<'py>, item: &TomlItem<'_>) -> PyResult<Bound<'py, P
                 table
                     .entries()
                     .iter()
-                    .map(|(key, child)| (key.name, child))
+                    .map(|(key, child)| (python_key(py, key.name, strings.as_deref_mut()), child))
                     .collect(),
             ),
         })

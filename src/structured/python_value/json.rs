@@ -9,6 +9,7 @@ use crate::{Match, StructuredMode};
 use super::unreadable;
 
 mod builder;
+pub(super) use builder::{KEYS, KeyCache, MAX_CACHED_KEY_LEN};
 mod number;
 pub(super) mod selection;
 

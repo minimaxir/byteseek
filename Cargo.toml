@@ -130,6 +130,8 @@ lto = "fat"
 rustix = { version = "1", optional = true, features = ["process", "stdio", "termios"] }
 
 [dev-dependencies]
+# TOML parsers that reading values is compared with.
+basic-toml = "0.1.10"
 criterion = { version = "0.8.2", features = ["html_reports"] }
 grep-searcher = "0.1.18"
 # Tracks the peak of allocated bytes for the memory comparison benchmark.
@@ -138,6 +140,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 # JSON parser that reading values is compared with.
 sonic-rs = "0.5.12"
 tempfile = "3.27.0"
+toml = "1.2.3"
 # Searches with tables of edits, which fuzzy search is compared with.
 triple_accel = "0.4.0"
 # Reports the peak resident set size of the command-line tools the benchmarks run.
@@ -193,4 +196,8 @@ harness = false
 
 [[bench]]
 name = "json_values_comparison"
+harness = false
+
+[[bench]]
+name = "toml_values_comparison"
 harness = false
