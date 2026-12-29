@@ -105,7 +105,7 @@ pub(crate) fn json_stream_value(
     content_end: usize,
 ) -> Option<((usize, usize), usize)> {
     let end = skip_value(bytes, start);
-    (end > start).then(|| {
+    (end > start && is_apart(bytes, start, end)).then(|| {
         (
             (start, end.min(content_end)),
             skip_ws(bytes, end).min(content_end),
@@ -134,12 +134,22 @@ pub(crate) fn json_line_value_start(bytes: &[u8], target: usize) -> Option<usize
     Some(skip_ws(bytes, line)).filter(|&start| start < bytes.len())
 }
 
+/// Whether the value at `start..end` is told apart from what follows it: `null` and `1` aren't
+/// in `null1`.
+fn is_apart(bytes: &[u8], start: usize, end: usize) -> bool {
+    matches!(bytes[start], b'{' | b'[' | b'"')
+        || bytes
+            .get(end)
+            .is_none_or(|next| matches!(next, b' ' | b'\t' | b'\n' | b'\r' | b'{' | b'[' | b'"'))
+}
+
 /// Returns where the JSON value at `start` ends if it ends by `limit`.
 fn value_end_within(bytes: &[u8], start: usize, limit: usize) -> Option<usize> {
     match *bytes.get(start)? {
         b'{' => container_end_within(bytes, start, (b'{', b'}'), limit),
         b'[' => container_end_within(bytes, start, (b'[', b']'), limit),
-        _ => Some(skip_value(bytes, start)).filter(|&end| start < end && end <= limit),
+        _ => Some(skip_value(bytes, start))
+            .filter(|&end| start < end && end <= limit && is_apart(bytes, start, end)),
     }
 }
 
@@ -494,4 +504,4 @@ fn unescape_json_string(inner: &[u8]) -> String {
 }
 
 /// Result from scanning all values in a JSON document.
-pub(crate) use collection::{HitPath, ScalarHit as JsonScalarHit};
+pub(crate) use collection::{Checked, HitPath, ScalarHit as JsonScalarHit};

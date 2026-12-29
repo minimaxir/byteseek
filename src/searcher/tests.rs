@@ -1,6 +1,6 @@
 use super::parallel::{boundary_is_safe, line_split_points};
 use super::{Engine, SearchConfig, Searcher};
-use crate::{CaseMode, Match};
+use crate::{CaseMode, Match, SearchError, StructuredMode};
 
 #[test]
 fn non_overlapping_parallel_search_uses_semantics_safe_splits() {
@@ -623,4 +623,117 @@ fn line_splits_skip_the_targets_that_a_long_line_covers() {
     );
     assert_eq!(line_split_points(long.as_bytes(), 10), [0, 60]);
     assert_eq!(line_split_points(b"a\nb\n", 2), [0, 4]);
+}
+
+fn json_searcher(pattern: &str) -> Searcher {
+    let config = SearchConfig::builder()
+        .structured_mode(Some(StructuredMode::Json))
+        .build();
+    Searcher::new([pattern], config).expect("pattern compiles")
+}
+
+#[test]
+fn structured_values_are_read_in_document_order() {
+    let text = r#"{"items":[{"name":"é\n","n":2},{"name":"b","n":null}]}"#;
+
+    let names: Vec<String> = json_searcher("$.items[*].name")
+        .find_structured_values(text)
+        .expect("names are strings");
+    let numbers: Vec<Option<u64>> = json_searcher("$.items[*].n")
+        .find_structured_values(text)
+        .expect("numbers are optional");
+    let lines: Vec<u64> = json_searcher("$.n")
+        .find_structured_values("{\"n\":1}\n{\"n\":2}\n")
+        .expect("JSON Lines are read");
+
+    assert_eq!(names, ["é\n", "b"]);
+    assert_eq!(numbers, [Some(2), None]);
+    assert_eq!(lines, [1, 2]);
+}
+
+#[test]
+fn many_structured_values_are_read_like_few() {
+    let numbers: Vec<usize> = (0..4 * super::VALUES_TASK_COST / super::VALUE_COST).collect();
+    let text = serde_json::to_string(&numbers).expect("numbers serialize");
+    let searcher = json_searcher("$[*]");
+
+    let values: Vec<usize> = searcher
+        .find_structured_values(&text)
+        .expect("numbers are read");
+    let error = searcher
+        .find_structured_values::<u8>(&text)
+        .expect_err("256 is too large");
+
+    assert_eq!(values, numbers);
+    let start = text.find("256").expect("256 is in the list");
+    let position = format!("bytes {start}..{}", start + 3);
+    assert!(error.to_string().contains(&position), "{error}");
+}
+
+#[test]
+fn structured_values_need_json() {
+    let yaml = SearchConfig::builder()
+        .structured_mode(Some(StructuredMode::Yaml))
+        .build();
+    let read = |config| {
+        Searcher::new(["$.a"], config)
+            .expect("pattern compiles")
+            .find_structured_values::<u64>("a: 1")
+    };
+
+    assert!(matches!(
+        read(yaml),
+        Err(SearchError::StructuredParse {
+            mode: StructuredMode::Yaml,
+            ..
+        })
+    ));
+    assert_eq!(
+        read(SearchConfig::default()),
+        Err(SearchError::StructuredModeDisabled)
+    );
+}
+
+#[test]
+fn structured_values_come_from_valid_json_only() {
+    let filler = r#"{"a":1,"text":"\"é\"]"},"#.repeat(60_000);
+    let invalid = [
+        "[1 2]",
+        "[1,]",
+        "[,1]",
+        r#"{"b":1,}"#,
+        r#"{"b" 1}"#,
+        r#"{"b":1 "c":2}"#,
+        r#"{"b":1,"b":2}"#,
+        "01",
+        "1.",
+        "-",
+        "1e400",
+        "tru",
+        "NaN",
+        r#""\x""#,
+        r#""\ud800""#,
+        "\"\u{1}\"",
+        "'b'",
+        "\u{feff}1",
+        "]",
+    ];
+    for pattern in ["$.a", "$..a", "$.a > 0", "$.nowhere"] {
+        let searcher = json_searcher(pattern);
+        let read = |text: &str| searcher.find_structured_values::<u64>(text);
+
+        for value in invalid {
+            for text in [
+                format!(r#"{{"b":{value},"a":1}}"#),
+                format!(r#"{{"a":1,"b":{value}}}"#),
+                format!("{{\"a\":1}}\n{{\"a\":1,\"b\":{value}}}"),
+                format!(r#"{{"b":[{filler}{value}],"a":1}}"#),
+            ] {
+                assert!(read(&text).is_err(), "{pattern} in JSON with {value}");
+            }
+        }
+        for text in ["{\"a\":1}\u{feff}{\"a\":1}", "null1", "[1]true[2]false0"] {
+            assert!(read(text).is_err(), "{pattern} in {text}");
+        }
+    }
 }

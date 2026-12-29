@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use libyaml_safer::ScalarStyle as YamlScalarStyle;
 
+use super::json_marks::select::is_valid_json;
 use super::objects::PredicateObjects;
 use super::path::{format_path_from_segments, yaml_event_navigate, yaml_tree_navigate};
 use super::predicate::{
@@ -803,6 +804,7 @@ impl StructuredEngine {
                 // Values before the last end where their brackets close, and are whole unless torn.
                 && ((following < bytes.len() && !may_hold_lines(document.as_bytes()))
                     || is_whole_json(document.as_bytes()))
+                && (P::TRUSTS_JSON || is_valid_json(document))
                 && if lazy {
                     self.fold_stream_value::<true>(document, &mut path, &mut states)
                 } else {

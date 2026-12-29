@@ -1304,13 +1304,15 @@ def test_json_predicate_objects_match_probe_cases() -> None:
         ("$.né > 1", document, [third]),
         ("$.a > 1", "", []),
         ("$.a > 1", '{"a": 2}', [{"a": 2}]),
-        ("$.a > 1", '{"a": 2, "a": 0}', [{"a": 0}]),
         ("$.a > 1", '{"a": [1, 2, 3]}', []),
-        ("$.a > 1", '{"k": {"a": 5}, "k": {"a": 0}}', [{"a": 5}]),
         ("$.a = \"x\"", '[{"a":"x"},{"a":"\\u0078"}]', [{"a": "x"}, {"a": "x"}]),
     ]
     for pattern, source, expected in cases:
         assert object_values(pattern, source) == expected
+
+    for repeated in ('{"a": 2, "a": 0}', '{"k": {"a": 5}, "k": {"a": 0}}'):
+        with pytest.raises(SearchError):
+            object_values("$.a > 1", repeated)
 
     assert object_values("$.a > 0", document, max_matches=1) == [first]
     assert object_values("$.a > 0", document, max_matches=0) == []
@@ -1580,3 +1582,39 @@ def test_structured_values_of_large_documents(path: str) -> None:
 
     assert values == [match.value() for match in searcher.find_structured(text)]
     assert len(values) == (60_000 if path == "$..deep" else 30_000)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["[1 2]", "[1,]", '{"b":1,}', '{"b":1,"b":2}', "01", "1.", "1e400", "tru", "NaN", '"\\x"',
+     '"\\ud800"', '"\x01"', "\ufeff1", "]", "[" * 127 + "]" * 127],
+)  # fmt: skip
+def test_structured_values_come_from_valid_json_only(value: str) -> None:
+    filler = '{"a":1,"text":"\\"\u00e9\\"]"},' * 200_000
+    config = SearchConfig(structured_mode="json")
+    texts = [
+        f'{{"b":{value},"a":1}}',
+        f'{{"a":1,"b":{value}}}',
+        f'{{"a":1}}\n{{"a":1,"b":{value}}}',
+        f'{{"b":[{filler}{value}],"a":1}}',
+    ]
+    assert len(texts[-1]) > 4 << 20
+
+    for text in texts:
+        for path in ("$.a", "$..a", "$.a > 0"):
+            with pytest.raises(SearchError):
+                Searcher(path, config).find_structured_values(text)
+        with pytest.raises(SearchError):
+            Searcher("$.a > 0", config).find_structured_values(text, objects=True)
+
+
+def test_json_nesting_limit_is_the_same_everywhere() -> None:
+    searcher = Searcher("$..a", SearchConfig(structured_mode="json"))
+    deepest, too_deep = ("[" * depth + "]" * depth for depth in (127, 128))
+
+    assert searcher.find_structured_values(deepest) == []
+    assert str(loads(deepest, "json")) == deepest
+    with pytest.raises(SearchError):
+        searcher.find_structured_values(too_deep)
+    with pytest.raises(SearchError):
+        loads(too_deep, "json")

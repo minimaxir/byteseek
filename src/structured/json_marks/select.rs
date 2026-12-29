@@ -6,7 +6,7 @@ use super::scan::{MAX_DEPTH, Scanner, unescape};
 use super::words::words;
 use crate::json_scanner::{PathSegment, parse_path_pattern};
 use crate::structured::{LoosePath, Stretch, StructuredEngine, with_stack_room};
-use crate::{BYTE_ORDER_MARK, Match, SearchConfig, StructuredMode};
+use crate::{Match, SearchConfig, StructuredMode};
 
 enum StepKind {
     Key(String),
@@ -371,7 +371,7 @@ impl<'a> Walk<'a> {
         depth: usize,
         mut visit: impl FnMut(&mut Self, usize) -> Option<usize>,
     ) -> Option<usize> {
-        if depth >= MAX_DEPTH - 1 {
+        if depth >= MAX_DEPTH {
             return None;
         }
         let mut next = self.scanner.marks.next();
@@ -424,7 +424,7 @@ impl<'a> Walk<'a> {
         depth: usize,
         mut visit: impl FnMut(&mut Self, usize, Cow<'a, str>) -> Option<usize>,
     ) -> Option<usize> {
-        if depth >= MAX_DEPTH - 1 {
+        if depth >= MAX_DEPTH {
             return None;
         }
         let mut next = self.scanner.marks.next();
@@ -522,12 +522,24 @@ pub(crate) fn run<'a, S: Sink<'a>>(
     Some(())
 }
 
-pub(crate) fn prepare<'a>(
+/// Whether `text` is one valid JSON document whose objects don't repeat keys. Few valid ones are
+/// taken for invalid.
+pub(crate) fn is_valid_json(text: &str) -> bool {
+    let selector = Selector {
+        steps: Vec::new(),
+        patterns: Vec::new(),
+        index_mask: 0,
+    };
+    let mut walk = make_walk(selector, text);
+    let first = walk.scanner.marks.next();
+    run(&mut walk, &mut Spans, first, 0).is_some()
+}
+
+pub(crate) fn prepare(
     engine: &StructuredEngine,
-    input: &'a str,
     config: SearchConfig,
     limit: usize,
-) -> Option<(Selector, &'a str, usize)> {
+) -> Option<Selector> {
     let allowed = SearchConfig {
         structured_mode: Some(StructuredMode::Json),
         max_matches: config.max_matches(),
@@ -536,39 +548,25 @@ pub(crate) fn prepare<'a>(
     if config != allowed || limit == 0 {
         return None;
     }
-    let selector = Selector::new(engine.select_paths()?)?;
-    let (document, offset) = input
-        .strip_prefix(BYTE_ORDER_MARK)
-        .map_or((input, 0), |rest| (rest, BYTE_ORDER_MARK.len()));
-    Some((selector, document, offset))
+    Selector::new(engine.select_paths()?)
 }
 
 pub(crate) fn span_search_json(
     engine: &StructuredEngine,
-    input: &str,
+    document: &str,
     config: SearchConfig,
     limit: usize,
 ) -> Option<Vec<Match>> {
-    let (selector, document, offset) = prepare(engine, input, config, limit)?;
-    span_search(selector, document, offset, limit)
+    span_search(prepare(engine, config, limit)?, document, limit)
 }
 
-pub(crate) fn span_search(
-    selector: Selector,
-    document: &str,
-    offset: usize,
-    limit: usize,
-) -> Option<Vec<Match>> {
+pub(crate) fn span_search(selector: Selector, document: &str, limit: usize) -> Option<Vec<Match>> {
     let mut walk = make_walk(selector, document);
     let first = walk.scanner.marks.next();
     let state = walk.selector.initial();
     let mut spans = Spans;
     with_stack_room(|| run(&mut walk, &mut spans, first, state))?;
     walk.matches.truncate(limit);
-    for matched in &mut walk.matches {
-        matched.start += offset;
-        matched.end += offset;
-    }
     Some(walk.matches)
 }
 

@@ -1072,7 +1072,7 @@ impl PySearcher {
                 };
             }
         }
-        let matches = search(py, || self.inner.try_find(source))?;
+        let matches = search(py, || self.inner.find_checked_json(source))?;
         PyList::new(py, json_values(py, source, matches)?)
     }
 

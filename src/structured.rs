@@ -23,8 +23,9 @@ use self::yaml_stream::{YamlStream, read_with_libyaml};
 use crate::StructuredPredicateHandling;
 use crate::exact::{MultiPatternEngine, SinglePatternEngine};
 use crate::json_scanner::{
-    HitPath, JsonPathBatch, ParsedPathQuery, PathSegment, SHORT_STREAM_PROBE_LEN, STREAM_PROBE_LEN,
-    has_wildcard, json_stream_extent, json_stream_of, parse_path_pattern, whole_json_escapes,
+    Checked, HitPath, JsonPathBatch, ParsedPathQuery, PathSegment, SHORT_STREAM_PROBE_LEN,
+    STREAM_PROBE_LEN, has_wildcard, json_stream_extent, json_stream_of, parse_path_pattern,
+    whole_json_escapes,
 };
 #[cfg(feature = "python")]
 use crate::json_scanner::{JsonStream, json_stream_value};
@@ -426,6 +427,16 @@ impl StructuredEngine {
         self.search_keeping::<()>(haystack, config, limit)
     }
 
+    /// Like [`Self::search_spans`], but reports all invalid JSON, also where it holds no match.
+    pub(crate) fn search_checked_spans<'a>(
+        &self,
+        haystack: &'a str,
+        config: SearchConfig,
+        limit: usize,
+    ) -> Result<Vec<StructuredMatch<'a>>, SearchError> {
+        self.search_keeping::<Checked>(haystack, config, limit)
+    }
+
     /// Searches past a leading byte order mark, which the YAML parser excludes from its
     /// offsets, then shifts match offsets back to the original haystack.
     fn search_keeping<'a, P: HitPath>(
@@ -486,13 +497,13 @@ impl StructuredEngine {
                 STREAM_PROBE_LEN
             };
             if let Some(extent) = json_stream_extent(document.as_bytes(), probe_len) {
-                return self.search_json_objects_stream(document, extent, config, limit);
+                return self.search_json_objects_stream(document, extent, limit);
             }
-            let searched = self.search_json_objects_document(document, config, limit);
+            let searched = self.search_json_objects_document(document, limit);
             if matches!(searched, Err(SearchError::StructuredParse { .. }))
                 && let Some(extent) = json_stream_of(document.as_bytes())
             {
-                return self.search_json_objects_stream(document, extent, config, limit);
+                return self.search_json_objects_stream(document, extent, limit);
             }
             searched
         })?;
@@ -504,16 +515,9 @@ impl StructuredEngine {
     fn search_json_objects_document<'a>(
         &self,
         haystack: &'a str,
-        config: SearchConfig,
         limit: usize,
     ) -> Result<Vec<StructuredMatch<'a>>, SearchError> {
-        let scans = match whole_json_escapes(haystack.as_bytes()) {
-            Some(escapes) => !self.escapes_hide_value(haystack, escapes, config),
-            None => false,
-        };
-        if !scans {
-            // Match the ordinary predicate gate. If it cannot establish one complete value,
-            // the parser supplies the same error as an ordinary search.
+        if !self::json_marks::select::is_valid_json(haystack) {
             read_json(haystack)?;
         }
         Ok(self.fast_predicate_objects(haystack, limit))
@@ -524,7 +528,6 @@ impl StructuredEngine {
         &self,
         haystack: &'a str,
         extent: JsonStream,
-        config: SearchConfig,
         limit: usize,
     ) -> Result<Vec<StructuredMatch<'a>>, SearchError> {
         let stream = &haystack[..extent.end];
@@ -548,7 +551,7 @@ impl StructuredEngine {
                     let span = spans[index].clone();
                     let document = &stream[span.clone()];
                     let mut matches = self
-                        .search_json_objects_document(document, config, usize::MAX)
+                        .search_json_objects_document(document, usize::MAX)
                         .map_err(|error| error_in_stream(error, &stream[..span.start]))?;
                     shift_matches(&mut matches, span.start);
                     found.append(&mut matches);
@@ -623,11 +626,18 @@ impl StructuredEngine {
                 None
             }
         };
+        // Several threads read a large document in parts sooner than one passes over it.
+        let one_pass =
+            haystack.len() < SPAN_WALK_MAX_LEN || !crate::profiles::has_parallel_workers();
         // The scanners assume valid JSON; one cut short, say, is the parser's to report.
         let scans = self.has_scan(config)
             && match mode {
                 StructuredMode::Json => match whole_json_escapes(haystack.as_bytes()) {
-                    Some(escapes) => !self.escapes_hide_value(haystack, escapes, config),
+                    Some(escapes) => {
+                        !self.escapes_hide_value(haystack, escapes, config)
+                            && (P::TRUSTS_JSON
+                                || (one_pass && self::json_marks::select::is_valid_json(haystack)))
+                    }
                     None => {
                         if let Some(extent) = json_stream_of(haystack.as_bytes()) {
                             return self.search_json_stream::<P>(haystack, extent, config, limit);
@@ -645,7 +655,7 @@ impl StructuredEngine {
         // Searches for one span keep to the tree search, which can stop early.
         let spans_only = mode == StructuredMode::Json && !P::KEEPS_PATH && limit > 1;
         if spans_only
-            && (haystack.len() < SPAN_WALK_MAX_LEN || !crate::profiles::has_parallel_workers())
+            && one_pass
             && let Some(matches) =
                 self::json_marks::select::span_search_json(self, haystack, config, limit)
         {

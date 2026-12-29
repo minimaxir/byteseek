@@ -134,6 +134,9 @@ criterion = { version = "0.8.2", features = ["html_reports"] }
 grep-searcher = "0.1.18"
 # Tracks the peak of allocated bytes for the memory comparison benchmark.
 peakmem-alloc = "0.3.0"
+serde = { version = "1.0.229", features = ["derive"] }
+# JSON parser that reading values is compared with.
+sonic-rs = "0.5.12"
 tempfile = "3.27.0"
 # Searches with tables of edits, which fuzzy search is compared with.
 triple_accel = "0.4.0"
@@ -186,4 +189,8 @@ harness = false
 
 [[bench]]
 name = "holmes_comparison"
+harness = false
+
+[[bench]]
+name = "json_values_comparison"
 harness = false

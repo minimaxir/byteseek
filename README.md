@@ -241,6 +241,8 @@ searcher = Searcher("$.count > 0", SearchConfig(structured_mode="json"))
 assert searcher.find_structured_values(b'{"count": 2}') == [2]
 ```
 
+Invalid JSON raises `SearchError` wherever it is in the document, and so do JSON objects that repeat a key, unlike in `loads`. In JSON Lines, documents after `max_matches` is reached may not be read. `find_structured`, `find`, and `count` don't check the parts of a JSON document that a path without wildcards skips.
+
 With `objects=True`, comparison patterns return the objects that contain a match, each once and in document order, up to `max_matches`. Every pattern must be a comparison, and strict predicate-error handling is not supported. YAML streams are always read completely, so an error in a later document is raised even after `max_matches` is reached.
 
 ```py3
@@ -284,6 +286,23 @@ for line in searcher.find_lines(&text) {
 let report = searcher.report_path("logs")?;
 println!("{}", report.render_top_files_table(10));
 ```
+
+`find_structured_values` reads the JSON values that a pattern matches into any type that implements serde's `Deserialize`:
+
+```rust
+use byteseek::{SearchConfig, Searcher, StructuredMode};
+
+let config = SearchConfig::builder()
+    .structured_mode(Some(StructuredMode::Json))
+    .build();
+let searcher = Searcher::new(["$.users[*].name"], config)?;
+
+let names: Vec<String> = searcher.find_structured_values(r#"{"users": [{"name": "Ada"}]}"#)?;
+```
+
+It searches documents of about 1 MiB and more on several threads. For smaller ones, deserializing the whole document with `serde_json` into a type that names only the needed fields is often faster.
+
+Invalid JSON is an error wherever it is in the document, and so are objects that repeat a key. `find` and `count` don't check the parts of a document that a path without wildcards skips.
 
 ## Performance
 

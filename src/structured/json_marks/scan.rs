@@ -30,7 +30,8 @@ pub enum ScanError<E> {
     Visitor(E),
 }
 
-pub(crate) const MAX_DEPTH: usize = 128;
+/// Containers that `serde_json` reads inside each other before it gives up.
+pub(crate) const MAX_DEPTH: usize = 127;
 
 /// Positions of brackets, commas, colons, both quotes of each string, and the first bytes of
 /// numbers and literals.

@@ -10,13 +10,17 @@ pub(crate) use lines::{LineVisit, MatchedLine};
 pub(crate) use parallel::line_split_points;
 pub(crate) use paths::ScannedTextFile;
 
+use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
+use serde::de::DeserializeOwned;
+
 use crate::approx::ApproximateEngine;
 use crate::boolean_query::BooleanQueryEngine;
 use crate::exact::{BlockPlan, MultiPatternEngine, PairScanner, SinglePatternEngine};
 use crate::regex::{Reach, RegexEngine};
 use crate::structured::StructuredEngine;
 use crate::{
-    CaseMode, Match, SearchConfig, SearchError, StructuredMatch, effective_limit, normalize_pattern,
+    CaseMode, Match, SearchConfig, SearchError, StructuredMatch, StructuredMode, effective_limit,
+    normalize_pattern,
 };
 
 /// High-performance matcher for one or many patterns, literal unless configured otherwise.
@@ -490,6 +494,91 @@ impl Searcher {
         }
     }
 
+    /// Reads the JSON values that the structured patterns match in `text`.
+    ///
+    /// Documents of about 1 MiB and more are searched on several threads. For smaller ones,
+    /// deserializing the whole document into a type that names only the needed fields is
+    /// often faster.
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - JSON document or JSON Lines to search
+    ///
+    /// # Returns
+    ///
+    /// The values in the order of [`Self::try_find`], up to the configured match limit
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::StructuredModeDisabled`] without a structured mode, and
+    /// [`SearchError::StructuredParse`] for YAML and TOML, for invalid documents, and for the
+    /// first value that doesn't deserialize into `T`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use byteseek::{SearchConfig, Searcher, StructuredMode};
+    ///
+    /// let config = SearchConfig::builder()
+    ///     .structured_mode(Some(StructuredMode::Json))
+    ///     .build();
+    /// let searcher = Searcher::new(["$.users[*].name"], config)?;
+    /// let text = r#"{"users": [{"id": 1, "name": "Ada"}, {"id": 2, "name": "Lin"}]}"#;
+    ///
+    /// let names: Vec<String> = searcher.find_structured_values(text)?;
+    /// assert_eq!(names, ["Ada", "Lin"]);
+    /// # Ok::<(), byteseek::SearchError>(())
+    /// ```
+    pub fn find_structured_values<T>(&self, text: &str) -> Result<Vec<T>, SearchError>
+    where
+        T: DeserializeOwned + Send,
+    {
+        let mode = self
+            .config
+            .structured_mode()
+            .ok_or(SearchError::StructuredModeDisabled)?;
+        let parse_error = |message| SearchError::StructuredParse { mode, message };
+        if mode != StructuredMode::Json {
+            return Err(parse_error("only JSON values can be read".to_owned()));
+        }
+
+        let matches = self.find_checked_json(text)?;
+        let read = |&Match { start, end, .. }: &Match| {
+            serde_json::from_str(&text[start..end]).map_err(|error| {
+                parse_error(format!(
+                    "can't read the value at bytes {start}..{end}: {error}"
+                ))
+            })
+        };
+        let cost: usize = matches
+            .iter()
+            .map(|matched| VALUE_COST + matched.end - matched.start)
+            .sum();
+        let tasks = cost / VALUES_TASK_COST;
+        // On an error, reading in order finds the first one.
+        if tasks > 1
+            && let Ok(values) = matches
+                .par_iter()
+                .with_min_len(matches.len().div_ceil(tasks))
+                .map(read)
+                .collect::<Result<_, _>>()
+        {
+            return Ok(values);
+        }
+        matches.iter().map(read).collect()
+    }
+
+    /// Finds structured matches in `text` like [`Self::try_find`], but reports all invalid JSON.
+    pub(crate) fn find_checked_json(&self, text: &str) -> Result<Vec<Match>, SearchError> {
+        let Engine::Structured(engine) = &self.engine else {
+            return Err(SearchError::StructuredModeDisabled);
+        };
+        let limit = effective_limit(self.config.max_matches(), None);
+        engine
+            .search_checked_spans(text, self.config, limit)
+            .map(match_spans)
+    }
+
     /// Returns the structured engine used by tree-based object searches.
     #[cfg(feature = "python")]
     pub(crate) fn structured_engine(&self) -> Option<&StructuredEngine> {
@@ -516,15 +605,9 @@ impl Searcher {
         };
         let config = self.config();
         let limit = effective_limit(config.max_matches(), None);
-        let matches = engine.search_json_objects(haystack, config, limit)?;
-        Ok(matches
-            .into_iter()
-            .map(|matched| Match {
-                start: matched.start,
-                end: matched.end,
-                pattern_index: matched.pattern_index,
-            })
-            .collect())
+        engine
+            .search_json_objects(haystack, config, limit)
+            .map(match_spans)
     }
 
     /// Finds up to `limit` structured matches in `lines`, whole lines of longer JSON Lines, on
@@ -660,6 +743,12 @@ impl Searcher {
     }
 }
 
+/// Cost of reading any JSON value, as the number of bytes that take the same time.
+const VALUE_COST: usize = 16;
+/// Least cost of the JSON values that one task reads. Smaller tasks wake up more threads than
+/// they gain from.
+const VALUES_TASK_COST: usize = 256 << 10;
+
 /// Runs a structured search and keeps only match spans.
 fn structured_spans(
     engine: &StructuredEngine,
@@ -667,14 +756,18 @@ fn structured_spans(
     config: SearchConfig,
     limit: usize,
 ) -> Result<Vec<Match>, SearchError> {
-    engine.search_spans(haystack, config, limit).map(|matches| {
-        matches
-            .into_iter()
-            .map(|matched| Match {
-                start: matched.start,
-                end: matched.end,
-                pattern_index: matched.pattern_index,
-            })
-            .collect()
-    })
+    engine
+        .search_spans(haystack, config, limit)
+        .map(match_spans)
+}
+
+fn match_spans(matches: Vec<StructuredMatch<'_>>) -> Vec<Match> {
+    matches
+        .into_iter()
+        .map(|matched| Match {
+            start: matched.start,
+            end: matched.end,
+            pattern_index: matched.pattern_index,
+        })
+        .collect()
 }

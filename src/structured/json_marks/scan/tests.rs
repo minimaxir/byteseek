@@ -317,7 +317,7 @@ fn depth_over_limit(text: &str) -> bool {
                 b'"' => in_string = true,
                 b'[' | b'{' => {
                     depth += 1;
-                    if depth > 128 {
+                    if depth > MAX_DEPTH {
                         return true;
                     }
                 }

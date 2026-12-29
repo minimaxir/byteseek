@@ -4,7 +4,7 @@ use super::builder::{self, KeyCache};
 use super::json_value;
 use crate::structured::json_marks::select::{Sink, Walk, make_walk, prepare, run, span_search};
 use crate::structured::{StructuredEngine, with_stack_room};
-use crate::{Match, SearchConfig};
+use crate::{BYTE_ORDER_MARK, Match, SearchConfig};
 
 pub(crate) enum SelectionValue<'py> {
     Span(Match),
@@ -46,8 +46,7 @@ impl<'a, 'py, 'cache> Sink<'a> for Values<'py, 'cache> {
         }
         let container = matches!(walk.byte(at), Some(b'{' | b'['));
         if !container || state == 0 {
-            // The scanner counts its root separately from the walk's depth.
-            let end = walk.scanner.value(&mut self.builder, at, depth + 1).ok()?;
+            let end = walk.scanner.value(&mut self.builder, at, depth).ok()?;
             let value = self.builder.finish_value().ok()?;
             self.results.push(SelectionValue::Value(value));
             return Some(end);
@@ -93,9 +92,15 @@ pub(crate) fn select<'py>(
     config: SearchConfig,
     limit: usize,
 ) -> Option<Selection<'py>> {
-    let (selector, document, offset) = prepare(engine, input, config, limit)?;
+    let selector = prepare(engine, config, limit)?;
+    let document = input.strip_prefix(BYTE_ORDER_MARK).unwrap_or(input);
+    let offset = input.len() - document.len();
     if selector.patterns.len() != 1 {
-        let matches = py.detach(|| span_search(selector, document, offset, limit))?;
+        let mut matches = py.detach(|| span_search(selector, document, limit))?;
+        for matched in &mut matches {
+            matched.start += offset;
+            matched.end += offset;
+        }
         return Some(Selection::Spans(matches));
     }
     let mut walk = make_walk(selector, document);

@@ -78,18 +78,12 @@ impl StructuredEngine {
     /// Searches a large JSON document for spans, splitting arrays without reading their trees.
     pub(super) fn search_json_parts_spans<'t>(
         &self,
-        input: &'t str,
+        document: &'t str,
         config: SearchConfig,
         limit: usize,
     ) -> Option<Result<Vec<StructuredMatch<'t>>, SearchError>> {
-        let (selector, document, offset) = prepare(self, input, config, limit)?;
+        let selector = prepare(self, config, limit)?;
         self.search_json_parts(document, config, limit, Some(selector))
-            .map(|result| {
-                result.map(|mut found| {
-                    super::shift_matches(&mut found, offset);
-                    found
-                })
-            })
     }
 
     /// Searches the large JSON document `haystack` in parts, those of an array in parallel.
