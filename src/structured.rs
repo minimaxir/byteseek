@@ -58,6 +58,8 @@ mod objects;
 mod path;
 mod predicate;
 #[cfg(feature = "python")]
+pub(crate) mod python_dump;
+#[cfg(feature = "python")]
 pub(crate) mod python_value;
 #[cfg(feature = "cli")]
 mod resolved;

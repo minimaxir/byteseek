@@ -4,6 +4,7 @@
 
 use std::env;
 use std::io::{self, IsTerminal};
+use std::sync::OnceLock;
 
 use terminal_colorsaurus::{QueryOptions, color_palette};
 
@@ -150,12 +151,17 @@ fn in_foreground() -> bool {
 }
 
 impl Theme {
-    /// The theme for stdout, which asks the terminal for its colors if there will be color.
-    pub fn for_stdout(choice: ColorChoice) -> Self {
-        let terminal = io::stdout().is_terminal();
+    /// Ends the look that [`Self::codes`] start.
+    pub const RESET: &str = "\x1b[0m";
+
+    /// The theme for stdout, `terminal` saying whether it is one. The first call that will
+    /// have color asks the terminal for its colors.
+    pub fn for_stdout(choice: ColorChoice, terminal: bool) -> Self {
+        static PAGE: OnceLock<Option<Page>> = OnceLock::new();
+
         let depth = detect(choice, terminal);
         let fits = terminal && matches!(depth, Depth::EightBit | Depth::TrueColor);
-        Self::new(depth, fits.then(Page::ask).flatten())
+        Self::new(depth, fits.then(|| *PAGE.get_or_init(Page::ask)).flatten())
     }
 
     fn new(depth: Depth, page: Option<Page>) -> Self {
@@ -228,9 +234,9 @@ impl Theme {
         theme
     }
 
-    /// Writes `text` in `ink`, resetting the look after it.
-    pub fn paint(&self, out: &mut Vec<u8>, ink: Ink, text: &str) {
-        let start = match ink {
+    /// The escapes that start `ink`, or none if it has no look of its own.
+    pub fn codes(&self, ink: Ink) -> &str {
+        match ink {
             Ink::Plain => "",
             Ink::Strong => &self.strong,
             Ink::Quiet => &self.quiet,
@@ -238,14 +244,19 @@ impl Theme {
             Ink::Alert => &self.alert,
             Ink::Match(pattern) => &self.matches[pattern % LOOKS],
             Ink::Bar(pattern) => &self.bars[pattern % HUES],
-        };
+        }
+    }
+
+    /// Writes `text` in `ink`, resetting the look after it.
+    pub fn paint(&self, out: &mut Vec<u8>, ink: Ink, text: &str) {
+        let start = self.codes(ink);
         if start.is_empty() || text.is_empty() {
             out.extend_from_slice(text.as_bytes());
             return;
         }
         out.extend_from_slice(start.as_bytes());
         out.extend_from_slice(text.as_bytes());
-        out.extend_from_slice(b"\x1b[0m");
+        out.extend_from_slice(Self::RESET.as_bytes());
     }
 }
 

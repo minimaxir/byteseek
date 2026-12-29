@@ -14,8 +14,11 @@ use pyo3::types::{
 };
 use smallvec::SmallVec;
 
+use crate::cli::args::ColorChoice;
+use crate::cli::style::Theme;
 use crate::profiles::has_parallel_workers;
 use crate::structured::SPAN_WALK_MAX_LEN;
+use crate::structured::python_dump::{self, Style};
 use crate::structured::python_value::{
     ContextState, DocumentSource, MatchValue, NodeContext, Selection, document_value, json_values,
     node_value, selection_values, toml_objects, toml_values, yaml_objects, yaml_values_from_text,
@@ -1171,6 +1174,20 @@ pub(crate) fn to_python_error(error: crate::SearchError) -> PyErr {
     }
 }
 
+/// Reads a `StructuredMode` or its value.
+fn structured_mode(mode: &Bound<'_, PyAny>) -> PyResult<StructuredMode> {
+    if let Ok(text) = mode.cast::<PyString>() {
+        match text.to_str() {
+            Ok("json") => Ok(StructuredMode::Json),
+            Ok("yaml") => Ok(StructuredMode::Yaml),
+            Ok("toml") => Ok(StructuredMode::Toml),
+            _ => StructuredMode::from_python(mode),
+        }
+    } else {
+        StructuredMode::from_python(mode)
+    }
+}
+
 /// Parses one complete JSON, YAML, or TOML document into its Python value.
 ///
 /// Raises `SearchError` when byte input is not valid UTF-8, the document cannot be parsed, or a
@@ -1184,18 +1201,58 @@ fn loads<'py>(
     data: SearchText,
     mode: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let mode = if let Ok(text) = mode.cast::<PyString>() {
-        match text.to_str() {
-            Ok("json") => StructuredMode::Json,
-            Ok("yaml") => StructuredMode::Yaml,
-            Ok("toml") => StructuredMode::Toml,
-            _ => StructuredMode::from_python(mode)?,
-        }
-    } else {
-        StructuredMode::from_python(mode)?
-    };
+    let mode = structured_mode(mode)?;
     let text = data.text(py)?;
     document_value(py, mode, text)
+}
+
+/// Writes a Python value as a JSON, YAML, or TOML document.
+///
+/// Raises `TypeError` for types that the format has nothing for, and `ValueError` for values
+/// it can't hold and for values that contain themselves or are nested too deeply.
+#[pyfunction]
+#[pyo3(signature = (value, mode, *, indent=None, sort_keys=false, default=None))]
+fn dumps<'py>(
+    value: &Bound<'py, PyAny>,
+    mode: &Bound<'py, PyAny>,
+    indent: Option<usize>,
+    sort_keys: bool,
+    default: Option<Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyString>> {
+    let style = Style {
+        theme: None,
+        indent,
+        sort_keys,
+        default,
+    };
+    python_dump::dump(value, structured_mode(mode)?, &style)
+}
+
+/// Like `dumps`, but laid out for reading, in color if `sys.stdout` is a terminal that has it.
+///
+/// Raises the same errors.
+#[pyfunction]
+#[pyo3(signature = (value, mode, *, sort_keys=false, default=None))]
+fn pdumps<'py>(
+    value: &Bound<'py, PyAny>,
+    mode: &Bound<'py, PyAny>,
+    sort_keys: bool,
+    default: Option<Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyString>> {
+    let mode = structured_mode(mode)?;
+    // Python may write somewhere else than the process does, as in notebooks and tests.
+    let stdout = value.py().import("sys")?.getattr("stdout")?;
+    let terminal = stdout
+        .call_method0("isatty")
+        .and_then(|answer| answer.is_truthy())
+        .unwrap_or(false);
+    let style = Style {
+        theme: Some(&Theme::for_stdout(ColorChoice::Auto, terminal)),
+        indent: (mode == StructuredMode::Json).then_some(2),
+        sort_keys,
+        default,
+    };
+    python_dump::dump(value, mode, &style)
 }
 
 /// Runs the `byteseek` command line on `args`, the arguments after the program name, without
@@ -1216,6 +1273,8 @@ fn byteseek(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PySearchConfig>()?;
     module.add_class::<PySearcher>()?;
     module.add_function(wrap_pyfunction!(loads, module)?)?;
+    module.add_function(wrap_pyfunction!(dumps, module)?)?;
+    module.add_function(wrap_pyfunction!(pdumps, module)?)?;
     module.add_function(wrap_pyfunction!(run_cli, module)?)?;
     Ok(())
 }

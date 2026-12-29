@@ -260,6 +260,35 @@ for mode, data in documents:
 
 Invalid UTF-8 and invalid documents raise `byteseek.SearchError`, a `ValueError` with location information. Invalid patterns or options raise `ValueError`. JSON integers beyond 64 bits become floats, and JSON and YAML timestamps remain strings. YAML aliases are independent copies, unknown tags are ignored, `!!binary` becomes `bytes`, merges are applied, and integers retain arbitrary precision. In YAML, `0755` is `755`, while `0o755` is `493`; `yes`, `no`, `on`, and `off` are booleans, and keys are always text. TOML dates and times become `datetime`, `date`, or `time` objects, truncated to microseconds.
 
+#### Writing structured values
+
+`byteseek.dumps(value, mode)` writes a value as a JSON, YAML, or TOML document and returns it as a `str`, like `json.dumps`. It has the same `indent`, `sort_keys`, and `default` options, and like `orjson.dumps` it also writes dataclasses, enum members, UUIDs, dates, and times:
+
+```py3
+from decimal import Decimal
+from pathlib import Path
+
+import byteseek
+
+config = byteseek.loads('name = "api"\nports = [80, 443]\n', "toml")
+assert byteseek.dumps(config, "json") == '{"name":"api","ports":[80,443]}'
+assert byteseek.dumps(config, "yaml") == "name: api\nports:\n  - 80\n  - 443\n"
+
+with open("config.json", "w", encoding="utf-8") as file:
+    file.write(byteseek.dumps(config, "json", indent=2, sort_keys=True))
+
+# `default` turns other types into ones that can be written.
+byteseek.dumps({"path": Path("a.txt"), "price": Decimal("1.50")}, "yaml", default=str)
+```
+
+`loads` reads back what `dumps` writes, except that tuples become lists, keys become text, and dates and times become text in JSON and YAML. As with orjson, JSON has no spaces unless it is indented, text is not escaped to ASCII, and NaN becomes `null`. YAML quotes text that a parser could take for something else, such as `"no"` or `"0755"`, and keeps text of several lines as such. `indent` is only for JSON. What a format can't hold is an error, such as `None` in TOML.
+
+`byteseek.pdumps(value, mode)` does the same for `print`. On a terminal, it has the look of the command line's `--pretty`; elsewhere, it has no colors:
+
+```py3
+print(byteseek.pdumps(config, "json"))
+```
+
 View the [Jupyter Notebook](notebooks/byteseek_demo.ipynb) for more examples.
 
 ### Rust

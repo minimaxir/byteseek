@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import date, datetime, time
 from os import PathLike
 from typing import Any, ClassVar, Literal, TypeAlias, final
@@ -238,6 +238,45 @@ def loads(data: _TextInput, mode: _StructuredMode) -> _StructuredValue:
     Raises `SearchError` when byte input is not valid UTF-8, the document cannot be parsed, or a
     JSON number is out of range. YAML input must contain one document; TOML input returns a `dict`. Value conversion can
     raise `ValueError`. A Python `str` containing a lone surrogate raises `UnicodeEncodeError`."""
+
+def dumps(
+    value: Any,
+    mode: _StructuredMode,
+    *,
+    indent: int | None = None,
+    sort_keys: bool = False,
+    default: Callable[[Any], Any] | None = None,
+) -> str:
+    """Writes a value as a JSON, YAML, or TOML document, which `loads` reads back.
+
+    The options are those of `json.dumps`: `indent` puts each JSON entry on a line of its own,
+    `sort_keys` writes keys in order, and `default` is called with a value of a type that isn't
+    supported and returns one to write instead, such as `default=str`. As in orjson, JSON
+    without `indent` has no spaces, text is not escaped to ASCII, and NaN becomes `null`.
+
+    YAML quotes text that some parser could take for something else, and keeps the lines of
+    text that has several. TOML puts tables after the other values of their table.
+
+    Tuples become lists, and keys that are numbers, booleans, or `None` become text. Dates and
+    times become text in JSON, dataclasses become their public fields, enum members their
+    values, and UUIDs text. `bytes` can only be written as YAML. Raises `TypeError` for other
+    types, and `ValueError` for what a format can't hold, such as `None` in TOML, and for
+    values that contain themselves or are nested deeper than `loads` reads."""
+
+def pdumps(
+    value: Any,
+    mode: _StructuredMode,
+    *,
+    sort_keys: bool = False,
+    default: Callable[[Any], Any] | None = None,
+) -> str:
+    """Like `dumps`, but laid out for `print`: JSON is indented, short lists stay on one line,
+    and there is no line break at the end.
+
+    If `sys.stdout` is a terminal, keys, numbers, and words such as `true` get the look that
+    the command line's `--pretty` has there, fitted to the terminal's background, so use
+    `dumps` for files. `NO_COLOR` and `FORCE_COLOR` are respected. Raises the same errors as
+    `dumps`."""
 
 @final
 class Searcher:

@@ -1,7 +1,7 @@
 //! The `byteseek` command line: literal, fuzzy, boolean, and structured search with ripgrep's
 //! options, shared by the `byteseek` binary and the Python package's console script.
 
-mod args;
+pub(crate) mod args;
 mod changed;
 mod decode;
 mod detail;
@@ -17,7 +17,7 @@ mod printer;
 mod records;
 mod report;
 mod search;
-mod style;
+pub(crate) mod style;
 mod walk;
 
 use std::env;
@@ -298,7 +298,7 @@ fn search(args: &Args) -> Result<u8> {
     };
     let terminal = io::stdout().is_terminal();
     let theme = if args.report().is_some() || (args.pretty() && printing.mode != Mode::Quiet) {
-        Theme::for_stdout(args.color())
+        Theme::for_stdout(args.color(), io::stdout().is_terminal())
     } else {
         Theme::default()
     };
