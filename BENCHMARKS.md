@@ -524,6 +524,117 @@ Median over the searches of each group.
 | `directory/json_predicate/200_files` | os.walk + json | 10.6 ms | 11.0 ms | 25.2 ms | 2.29x |
 | `directory/json_predicate/200_files` | os.walk + orjson | 10.6 ms | 11.0 ms | 16.0 ms | 1.46x |
 
+### Reading JSON, YAML, and TOML
+
+`python/benchmarks/parsing_benchmarks.py` on real documents: byteseek against loading the document with the fastest other library and picking the values out in Python. byteseek is usually faster for getting part of a document, and for YAML and TOML. For loading whole JSON documents use orjson, which is 1.25x to 1.54x as fast. byteseek builds Python values through Python's stable interface, so that one build works for every supported version, and that costs time.
+
+#### Where byteseek is slower
+
+- **Get one value:** canada.json — 1.7x slower; github_events.jsonl — 13.5x slower
+- **Get many values:** no losses
+- **Filter records:** twitter.json — 1.1x slower; github_events.json — 1.5x slower; package-lock.json — 1.9x slower; canada.json — 2.5x slower
+- **Load a whole document:** citm_catalog.json (bytes) — 1.3x slower; github_events.jsonl (bytes) — 1.3x slower; github_events.json (bytes) — 1.3x slower; canada.json (bytes) — 1.4x slower; package-lock.json (bytes) — 1.4x slower; twitter.json (bytes) — 1.5x slower; citm_catalog.json (str) — 1.3x slower; github_events.jsonl (str) — 1.3x slower; github_events.json (str) — 1.4x slower; package-lock.json (str) — 1.4x slower; canada.json (str) — 1.4x slower; twitter.json (str) — 1.5x slower
+- **Small messages:** small message (bytes) — 1.5x slower; small message (str) — 1.5x slower
+
+#### Get one value
+
+A path to one value, such as `$.search_metadata.count` in `twitter.json`. The other libraries load the document, and Python code picks the value out. In JSON Lines that is the first record, so they stop after one line.
+
+| File | Size | byteseek (ms) | byteseek on one thread (ms) | Fastest other library | Its time (ms) | Result |
+|---|---:|---:|---:|---|---:|---|
+| uv.lock | 358 KB | **0.145** | 0.150 | rtoml | 1.37 | 9.5x faster |
+| Cargo.lock | 293 KB | **0.184** | 0.193 | rtoml | 1.40 | 7.6x faster |
+| pyproject.toml | 9.22 KB | **0.00800** | 0.0110 | rtoml | 0.0480 | 5.8x faster |
+| workspace-Cargo.toml | 21.1 KB | **0.0260** | 0.0270 | rtoml | 0.147 | 5.6x faster |
+| workflow.yaml | 9.66 KB | **0.0190** | 0.0250 | ryaml | 0.0750 | 3.9x faster |
+| openapi.yaml | 539 KB | **1.39** | 1.04 | ryaml | 4.72 | 3.4x faster |
+| kubernetes.yaml | 1.8 KB | **0.00600** | 0.00800 | ryaml | 0.0190 | 3.0x faster |
+| citm_catalog.json | 1.7 MB | **0.819** | 0.794 | orjson | 1.47 | 1.8x faster |
+| package-lock.json | 599 KB | **0.389** | 0.391 | orjson | 0.694 | 1.8x faster |
+| docker-compose.yaml | 11.3 KB | **0.0510** | 0.0570 | ryaml | 0.0700 | 1.4x faster |
+| github_events.json | 65.1 KB | **0.0340** | 0.0400 | orjson | 0.0430 | 1.2x faster |
+| twitter.json | 632 KB | **0.499** | 0.494 | orjson | 0.527 | 1.1x faster |
+| canada.json | 2.3 MB | 5.99 | 1.64 | orjson | **3.50** | 1.7x slower |
+| github_events.jsonl | 5.1 MB | 0.0540 | 0.0550 | msgspec | **0.00400** | 13.5x slower |
+
+#### Get many values
+
+A path with wildcards, such as `$.statuses[*].user.screen_name`, against loading the document and a list comprehension.
+
+| File | Size | byteseek (ms) | byteseek on one thread (ms) | Fastest other library | Its time (ms) | Result |
+|---|---:|---:|---:|---|---:|---|
+| uv.lock | 358 KB | **0.147** | 0.155 | rtoml | 1.37 | 9.3x faster |
+| Cargo.lock | 293 KB | **0.239** | 0.244 | rtoml | 1.42 | 5.9x faster |
+| github_events.jsonl | 5.1 MB | **0.709** | 3.36 | orjson | 3.95 | 5.6x faster |
+| workspace-Cargo.toml | 21.1 KB | **0.0280** | 0.0320 | rtoml | 0.145 | 5.2x faster |
+| pyproject.toml | 9.22 KB | **0.0130** | 0.0180 | rtoml | 0.0460 | 3.7x faster |
+| openapi.yaml | 539 KB | **1.43** | 1.10 | ryaml | 4.73 | 3.3x faster |
+| kubernetes.yaml | 1.8 KB | **0.00600** | 0.00800 | ryaml | 0.0190 | 3.1x faster |
+| workflow.yaml | 9.66 KB | **0.0260** | 0.0310 | ryaml | 0.0810 | 3.1x faster |
+| citm_catalog.json | 1.7 MB | **0.617** | 0.608 | orjson | 1.47 | 2.4x faster |
+| package-lock.json | 599 KB | **0.370** | 0.368 | orjson | 0.727 | 2.0x faster |
+| canada.json | 2.3 MB | **2.29** | 2.22 | orjson | 4.10 | 1.8x faster |
+| github_events.json | 65.1 KB | **0.0280** | 0.0340 | orjson | 0.0440 | 1.6x faster |
+| twitter.json | 632 KB | **0.387** | 0.379 | orjson | 0.531 | 1.4x faster |
+| docker-compose.yaml | 11.3 KB | **0.0520** | 0.0560 | ryaml | 0.0680 | 1.3x faster |
+
+#### Filter records
+
+The objects that satisfy a comparison, such as `$.payload.size > 0` with `objects=True`, against loading the document and a filter in Python that knows where the records are.
+
+| File | Size | byteseek (ms) | byteseek on one thread (ms) | Fastest other library | Its time (ms) | Result |
+|---|---:|---:|---:|---|---:|---|
+| uv.lock | 358 KB | **0.213** | 0.215 | rtoml | 1.38 | 6.5x faster |
+| Cargo.lock | 293 KB | **0.338** | 0.353 | rtoml | 1.47 | 4.3x faster |
+| pyproject.toml | 9.22 KB | **0.0140** | 0.0200 | rtoml | 0.0490 | 3.4x faster |
+| workflow.yaml | 9.66 KB | **0.0300** | 0.0390 | ryaml | 0.0780 | 2.6x faster |
+| openapi.yaml | 539 KB | **2.54** | 2.20 | ryaml | 5.61 | 2.2x faster |
+| workspace-Cargo.toml | 21.1 KB | **0.0690** | 0.0780 | rtoml | 0.144 | 2.1x faster |
+| kubernetes.yaml | 1.8 KB | **0.0100** | 0.0140 | ryaml | 0.0190 | 1.9x faster |
+| docker-compose.yaml | 11.3 KB | **0.0450** | 0.0520 | ryaml | 0.0660 | 1.5x faster |
+| github_events.jsonl | 5.1 MB | **3.02** | 6.28 | orjson | 4.31 | 1.4x faster |
+| citm_catalog.json | 1.7 MB | **1.23** | 1.24 | orjson | 1.48 | 1.2x faster |
+| twitter.json | 632 KB | 0.634 | 0.642 | orjson | **0.555** | 1.1x slower |
+| github_events.json | 65.1 KB | 0.0670 | 0.0720 | orjson | **0.0440** | 1.5x slower |
+| package-lock.json | 599 KB | 1.29 | 1.30 | orjson | **0.694** | 1.9x slower |
+| canada.json | 2.3 MB | 7.31 | 7.42 | orjson | **2.87** | 2.5x slower |
+
+#### Load a whole document
+
+`byteseek.loads` against the other libraries' loaders, from `bytes`.
+
+| File | Size | byteseek (ms) | byteseek on one thread (ms) | Fastest other library | Its time (ms) | Result |
+|---|---:|---:|---:|---|---:|---|
+| uv.lock | 358 KB | **0.342** | 0.369 | rtoml | 1.36 | 4.0x faster |
+| Cargo.lock | 293 KB | **0.445** | 0.497 | rtoml | 1.34 | 3.0x faster |
+| pyproject.toml | 9.22 KB | **0.0160** | 0.0220 | rtoml | 0.0450 | 2.8x faster |
+| workspace-Cargo.toml | 21.1 KB | **0.0570** | 0.0620 | rtoml | 0.144 | 2.5x faster |
+| kubernetes.yaml | 1.8 KB | **0.00800** | 0.0120 | ryaml | 0.0180 | 2.1x faster |
+| workflow.yaml | 9.66 KB | **0.0360** | 0.0430 | ryaml | 0.0790 | 2.2x faster |
+| openapi.yaml | 539 KB | **2.14** | 2.18 | ryaml | 4.69 | 2.2x faster |
+| docker-compose.yaml | 11.3 KB | **0.0580** | 0.0690 | ryaml | 0.0700 | 1.2x faster |
+| citm_catalog.json | 1.7 MB | 1.61 | 1.64 | orjson | **1.29** | 1.3x slower |
+| github_events.jsonl | 5.1 MB | 6.84 | 6.99 | msgspec | **5.27** | 1.3x slower |
+| github_events.json | 65.1 KB | 0.0680 | 0.0700 | orjson | **0.0510** | 1.3x slower |
+| canada.json | 2.3 MB | 3.89 | 3.95 | orjson | **2.77** | 1.4x slower |
+| package-lock.json | 599 KB | 0.870 | 0.951 | orjson | **0.611** | 1.4x slower |
+| twitter.json | 632 KB | 0.816 | 0.878 | orjson | **0.531** | 1.5x slower |
+
+`str` input uses the string loader and is also benchmarked and printed; the largest absolute byteseek difference was github_events.jsonl (6.84 ms for bytes versus 9.05 ms for `str`).
+
+#### Small messages
+
+`loads` for one JSON message of 526 bytes.
+
+| File | Size | byteseek (µs) | byteseek on one thread (µs) | Fastest other library | Its time (µs) | Result |
+|---|---:|---:|---:|---|---:|---|
+| small message (bytes) | 526 B | 1.13 | 1.13 | msgspec | **0.748** | 1.5x slower |
+| small message (str) | 526 B | 1.12 | 1.14 | msgspec | **0.742** | 1.5x slower |
+
+#### How it was measured
+
+On the machine above with commit `a86256a` and Python 3.13.17: medians of 20 rounds in which the libraries take turns, with every result checked against byteseek's. Compared were `json`, orjson 3.13.0, msgspec 0.23.0, ujson 6.1.0, and pysimdjson 8.0.0 for JSON; PyYAML 6.0.5 with libyaml, ruamel.yaml 0.19.1, ryaml 0.6.1, and msgspec for YAML; and `tomllib`, tomli 2.5.0, rtoml 0.14.0, and msgspec for TOML. msgspec had no types to decode into, which makes it faster. pysimdjson was built from source with `-O3`, as its published wheel is much slower. JSON Lines are read line by line.
+
 ## Not Measured
 
 - `agrep_comparison`, as `agrep` was not installed.
@@ -535,6 +646,7 @@ Median over the searches of each group.
 cargo bench                                                 # everything that needs no download
 BYTESEEK_BENCHSUITE_DIR=<directory> cargo bench --bench ripgrep_benchsuite
 BYTESEEK_HOLMES_MEMOIRS=<834-0.txt> cargo bench --bench holmes_comparison
+python python/benchmarks/parsing_benchmarks.py --data-dir <directory>  # skips files that are missing
 ```
 
 The files at the top of those two benchmarks say where to get the data.
