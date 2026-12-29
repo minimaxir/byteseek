@@ -158,6 +158,7 @@ pub(super) fn read_with_libyaml<'t>(
     mut visit: impl FnMut(Tree<'t>) -> Result<bool, SearchError>,
 ) -> Result<(), SearchError> {
     let input = libyaml_input(&text[span.clone()]);
+    let trim_final_newline = input.len() > span.len();
     let mut parser = YamlParser::new();
     let mut bytes = input.as_bytes();
     parser.set_input_string(&mut bytes);
@@ -169,7 +170,12 @@ pub(super) fn read_with_libyaml<'t>(
         if document.nodes.is_empty() {
             return Ok(());
         }
-        if !visit(Tree::from_libyaml(document, text, (span.start, span.len())))? {
+        if !visit(Tree::from_libyaml(
+            document,
+            text,
+            (span.start, span.len()),
+            trim_final_newline,
+        ))? {
             return Ok(());
         }
     }
@@ -177,8 +183,6 @@ pub(super) fn read_with_libyaml<'t>(
 
 #[cfg(all(test, feature = "cli"))]
 mod tests {
-    use libyaml_safer::ScalarStyle;
-
     use super::*;
     use crate::json_scanner::PathSegment;
     use crate::structured::path::{yaml_event_navigate, yaml_tree_navigate};
@@ -216,7 +220,7 @@ mod tests {
     ];
 
     /// What a tree says, however its values are stored.
-    fn describe(node: NodeRef, trims: bool, out: &mut String) {
+    fn describe(node: NodeRef, out: &mut String) {
         use std::fmt::Write as _;
 
         if let NodeData::Alias(_) = node.data() {
@@ -236,23 +240,16 @@ mod tests {
         };
         let tag = node.tag().filter(|tag| !is_standard(tag));
         let span = node.span();
-        // libyaml is given the line break that a block scalar at the end lacks.
-        let scalar = node.scalar().map(|(value, style)| match style {
-            ScalarStyle::Literal | ScalarStyle::Folded if trims => {
-                (value.trim_end_matches('\n'), style)
-            }
-            _ => (value, style),
-        });
+        let scalar = node.scalar();
         write!(out, "{kind} {span:?} {scalar:?} {tag:?} (").expect("strings can be written to");
-        node.children()
-            .for_each(|child| describe(child, trims, out));
+        node.children().for_each(|child| describe(child, out));
         out.push_str(") ");
     }
 
-    fn described(tree: &Tree, text: &str) -> String {
+    fn described(tree: &Tree) -> String {
         let mut out = String::new();
         if let Some(root) = tree.root() {
-            describe(root, !text.ends_with('\n'), &mut out);
+            describe(root, &mut out);
         }
         out
     }
@@ -267,7 +264,7 @@ mod tests {
         let stream = YamlStream::new(text);
         let mut expected = Vec::new();
         let result = read_with_libyaml(text, 0..text.len(), |tree| {
-            expected.push(described(&tree, text));
+            expected.push(described(&tree));
             Ok(true)
         });
         // libyaml-safer panics at a tag right before a comma.
@@ -291,7 +288,7 @@ mod tests {
         // Documents before one that isn't valid read the same too.
         let mut documents = Vec::new();
         for tree in read.iter().flatten().filter(|tree| tree.root().is_some()) {
-            documents.push(described(tree, text));
+            documents.push(described(tree));
         }
         if read.iter().all(Option::is_some) {
             assert!(result.is_ok(), "{result:?} from libyaml for {text:?}");
@@ -351,6 +348,56 @@ mod tests {
             "properties:\n  ? ''\n  : type: array\n    items:\n      $ref: '#/x'\n  required:\n  - ''\n"
         ));
         assert!(assert_reads_as_libyaml("? key\n: value\nother: entry\n"));
+    }
+
+    #[test]
+    fn libyaml_block_scalars_do_not_keep_an_appended_line_break() {
+        fn final_scalar(text: &str) -> String {
+            let mut values = Vec::new();
+            read_with_libyaml(text, 0..text.len(), |tree| {
+                values.extend(
+                    tree.nodes()
+                        .filter_map(|node| node.scalar().map(|(value, _)| value.to_owned())),
+                );
+                Ok(true)
+            })
+            .expect("the YAML reads");
+            values.pop().expect("the document has a scalar")
+        }
+
+        for (text, expected) in [
+            ("- - '\u{2028}'\n- >\n i", "i"),
+            (" e: \n y: #\n ? é\n :\n#\n >+\n ", ""),
+            ("a: |\n  x", "x"),
+            ("a: |+\n  x", "x"),
+            ("a: |+\n  x\r", "x\n"),
+            ("a: |+\n  x\n\n  ", "x\n\n"),
+            ("a: |+\n  x\n\n", "x\n\n"),
+            ("a: |-\n  x\n\n  ", "x"),
+            ("a: >+\n  x\n  ", "x\n"),
+            ("a: >-\n  x\n\n  ", "x"),
+        ] {
+            assert_eq!(final_scalar(text), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn libyaml_indentless_sequence_ends_before_an_explicit_key() {
+        use crate::{SearchConfig, Searcher};
+
+        let text = "a:\n- x\n? t\n: y\n";
+        let config = SearchConfig::builder()
+            .structured_mode(Some(StructuredMode::Yaml))
+            .build();
+        let searcher = Searcher::new(["$.a"], config).expect("the pattern compiles");
+        let matches = searcher.find_structured(text).expect("the YAML reads");
+        assert_eq!(matches.len(), 1);
+        assert_eq!((matches[0].start, matches[0].end), (3, 7));
+        assert_eq!(matches[0].node_text, "- x\n");
+        let values: Vec<serde_json::Value> = searcher
+            .find_structured_values(text)
+            .expect("the matched sequence reads");
+        assert_eq!(values, [serde_json::json!(["x"])]);
     }
 
     #[test]

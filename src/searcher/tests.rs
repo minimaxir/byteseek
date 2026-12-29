@@ -634,6 +634,46 @@ fn json_searcher(pattern: &str) -> Searcher {
 }
 
 #[test]
+fn yaml_sequence_navigation_handles_empty_items_and_crlf_mappings() {
+    let sequence = "- first\n-\n  a: 1\n- last\n";
+    let found = yaml_searcher("$[1]")
+        .find_structured(sequence)
+        .expect("the empty item reads");
+    assert_eq!(found.len(), 1);
+    assert!(found[0].node_text.contains("a: 1"));
+    assert_eq!(
+        yaml_searcher("$[1]").find_structured_values::<serde_json::Value>(sequence),
+        Ok(vec![serde_json::json!({"a": 1})])
+    );
+    assert_eq!(
+        yaml_searcher("$[2]").find_structured_values::<String>(sequence),
+        Ok(vec!["last".to_owned()])
+    );
+
+    let nested = "a:\n- first\n-\n  b: 2\n- last\n";
+    let found = yaml_searcher("$.a[1]")
+        .find_structured(nested)
+        .expect("the nested empty item reads");
+    assert_eq!(found.len(), 1);
+    assert!(found[0].node_text.contains("b: 2"));
+    assert_eq!(
+        yaml_searcher("$.a[1]").find_structured_values::<serde_json::Value>(nested),
+        Ok(vec![serde_json::json!({"b": 2})])
+    );
+
+    let crlf = "- key:\r\n  nested: 1\r\n- next\r\n";
+    let found = yaml_searcher("$[0]")
+        .find_structured(crlf)
+        .expect("the CRLF mapping reads");
+    assert_eq!(found.len(), 1);
+    assert!(found[0].node_text.contains("key:"));
+    assert_eq!(
+        yaml_searcher("$[1]").find_structured_values::<String>(crlf),
+        Ok(vec!["next".to_owned()])
+    );
+}
+
+#[test]
 fn structured_values_are_read_in_document_order() {
     let text = r#"{"items":[{"name":"é\n","n":2},{"name":"b","n":null}]}"#;
 

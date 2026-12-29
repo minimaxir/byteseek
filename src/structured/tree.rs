@@ -244,6 +244,7 @@ impl<'t> Tree<'t> {
         document: YamlDocument,
         text: &'t str,
         (offset, len): (usize, usize),
+        trim_final_newline: bool,
     ) -> Self {
         let mut copy = Copied {
             tree: Self::with_capacity(text, document.nodes.len()),
@@ -251,11 +252,55 @@ impl<'t> Tree<'t> {
             nodes: document.nodes,
             offset,
             len,
+            trim_final_newline,
         };
         if !copy.nodes.is_empty() {
             copy.add(1);
         }
         copy.tree
+    }
+}
+
+/// libyaml-safer ends an indentless sequence after a following explicit key's `?` token.
+pub(super) fn sequence_end_before_explicit_key(text: &str, start: usize, end: usize) -> usize {
+    let bytes = text.as_bytes();
+    if end == 0 || end > bytes.len() {
+        return end;
+    }
+    let question = end - 1;
+    if bytes.get(question) != Some(&b'?')
+        || !matches!(
+            bytes.get(question + 1).copied(),
+            None | Some(b' ' | b'\t' | b'\n' | b'\r')
+        )
+    {
+        return end;
+    }
+    let line_start = text[..question].rfind('\n').map_or(0, |index| index + 1);
+    let sequence_line_start = text[..start].rfind('\n').map_or(0, |index| index + 1);
+    if !bytes[line_start..question].iter().all(|byte| *byte == b' ')
+        || question - line_start != start - sequence_line_start
+    {
+        return end;
+    }
+    question
+}
+
+/// Takes the line break off `value` that libyaml was given for a block scalar at the end of
+/// `text`, unless the scalar has it anyway.
+fn trim_block_scalar_newline(text: &str, start: usize, end: usize, value: &mut String) {
+    let original = &text[..end];
+    let header_end = original[start..].find(['\n', '\r']).unwrap_or(end - start) + start;
+    let header = &original.as_bytes()[start..header_end];
+    if value.ends_with('\n') && !header.contains(&b'-') && !text.ends_with('\r') {
+        let last = original.rsplit(['\n', '\r']).next().unwrap_or(original);
+        if last.trim().is_empty() {
+            if header.contains(&b'+') {
+                value.pop();
+            }
+        } else if value.trim_end_matches('\n').ends_with(last.trim_start()) {
+            value.pop();
+        }
     }
 }
 
@@ -276,6 +321,7 @@ struct Copied<'t> {
     tree: Tree<'t>,
     offset: usize,
     len: usize,
+    trim_final_newline: bool,
 }
 
 impl Copied<'_> {
@@ -288,15 +334,27 @@ impl Copied<'_> {
         let mark = |index: u64| {
             self.offset + usize::try_from(index).map_or(self.len, |at| at.min(self.len))
         };
+        let reaches_end = usize::try_from(node.end_mark.index).is_ok_and(|index| index >= self.len);
         let (start, end) = (mark(node.start_mark.index), mark(node.end_mark.index));
         // Definitions come before the aliases to them.
         if let Some(node) = self.indexes[at] {
             return self.tree.push_alias(start, end, Some(node));
         }
+        let end = if matches!(&node.data, YamlNodeData::Sequence { .. }) {
+            sequence_end_before_explicit_key(self.tree.text, start, end)
+        } else {
+            end
+        };
         let tag = node.tag.take();
         let (index, children) = match std::mem::take(&mut node.data) {
             YamlNodeData::NoNode => (self.tree.push_empty(start, end), Vec::new()),
-            YamlNodeData::Scalar { value, style } => {
+            YamlNodeData::Scalar { mut value, style } => {
+                if self.trim_final_newline
+                    && reaches_end
+                    && matches!(style, ScalarStyle::Literal | ScalarStyle::Folded)
+                {
+                    trim_block_scalar_newline(self.tree.text, start, end, &mut value);
+                }
                 let node = self
                     .tree
                     .push_scalar((start, end), Cow::Owned(value), style);

@@ -2,7 +2,7 @@ use libyaml_safer::{
     EventData as YamlEventData, Parser as YamlParser, ScalarStyle as YamlScalarStyle,
 };
 
-use super::tree::{NodeData, Tree};
+use super::tree::{NodeData, Tree, sequence_end_before_explicit_key};
 use super::value::{MAX_NESTING, call_libyaml, is_yaml_merge_key};
 use super::yaml_stream::{libyaml_input, yaml_nesting_error};
 use crate::SearchError;
@@ -86,6 +86,7 @@ pub(super) fn yaml_event_navigate(
         let mark =
             |index: u64| usize::try_from(index).map_or(haystack.len(), |at| at.min(haystack.len()));
         let (start, end) = (mark(event.start_mark.index), mark(event.end_mark.index));
+        let is_sequence_end = matches!(&event.data, YamlEventData::SequenceEnd);
         let opens = match &event.data {
             YamlEventData::MappingStart { .. } | YamlEventData::SequenceStart { .. } => {
                 if depth >= MAX_NESTING {
@@ -97,7 +98,14 @@ pub(super) fn yaml_event_navigate(
             YamlEventData::MappingEnd | YamlEventData::SequenceEnd => {
                 depth = depth.saturating_sub(1);
                 match (&mut target, skip_depth) {
-                    (Some((target_start, 1)), _) => return Some(Ok(Some((*target_start, end)))),
+                    (Some((target_start, 1)), _) => {
+                        let end = if is_sequence_end {
+                            sequence_end_before_explicit_key(haystack, *target_start, end)
+                        } else {
+                            end
+                        };
+                        return Some(Ok(Some((*target_start, end))));
+                    }
                     (Some((_, depth)), _) => *depth -= 1,
                     (None, 0) => return Some(Ok(None)),
                     (None, _) => skip_depth -= 1,
