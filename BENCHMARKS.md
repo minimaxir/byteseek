@@ -26,52 +26,49 @@ Most results compare the release `v0.1.1` with pull request [#2](https://github.
 | ripgrep | 16.0.0 |
 | agrep | TRE 0.9.0 |
 | Python | 3.13.18; pyahocorasick 2.3.1, orjson 3.13.0, rtoml 0.14.0, PyYAML 6.0.5 |
-| Versions | `v0.1.1` (`c094bb2`) and PR #2 (`df00538`), with the same benchmark code |
+| Versions | `v0.1.1` (`c094bb2`) and PR #2 (`df00538`; JSON with `4deec18`), with the same benchmark code |
 | Date | December 29, 2026 |
 
-Both versions were run twice, taking turns suite by suite, in the opposite order the second time. Each time is the lower median of the two runs. "Speedup" is the time of `v0.1.1` by the time of PR #2: above 1x, PR #2 is faster. Speedups from 1.2x and slowdowns over 5% are in bold. Code that is the same in both versions differed by up to 9%, so single differences below about 10% may be noise.
+Both versions were run twice, taking turns suite by suite, in the opposite order the second time. Each time is the lower median of the two runs. The JSON benchmarks of the library and of Python were run again in the same way after `4deec18`, which only changes how fast JSON is read. "Speedup" is the time of `v0.1.1` by the time of PR #2: above 1x, PR #2 is faster. Speedups from 1.2x and slowdowns over 5% are in bold. Code that is the same in both versions differed by up to 9%, so single differences below about 10% may be noise.
 
 ## Known Slowdowns
 
-38 of the 141 library benchmarks are more than 5% slower than `v0.1.1`:
+35 of the 141 library benchmarks are more than 5% slower than `v0.1.1`:
 
-- **Exact paths in JSON, up to 230x as long:** `v0.1.1` stopped at the value and only checked that the first and last bracket of the document belong together. It returned a match for `{"service":{"name":"auth"},"events":[{"a":1},{"a":2}`, for example. PR #2 first checks that all brackets of the document are closed, so the time grows with its size: 82 µs instead of 1.6 µs with 10,000 events. Other JSON searches are slower too.
+- **Exact paths in JSON, up to 127x as long:** `v0.1.1` stopped at the value and only checked that the first and last bracket of the document belong together. It returned a match for `{"service":{"name":"auth"},"events":[{"a":1},{"a":2}`, for example. PR #2 first checks that all brackets of the document are closed, so the time grows with its size: 44.2 µs instead of 1.62 µs with 10,000 events. Most other JSON searches are slower too, by less.
 - **Boolean line counts:** the lines of this synthetic log often have the terms looked for. Finding the lines instead of counting them is faster than before.
 - **Case-insensitive text beyond ASCII**, in the [comparison with ripgrep](#vs-ripgrep): `v0.1.1` only folded ASCII letters, and warned about it. PR #2 folds all of Unicode like ripgrep, and takes 10.6 ms instead of 2.7 ms.
 - **Command line:** most short searches take 0.2 to 0.4 ms longer.
 
 | Benchmark | v0.1.1 | PR #2 | Speedup |
 |---|---:|---:|---:|
-| `structured_path_limits/path_limit_1` | 349 ns | 80.3 µs | **0.0043x** |
-| `structured_path_limits/value_limit_1` | 423 ns | 80.1 µs | **0.0053x** |
-| `structured_json_lines/find_lines/10000` | 2.24 µs | 114.1 µs | **0.020x** |
-| `structured_json_find/path_value/10000` | 1.64 µs | 81.9 µs | **0.020x** |
-| `structured_json_lines/find_lines/1000` | 2.24 µs | 51.4 µs | **0.044x** |
-| `structured_json_find/path_value/1000` | 1.58 µs | 29.8 µs | **0.053x** |
-| `generalization/json_string_heavy/predicate` | 52.7 µs | 271.5 µs | **0.19x** |
-| `structured_json_find/path/10000` | 26.0 µs | 113.6 µs | **0.23x** |
-| `generalization/json_string_heavy/path_value_miss` | 53.0 µs | 210.1 µs | **0.25x** |
-| `generalization/json_string_heavy/value` | 86.4 µs | 336.1 µs | **0.26x** |
-| `generalization/json_nested_keys/value` | 97.5 µs | 234.7 µs | **0.42x** |
-| `structured_json_find/path/1000` | 26.1 µs | 54.2 µs | **0.48x** |
-| `structured_json_find/value/1000` | 35.3 µs | 71.5 µs | **0.49x** |
-| `structured_json_predicates/datetime/1000` | 65.8 µs | 121.1 µs | **0.54x** |
-| `structured_path_limits/path_unlimited_baseline` | 132.3 µs | 242.7 µs | **0.55x** |
-| `structured_json_predicates/numeric/1000` | 69.5 µs | 116.4 µs | **0.60x** |
-| `generalization/json_nested_keys/predicate` | 169.7 µs | 278.8 µs | **0.61x** |
-| `structured_json_predicates/cross_field/1000` | 57.9 µs | 90.7 µs | **0.64x** |
+| `structured_path_limits/path_limit_1` | 338 ns | 42.9 µs | **0.0079x** |
+| `structured_path_limits/value_limit_1` | 427 ns | 43.0 µs | **0.0099x** |
+| `structured_json_lines/find_lines/10000` | 2.23 µs | 67.0 µs | **0.033x** |
+| `structured_json_find/path_value/10000` | 1.62 µs | 44.2 µs | **0.037x** |
+| `structured_json_find/path_value/1000` | 1.58 µs | 20.0 µs | **0.079x** |
+| `structured_json_lines/find_lines/1000` | 2.22 µs | 20.4 µs | **0.11x** |
+| `structured_json_find/path/10000` | 25.9 µs | 65.9 µs | **0.39x** |
+| `generalization/json_string_heavy/path_value_miss` | 53.0 µs | 96.8 µs | **0.55x** |
+| `structured_path_limits/path_unlimited_baseline` | 131.7 µs | 215.7 µs | **0.61x** |
+| `generalization/json_string_heavy/value` | 86.0 µs | 138.1 µs | **0.62x** |
+| `structured_json_find/path/1000` | 25.9 µs | 40.1 µs | **0.65x** |
 | `boolean_queries/boolean_complex_line_count/120000` | 293.1 µs | 441.6 µs | **0.66x** |
+| `generalization/json_string_heavy/predicate` | 51.8 µs | 77.0 µs | **0.67x** |
+| `structured_json_find/value/1000` | 32.3 µs | 47.3 µs | **0.68x** |
 | `boolean_queries/boolean_complex_line_count/20000` | 73.2 µs | 106.5 µs | **0.69x** |
-| `structured_path_limits/value_unlimited_baseline` | 174.1 µs | 235.6 µs | **0.74x** |
+| `structured_json_predicates/cross_field/1000` | 58.9 µs | 84.5 µs | **0.70x** |
 | `boolean_queries/boolean_and_line_count/120000` | 76.8 µs | 103.4 µs | **0.74x** |
-| `structured_json_find/value/10000` | 182.3 µs | 238.6 µs | **0.76x** |
-| `structured_json_predicates/cross_field/10000` | 308.9 µs | 363.0 µs | **0.85x** |
+| `structured_json_predicates/datetime/1000` | 81.3 µs | 106.0 µs | **0.77x** |
+| `structured_json_predicates/numeric/1000` | 82.8 µs | 98.9 µs | **0.84x** |
+| `structured_json_find/value/10000` | 154.2 µs | 177.3 µs | **0.87x** |
 | `structured_toml_find/value/10000` | 213.4 µs | 242.3 µs | **0.88x** |
+| `structured_json_predicates/cross_field/10000` | 280.2 µs | 316.8 µs | **0.88x** |
 | `structured_yaml_find/path/10000` | 43.8 µs | 49.4 µs | **0.89x** |
 | `boolean_queries/baseline_and_union_line_count/120000` | 90.6 µs | 101.8 µs | **0.89x** |
+| `structured_path_limits/value_unlimited_baseline` | 150.2 µs | 168.6 µs | **0.89x** |
 | `approximate_dna_like/multi_pattern/250000` | 144.0 µs | 156.7 µs | **0.92x** |
-| `structured_json_predicates/numeric/10000` | 466.9 µs | 503.1 µs | **0.93x** |
-| `structured_json_predicates/datetime/10000` | 490.0 µs | 524.1 µs | **0.94x** |
+| `generalization/json_nested_keys/value` | 95.6 µs | 102.2 µs | **0.94x** |
 | `approach_comparison_single_thread_in_memory/byteseek/single_ascii_insensitive/20000` | 62.2 µs | 66.5 µs | **0.94x** |
 | `approach_comparison_single_thread_in_memory/byteseek/single_ascii_insensitive/120000` | 367.5 µs | 392.5 µs | **0.94x** |
 | `approach_comparison_single_thread_in_memory/byteseek/multi_ascii_insensitive/120000` | 960.2 µs | 1.02 ms | **0.94x** |
@@ -100,8 +97,8 @@ All 141 [Criterion](https://github.com/bheisler/criterion.rs) benchmarks of the 
 |---|---:|---:|---:|---:|
 | `search_bench` | 28 | 1.11x | 4 | 4 |
 | `approximate_bench` | 12 | 1.00x | 0 | 1 |
-| `structured_bench` | 46 | 0.53x | 2 | 20 |
-| `generalization_bench` | 7 | 0.43x | 0 | 6 |
+| `structured_bench` | 46 | 0.61x | 2 | 18 |
+| `generalization_bench` | 7 | 0.81x | 0 | 5 |
 | `reporting_bench` | 14 | 1.00x | 0 | 0 |
 | `file_traversal_bench` | 10 | 1.03x | 0 | 0 |
 | `approach_comparison` | 24 | 0.97x | 0 | 9 |
@@ -167,24 +164,24 @@ All 141 [Criterion](https://github.com/bheisler/criterion.rs) benchmarks of the 
 
 | Benchmark | v0.1.1 | PR #2 | Speedup |
 |---|---:|---:|---:|
-| `structured_json_find/path/1000` | 26.1 µs | 54.2 µs | **0.48x** |
-| `structured_json_find/path/10000` | 26.0 µs | 113.6 µs | **0.23x** |
-| `structured_json_find/path_value/1000` | 1.58 µs | 29.8 µs | **0.053x** |
-| `structured_json_find/path_value/10000` | 1.64 µs | 81.9 µs | **0.020x** |
-| `structured_json_find/value/1000` | 35.3 µs | 71.5 µs | **0.49x** |
-| `structured_json_find/value/10000` | 182.3 µs | 238.6 µs | **0.76x** |
-| `structured_json_lines/find_lines/1000` | 2.24 µs | 51.4 µs | **0.044x** |
-| `structured_json_lines/find_lines/10000` | 2.24 µs | 114.1 µs | **0.020x** |
-| `structured_json_predicates/cross_field/1000` | 57.9 µs | 90.7 µs | **0.64x** |
-| `structured_json_predicates/cross_field/10000` | 308.9 µs | 363.0 µs | **0.85x** |
-| `structured_json_predicates/datetime/1000` | 65.8 µs | 121.1 µs | **0.54x** |
-| `structured_json_predicates/datetime/10000` | 490.0 µs | 524.1 µs | **0.94x** |
-| `structured_json_predicates/numeric/1000` | 69.5 µs | 116.4 µs | **0.60x** |
-| `structured_json_predicates/numeric/10000` | 466.9 µs | 503.1 µs | **0.93x** |
-| `structured_path_limits/path_limit_1` | 349 ns | 80.3 µs | **0.0043x** |
-| `structured_path_limits/path_unlimited_baseline` | 132.3 µs | 242.7 µs | **0.55x** |
-| `structured_path_limits/value_limit_1` | 423 ns | 80.1 µs | **0.0053x** |
-| `structured_path_limits/value_unlimited_baseline` | 174.1 µs | 235.6 µs | **0.74x** |
+| `structured_json_find/path/1000` | 25.9 µs | 40.1 µs | **0.65x** |
+| `structured_json_find/path/10000` | 25.9 µs | 65.9 µs | **0.39x** |
+| `structured_json_find/path_value/1000` | 1.58 µs | 20.0 µs | **0.079x** |
+| `structured_json_find/path_value/10000` | 1.62 µs | 44.2 µs | **0.037x** |
+| `structured_json_find/value/1000` | 32.3 µs | 47.3 µs | **0.68x** |
+| `structured_json_find/value/10000` | 154.2 µs | 177.3 µs | **0.87x** |
+| `structured_json_lines/find_lines/1000` | 2.22 µs | 20.4 µs | **0.11x** |
+| `structured_json_lines/find_lines/10000` | 2.23 µs | 67.0 µs | **0.033x** |
+| `structured_json_predicates/cross_field/1000` | 58.9 µs | 84.5 µs | **0.70x** |
+| `structured_json_predicates/cross_field/10000` | 280.2 µs | 316.8 µs | **0.88x** |
+| `structured_json_predicates/datetime/1000` | 81.3 µs | 106.0 µs | **0.77x** |
+| `structured_json_predicates/datetime/10000` | 490.9 µs | 471.7 µs | 1.04x |
+| `structured_json_predicates/numeric/1000` | 82.8 µs | 98.9 µs | **0.84x** |
+| `structured_json_predicates/numeric/10000` | 469.9 µs | 462.7 µs | 1.02x |
+| `structured_path_limits/path_limit_1` | 338 ns | 42.9 µs | **0.0079x** |
+| `structured_path_limits/path_unlimited_baseline` | 131.7 µs | 215.7 µs | **0.61x** |
+| `structured_path_limits/value_limit_1` | 427 ns | 43.0 µs | **0.0099x** |
+| `structured_path_limits/value_unlimited_baseline` | 150.2 µs | 168.6 µs | **0.89x** |
 | `structured_toml_find/path/1000` | 8.30 µs | 8.38 µs | 0.99x |
 | `structured_toml_find/path/10000` | 8.33 µs | 8.31 µs | 1.00x |
 | `structured_toml_find/path_value/1000` | 505 ns | 506 ns | 1.00x |
@@ -221,11 +218,11 @@ All 141 [Criterion](https://github.com/bheisler/criterion.rs) benchmarks of the 
 
 | Benchmark | v0.1.1 | PR #2 | Speedup |
 |---|---:|---:|---:|
-| `generalization/json_nested_keys/predicate` | 169.7 µs | 278.8 µs | **0.61x** |
-| `generalization/json_nested_keys/value` | 97.5 µs | 234.7 µs | **0.42x** |
-| `generalization/json_string_heavy/path_value_miss` | 53.0 µs | 210.1 µs | **0.25x** |
-| `generalization/json_string_heavy/predicate` | 52.7 µs | 271.5 µs | **0.19x** |
-| `generalization/json_string_heavy/value` | 86.4 µs | 336.1 µs | **0.26x** |
+| `generalization/json_nested_keys/predicate` | 184.5 µs | 155.4 µs | 1.19x |
+| `generalization/json_nested_keys/value` | 95.6 µs | 102.2 µs | **0.94x** |
+| `generalization/json_string_heavy/path_value_miss` | 53.0 µs | 96.8 µs | **0.55x** |
+| `generalization/json_string_heavy/predicate` | 51.8 µs | 77.0 µs | **0.67x** |
+| `generalization/json_string_heavy/value` | 86.0 µs | 138.1 µs | **0.62x** |
 | `generalization/yaml_sections/predicate` | 181.1 µs | 188.2 µs | 0.96x |
 | `generalization/yaml_sections/value` | 187.0 µs | 197.7 µs | **0.95x** |
 
@@ -437,16 +434,16 @@ Typo-tolerant searches on the command line with one thread, counting lines.
 | `overlap_and_lines/line_auto_dispatch` | pyahocorasick | 36.7 ms | 37.0 ms | 91.5 ms | 2.47x |
 | `overlap_and_lines/line_parallel_workflow/1_workers` | re, thread pool | 37.9 ms | 37.6 ms | 249.3 ms | 6.62x |
 | `overlap_and_lines/line_parallel_workflow/1_workers` | pyahocorasick, thread pool | 37.9 ms | 37.6 ms | 96.5 ms | 2.57x |
-| `json/path_lookup/20000_events` | json | 545.5 µs | 1.22 ms | 13.3 ms | 10.8x |
-| `json/path_lookup/20000_events` | orjson | 545.5 µs | 1.22 ms | 7.78 ms | 6.36x |
-| `json/predicate/20000_events` | json | 3.42 ms | 4.29 ms | 14.1 ms | 3.29x |
-| `json/predicate/20000_events` | orjson | 3.42 ms | 4.29 ms | 8.69 ms | 2.02x |
-| `json/text_search/20000_events` | json | 977.5 µs | 1.65 ms | 34.9 ms | 21.2x |
-| `json/text_search/20000_events` | orjson | 977.5 µs | 1.65 ms | 29.5 ms | 17.9x |
-| `json/text_search_every_event/20000_events` | json | 8.16 ms | 9.29 ms | 51.7 ms | 5.56x |
-| `json/text_search_every_event/20000_events` | orjson | 8.16 ms | 9.29 ms | 46.6 ms | 5.02x |
-| `jsonl/predicate/100000_records` | json | 9.43 ms | 10.4 ms | 80.2 ms | 7.72x |
-| `jsonl/predicate/100000_records` | orjson | 9.43 ms | 10.4 ms | 30.0 ms | 2.89x |
+| `json/path_lookup/20000_events` | json | 546.1 µs | 901.0 µs | 13.7 ms | 15.2x |
+| `json/path_lookup/20000_events` | orjson | 546.1 µs | 901.0 µs | 8.19 ms | 9.09x |
+| `json/predicate/20000_events` | json | 3.51 ms | 4.20 ms | 14.4 ms | 3.44x |
+| `json/predicate/20000_events` | orjson | 3.51 ms | 4.20 ms | 8.73 ms | 2.08x |
+| `json/text_search/20000_events` | json | 979.6 µs | 1.28 ms | 35.1 ms | 27.3x |
+| `json/text_search/20000_events` | orjson | 979.6 µs | 1.28 ms | 29.5 ms | 23.0x |
+| `json/text_search_every_event/20000_events` | json | 8.18 ms | 9.43 ms | 52.4 ms | 5.56x |
+| `json/text_search_every_event/20000_events` | orjson | 8.18 ms | 9.43 ms | 47.2 ms | 5.00x |
+| `jsonl/predicate/100000_records` | json | 9.50 ms | 10.2 ms | 79.9 ms | 7.84x |
+| `jsonl/predicate/100000_records` | orjson | 9.50 ms | 10.2 ms | 28.9 ms | 2.83x |
 | `yaml/predicate/2000_documents` | pyyaml SafeLoader | 11.8 ms | 2.86 ms | 608.4 ms | 212.6x |
 | `yaml/predicate/2000_documents` | pyyaml CSafeLoader | 11.8 ms | 2.86 ms | 76.3 ms | 26.7x |
 | `yaml/text_search/2000_documents` | pyyaml SafeLoader | 11.7 ms | 2.92 ms | 624.3 ms | 213.7x |
@@ -456,8 +453,8 @@ Typo-tolerant searches on the command line with one thread, counting lines.
 | `toml/text_search/3000_packages` | tomllib | 950.5 µs | 1.12 ms | 46.2 ms | 41.2x |
 | `toml/text_search/3000_packages` | rtoml | 950.5 µs | 1.12 ms | 6.56 ms | 5.85x |
 | `directory/text_search/200_files` | os.walk + re | 4.64 ms | 4.73 ms | 8.48 ms | 1.79x |
-| `directory/json_predicate/200_files` | os.walk + json | 11.2 ms | 13.4 ms | 32.0 ms | 2.39x |
-| `directory/json_predicate/200_files` | os.walk + orjson | 11.2 ms | 13.4 ms | 19.7 ms | 1.47x |
+| `directory/json_predicate/200_files` | os.walk + json | 11.1 ms | 12.5 ms | 32.1 ms | 2.56x |
+| `directory/json_predicate/200_files` | os.walk + orjson | 11.1 ms | 12.5 ms | 19.7 ms | 1.57x |
 
 ## Earlier Results on an M5 Ultra
 
