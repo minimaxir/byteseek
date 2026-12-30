@@ -1,4 +1,7 @@
+use std::array;
+
 use memchr::{memchr, memchr_iter};
+use wide::u8x16;
 
 use super::STREAM_PROBE_LEN;
 use crate::chunks::map_chunks;
@@ -165,7 +168,7 @@ pub(super) fn container_end_within(
         .filter(|&end| end <= limit)
 }
 
-const BLOCK_LEN: usize = 64;
+pub(crate) const BLOCK_LEN: usize = 64;
 
 /// Bracket-matching state carried across blocks.
 struct ContainerScan {
@@ -188,29 +191,32 @@ enum BlockOutcome {
     NeedsScalar,
 }
 
-/// Packs 64 zero-or-one flag bytes into a bitmask. One multiplication gathers each 8-byte
-/// group into its top byte without carries, since the partial products never overlap.
+/// Loads a block for [`block_mask`].
 #[inline(always)]
-fn pack_flags(flags: &[u8; BLOCK_LEN]) -> u64 {
-    flags
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .enumerate()
-        .fold(0, |mask, (group, chunk)| {
-            let word = u64::from_le_bytes(*chunk);
-            mask | ((word.wrapping_mul(0x0102_0408_1020_4080) >> 56) << (group * 8))
-        })
+pub(crate) fn load_block(block: &[u8; BLOCK_LEN]) -> [u8x16; 4] {
+    let quarters = block.as_chunks::<16>().0;
+    array::from_fn(|quarter| u8x16::from(quarters[quarter]))
 }
 
-/// [`pack_flags`] for flags that most blocks have none of.
+/// Which bytes of `block` satisfy `matches`, which sets all bits of those that do.
 #[inline(always)]
-fn pack_rare_flags(flags: &[u8; BLOCK_LEN]) -> u64 {
-    let chunks = flags.as_chunks::<8>().0.iter();
-    if chunks.fold(0, |any, chunk| any | u64::from_ne_bytes(*chunk)) == 0 {
-        return 0;
-    }
-    pack_flags(flags)
+pub(crate) fn block_mask(block: &[u8x16; 4], matches: impl Fn(u8x16) -> u8x16) -> u64 {
+    (0..4).fold(0, |mask, quarter| {
+        mask | u64::from(matches(block[quarter]).to_bitmask() as u16) << (16 * quarter)
+    })
+}
+
+/// Whether any byte of `block` satisfies `matches`, which is cheaper to tell than which do.
+#[inline(always)]
+pub(crate) fn block_has(block: &[u8x16; 4], matches: impl Fn(u8x16) -> u8x16) -> bool {
+    let [a, b, c, d] = block.map(matches);
+    (a | b | c | d).any()
+}
+
+/// Tells which bytes equal `byte`.
+#[inline(always)]
+pub(crate) fn is_byte(byte: u8) -> impl Fn(u8x16) -> u8x16 {
+    move |bytes| bytes.simd_eq(u8x16::splat(byte))
 }
 
 /// Returns the bytes that follow an odd backslash run, carrying `escaped` across blocks.
@@ -331,44 +337,37 @@ impl Nesting {
             mut changes,
             mut lowest,
             mut escapes_text,
+            mut breaks_line,
             ..
         } = self;
-        let mut line_feeds = 0;
         // All ones if a block starts inside a string.
         let mut carried = if self.flips { u64::MAX } else { 0 };
         let (blocks, rest) = bytes.as_chunks::<BLOCK_LEN>();
         let mut last = [b' '; BLOCK_LEN];
         last[..rest.len()].copy_from_slice(rest);
         for block in blocks.iter().chain([&last]) {
-            let mut quote_flags = [0_u8; BLOCK_LEN];
-            let mut backslash_flags = [0_u8; BLOCK_LEN];
-            let mut open_flags = [0_u8; BLOCK_LEN];
-            let mut close_flags = [0_u8; BLOCK_LEN];
-            for (index, &byte) in block.iter().enumerate() {
-                quote_flags[index] = u8::from(byte == b'"');
-                backslash_flags[index] = u8::from(byte == b'\\');
-                // `[` and `{` differ in one bit, as `]` and `}` do.
-                open_flags[index] = u8::from(byte | 0x20 == b'{');
-                close_flags[index] = u8::from(byte | 0x20 == b'}');
-                line_feeds |= u8::from(byte == b'\n');
-            }
-            let mut quotes = pack_flags(&quote_flags);
-            let backslashes = pack_rare_flags(&backslash_flags);
-            if backslashes != 0 || escaped {
+            let block = load_block(block);
+            let mut quotes = block_mask(&block, is_byte(b'"'));
+            if escaped || block_has(&block, is_byte(b'\\')) {
+                let backslashes = block_mask(&block, is_byte(b'\\'));
                 let after_escapes = escaped_bytes(backslashes, &mut escaped);
                 quotes &= !after_escapes;
                 if !escapes_text {
-                    let text_flags = block.map(|byte| u8::from(matches!(byte, b'u' | b'/')));
-                    escapes_text = pack_flags(&text_flags) & after_escapes != 0;
+                    let text = |bytes| is_byte(b'u')(bytes) | is_byte(b'/')(bytes);
+                    escapes_text = block_mask(&block, text) & after_escapes != 0;
                 }
             }
+            breaks_line |= block_has(&block, is_byte(b'\n'));
             let inside = prefix_xor(quotes) ^ carried;
             carried = if inside >> (BLOCK_LEN - 1) == 1 {
                 u64::MAX
             } else {
                 0
             };
-            let (opens, closes) = (pack_flags(&open_flags), pack_flags(&close_flags));
+            // `[` and `{` differ in one bit, as `]` and `}` do.
+            let folded = block.map(|bytes| bytes | u8x16::splat(0x20));
+            let opens = block_mask(&folded, is_byte(b'{'));
+            let closes = block_mask(&folded, is_byte(b'}'));
             for state in 0..STATES {
                 let counted = [!inside, inside][state];
                 let (opens, closes) = (opens & counted, closes & counted);
@@ -384,7 +383,7 @@ impl Nesting {
             lowest,
             flips: carried != 0,
             escapes_text,
-            breaks_line: self.breaks_line || line_feeds != 0,
+            breaks_line,
         }
     }
 }
@@ -398,7 +397,9 @@ impl Nesting {
 /// `None` if not, or else whether some character that JSON needs no escape for may be written
 /// as one, such as `\u00e9` or `\/`.
 pub(super) fn balanced_escapes(bytes: &[u8]) -> Option<bool> {
-    const CHUNK_LEN: usize = profiles::PARALLEL_PASS_CHUNK;
+    /// Shorter than other passes split at, as this one does more work per byte.
+    const PARALLEL_LEN: usize = 256 * 1024;
+    const CHUNK_LEN: usize = 32 * 1024;
 
     let value = bytes;
     let (_, bytes) = bytes.split_last()?;
@@ -412,7 +413,7 @@ pub(super) fn balanced_escapes(bytes: &[u8]) -> Option<bool> {
         (&bytes[start..end], backslashes.count() % 2 == 1)
     };
     let chunk_count = bytes.len().div_ceil(CHUNK_LEN);
-    if bytes.len() < profiles::PARALLEL_PASS_LEN || !profiles::has_parallel_workers() {
+    if bytes.len() < PARALLEL_LEN || !profiles::has_parallel_workers() {
         let whole = (0..chunk_count).fold(Nesting::FIRST, |nesting, chunk| {
             let (bytes, escaped) = chunk_at(chunk);
             nesting.read::<1>(bytes, escaped)
@@ -447,21 +448,13 @@ impl ContainerScan {
     /// Processes a block with bitmasks, assuming every backslash is inside a string. Blocks
     /// where that assumption fails return [`BlockOutcome::NeedsScalar`].
     #[inline(always)]
-    fn bitwise_block(&mut self, block: &[u8; BLOCK_LEN]) -> BlockOutcome {
-        // This loop auto-vectorizes. Opens and closes share one mask, and backslashes are
-        // packed only when present.
-        let mut quote_flags = [0_u8; BLOCK_LEN];
-        let mut backslash_flags = [0_u8; BLOCK_LEN];
-        let mut bracket_flags = [0_u8; BLOCK_LEN];
-        for (index, &byte) in block.iter().enumerate() {
-            quote_flags[index] = u8::from(byte == b'"');
-            backslash_flags[index] = u8::from(byte == b'\\');
-            bracket_flags[index] = u8::from(byte == self.open) | u8::from(byte == self.close);
-        }
-        let backslashes = pack_rare_flags(&backslash_flags);
+    fn bitwise_block(&mut self, bytes: &[u8; BLOCK_LEN]) -> BlockOutcome {
+        let block = load_block(bytes);
+        let mut quotes = block_mask(&block, is_byte(b'"'));
+        let mut backslashes = 0;
         let mut escaped = self.escaped;
-        let mut quotes = pack_flags(&quote_flags);
-        if backslashes != 0 || escaped {
+        if escaped || block_has(&block, is_byte(b'\\')) {
+            backslashes = block_mask(&block, is_byte(b'\\'));
             quotes &= !escaped_bytes(backslashes, &mut escaped);
         }
         let carried = if self.in_string { u64::MAX } else { 0 };
@@ -474,11 +467,12 @@ impl ContainerScan {
             return BlockOutcome::InsideString;
         }
         self.in_string ^= quotes.count_ones() % 2 == 1;
-        let mut brackets = pack_flags(&bracket_flags) & outside;
+        let (is_open, is_close) = (is_byte(self.open), is_byte(self.close));
+        let mut brackets = block_mask(&block, |bytes| is_open(bytes) | is_close(bytes)) & outside;
         while brackets != 0 {
             let offset = brackets.trailing_zeros() as usize;
             brackets &= brackets - 1;
-            if block[offset] == self.open {
+            if bytes[offset] == self.open {
                 self.depth += 1;
             } else {
                 self.depth -= 1;
@@ -550,6 +544,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// [`balanced_escapes`] for text without line feeds, one byte at a time.
+    fn balanced_escapes_bytewise(bytes: &[u8]) -> Option<bool> {
+        let (_, bytes) = bytes.split_last()?;
+        let (mut depth, mut in_string, mut escaped, mut escapes_text) = (0, false, false, false);
+        for (index, &byte) in bytes.iter().enumerate() {
+            if escaped {
+                escapes_text |= matches!(byte, b'u' | b'/');
+                escaped = false;
+                continue;
+            }
+            match byte {
+                b'\\' => escaped = true,
+                b'"' => in_string = !in_string,
+                b'{' | b'[' if !in_string => depth += 1,
+                b'}' | b']' if !in_string => depth -= 1,
+                _ => {}
+            }
+            if index > 0 && depth < 1 {
+                return None;
+            }
+        }
+        (depth == 1 && !in_string).then_some(escapes_text)
+    }
+
+    #[test]
+    fn balance_matches_a_bytewise_scan_on_one_thread_and_several() {
+        const TOKENS: [&str; 10] = [
+            r#"{"a":1},"#,
+            r#""]}","#,
+            r#""\\","#,
+            r#""\"[","#,
+            "[[],{}],",
+            r#""é中","#,
+            "12, ",
+            r#"{"k":[{"b":"{"}]},"#,
+            r#""long text without any brackets in it, longer than one block of bytes","#,
+            r#""\n","#,
+        ];
+        const STRAY: [&str; 6] = ["]", "}", "[", "\"", r#""\u00e9","#, r#""\/","#];
+
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as usize % below
+        };
+        let mut outcomes = [0; 3];
+        for round in 0..400 {
+            // Every fourth text is long enough to be read in parallel.
+            let len = if round % 4 == 0 { 300_000 } else { next(2_000) };
+            let mut text = String::from("[");
+            while text.len() < len {
+                text.push_str(TOKENS[next(TOKENS.len())]);
+            }
+            text.push_str("0]");
+            if round % 3 != 0 {
+                let mut at = 1 + next(text.len() - 1);
+                while !text.is_char_boundary(at) {
+                    at -= 1;
+                }
+                text.insert_str(at, STRAY[next(STRAY.len())]);
+            }
+
+            let expected = balanced_escapes_bytewise(text.as_bytes());
+
+            assert_eq!(balanced_escapes(text.as_bytes()), expected, "{round}");
+            outcomes[expected.map_or(0, |escapes_text| 1 + usize::from(escapes_text))] += 1;
+        }
+        assert!(outcomes.iter().all(|&count| count > 20), "{outcomes:?}");
     }
 
     #[test]

@@ -1,10 +1,10 @@
 //! Reads JSON by the marks of its tokens, found 64 bytes at a time.
 
-use std::array;
-
 use wide::u8x16;
 
-use crate::json_scanner::bytes::escaped_bytes;
+use crate::json_scanner::bytes::{
+    BLOCK_LEN, block_has, block_mask as mask, escaped_bytes, is_byte as is, load_block,
+};
 
 /// Receives JSON values without an intermediate token representation.
 #[cfg(any(feature = "python", test))]
@@ -53,13 +53,6 @@ pub(crate) struct Marks<'a> {
     pub(crate) invalid: bool,
 }
 
-#[inline]
-fn mask(block: &[u8x16; 4], matches: impl Fn(u8x16) -> u8x16) -> u64 {
-    (0..4).fold(0, |mask, i| {
-        mask | u64::from(matches(block[i]).to_bitmask() as u16) << (16 * i)
-    })
-}
-
 impl<'a> Marks<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
         Self {
@@ -93,19 +86,14 @@ impl<'a> Marks<'a> {
     fn read_block(&mut self) {
         let start = self.next_block;
         let rest = &self.bytes[start..];
-        let mut last = [b' '; 64];
-        let bytes = rest.first_chunk::<64>().unwrap_or_else(|| {
+        let mut last = [b' '; BLOCK_LEN];
+        let v = load_block(rest.first_chunk().unwrap_or_else(|| {
             last[..rest.len()].copy_from_slice(rest);
             &last
-        });
-        let v: [u8x16; 4] = array::from_fn(|i| {
-            u8x16::from(<[u8; 16]>::try_from(&bytes[16 * i..16 * i + 16]).expect("16 bytes"))
-        });
-        let is = |b: u8| move |v: u8x16| v.simd_eq(u8x16::splat(b));
+        }));
         let up_to = |b: u8| move |v: u8x16| v.min(u8x16::splat(b)).simd_eq(v);
         let mut quotes = mask(&v, is(b'"'));
-        let [a, b, c, d] = v.map(is(b'\\'));
-        if self.escape || (a | b | c | d).to_bitmask() != 0 {
+        if self.escape || block_has(&v, is(b'\\')) {
             let backslashes = mask(&v, is(b'\\'));
             if backslashes != 0 {
                 self.last_backslash = start + 63 - backslashes.leading_zeros() as usize;
