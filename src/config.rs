@@ -31,6 +31,38 @@ pub enum StructuredMode {
     Toml,
 }
 
+impl StructuredMode {
+    /// The format's name as text writes it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Json => "JSON",
+            Self::Yaml => "YAML",
+            Self::Toml => "TOML",
+        }
+    }
+
+    /// The file name patterns of the format, which also name it by extension.
+    pub(crate) fn globs(self) -> &'static [&'static str] {
+        match self {
+            Self::Json => &["*.json", "*.jsonl", "*.ndjson"],
+            Self::Yaml => &["*.yaml", "*.yml"],
+            Self::Toml => &["*.toml"],
+        }
+    }
+
+    /// The format the extension of `path` names, case-insensitively.
+    pub(crate) fn of_path(path: &[u8]) -> Option<Self> {
+        let name = path.rsplit(|&byte| matches!(byte, b'/' | b'\\')).next()?;
+        let extension = &name[name.iter().rposition(|&byte| byte == b'.')? + 1..];
+        [Self::Json, Self::Yaml, Self::Toml]
+            .into_iter()
+            .find(|format| {
+                let mut globs = format.globs().iter();
+                globs.any(|glob| glob.as_bytes()[2..].eq_ignore_ascii_case(extension))
+            })
+    }
+}
+
 /// Controls how structured predicate evaluation handles nulls and type mismatches in data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum StructuredPredicateHandling {
@@ -49,8 +81,10 @@ macro_rules! search_config {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
         pub struct SearchConfig {
             $(pub(crate) $field: $field_type,)*
+            /// Of whole words that start together, the earliest pattern's wins, as in ripgrep,
+            /// not the longest.
+            pub(crate) earliest_word_wins: bool,
         }
-
 
         impl SearchConfig {
             /// Creates a fluent builder for search configuration.
@@ -114,14 +148,32 @@ search_config! {
     ]
     boolean_queries: bool;
     [
-        /// Returns true when matches must satisfy ASCII word boundaries.
+        /// Returns true when patterns are regular expressions.
     ]
     [
-        /// Restricts matches to ASCII word boundaries.
+        /// Reads patterns as regular expressions, in the
+        /// [syntax](https://docs.rs/regex/latest/regex/#syntax) of the `regex` crate.
+        ///
+        /// Matches lie within single lines, whose ends `^` and `$` match. Case folding and word
+        /// boundaries cover all of Unicode, and of matches that start together, the one of the
+        /// earliest pattern wins. Regular expressions can't be combined with boolean queries,
+        /// edit distances, structured modes, or overlapping matches.
         ///
         /// # Arguments
         ///
-        /// * `whole_word` - If true, match starts and ends must be adjacent to non-word bytes.
+        /// * `regex` - If true, patterns are regular expressions instead of literal text.
+    ]
+    regex: bool;
+    [
+        /// Returns true when matches must be whole words.
+    ]
+    [
+        /// Restricts matches to whole words, not joined to letters, marks, digits, or connecting
+        /// punctuation such as `_`, in any script.
+        ///
+        /// # Arguments
+        ///
+        /// * `whole_word` - If true, no word character lies next to a match.
     ]
     whole_word: bool;
     [
@@ -148,6 +200,18 @@ search_config! {
     ]
     ignore_gitignore: bool;
     [
+        /// Returns true when directory searches include hidden files and directories.
+    ]
+    [
+        /// Controls whether directory searches include files and directories whose names start
+        /// with a dot. A path given to a search is searched whatever its name.
+        ///
+        /// # Arguments
+        ///
+        /// * `hidden` - If true, hidden files and directories are searched too.
+    ]
+    hidden: bool;
+    [
         /// Returns the configured ordering for collected path-search results.
     ]
     [
@@ -164,6 +228,10 @@ search_config! {
     [
         /// Sets an optional upper bound on emitted matches.
         ///
+        /// The bound applies to each text or file, not to all files of a directory together.
+        /// Line searches apply it to each line, except for boolean queries and structured
+        /// patterns, which stop after that many matches in the text.
+        ///
         /// # Arguments
         ///
         /// * `max_matches` - Maximum number of matches to emit, or `None` for no limit.
@@ -173,7 +241,8 @@ search_config! {
         /// Returns the maximum Levenshtein edit distance for approximate matching.
     ]
     [
-        /// Enables approximate matching with a maximum Levenshtein edit distance.
+        /// Enables approximate matching with a maximum Levenshtein edit distance, counted in UTF-8
+        /// bytes.
         ///
         /// # Arguments
         ///

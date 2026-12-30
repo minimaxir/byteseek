@@ -1,4 +1,6 @@
 use super::bytes::{container_end_within, skip_container, skip_value, skip_ws};
+#[cfg(feature = "python")]
+use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 
 use super::collection::{HitPath, push_hit};
@@ -230,6 +232,38 @@ pub(crate) fn json_fold_small_document<S>(
     }
     fold_document(bytes, path, state, visit);
     true
+}
+
+/// Folds one JSON document in order, recording container offsets by depth for the visitor.
+#[cfg(feature = "python")]
+pub(crate) fn json_fold_objects_with_paths<S>(
+    bytes: &[u8],
+    state: &mut S,
+    mut visit: impl FnMut(&mut S, &[u8], usize, usize, usize, &[usize]),
+) {
+    let containers = RefCell::new(Vec::new());
+    let current_depth = Cell::new(0);
+    let mut path = vec![b'$'];
+    let mut hooks = TraversalHooks {
+        state,
+        visit: |state: &mut S, path: &[u8], start: usize, end: usize| {
+            let depth = current_depth.get();
+            visit(state, path, start, end, depth, &containers.borrow());
+            true
+        },
+        prune: |_: &S, pos: usize, depth: usize, kind: Option<u8>| {
+            current_depth.set(depth);
+            if matches!(kind, Some(b'{' | b'[')) {
+                let mut containers = containers.borrow_mut();
+                if containers.len() <= depth {
+                    containers.resize(depth + 1, 0);
+                }
+                containers[depth] = pos;
+            }
+            None
+        },
+    };
+    scan_value_recursive::<true, true, _, _, _>(bytes, skip_ws(bytes, 0), 0, &mut path, &mut hooks);
 }
 
 /// Folds every scalar of the document `bytes` into `state` on this thread, building paths in

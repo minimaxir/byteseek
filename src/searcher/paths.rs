@@ -12,7 +12,8 @@ use super::{Engine, Searcher};
 use crate::chunks::map_nested_chunks;
 use crate::profiles;
 use crate::{
-    FileMatchResult, OwnedStructuredMatch, SearchError, StructuredFileMatchResult, StructuredMatch,
+    FileMatchResult, OwnedStructuredMatch, SearchConfig, SearchError, StructuredFileMatchResult,
+    StructuredMatch, StructuredMode,
 };
 
 pub(crate) struct ScannedTextFile<T> {
@@ -54,16 +55,22 @@ fn read_text_file(path: &Path) -> Result<String, TextReadError> {
 
 /// Reads all of `reader` as UTF-8 text.
 ///
-/// The first read goes through `Take`, whose missing size hint skips the `fstat` and `lseek`
-/// that `File::read_to_end` makes, so small files cost only their reads. Inputs with invalid
-/// UTF-8 in the first read fail without being read in full.
+/// The first read goes into bytes already there, which `Read::read_to_end` would ask for the
+/// length of the file and then read in steps, so small files cost only their reads. Inputs with
+/// invalid UTF-8 in the first read fail without being read in full.
 fn read_text(mut reader: impl Read) -> Result<String, TextReadError> {
-    let mut bytes = Vec::with_capacity(FIRST_READ_LEN);
-    reader
-        .by_ref()
-        .take(FIRST_READ_LEN as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() == FIRST_READ_LEN {
+    let mut bytes = vec![0; FIRST_READ_LEN];
+    let mut filled = 0;
+    while filled < FIRST_READ_LEN {
+        match reader.read(&mut bytes[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    bytes.truncate(filled);
+    if filled == FIRST_READ_LEN {
         // An invalid sequence here fails the full check with the same error. `error_len` is
         // `None` only for a character cut off by the end of the read.
         if let Err(error) = std::str::from_utf8(&bytes)
@@ -113,7 +120,7 @@ impl WalkBudget {
 /// State shared by every directory of one traversal.
 struct Walk<'a, F> {
     searcher: &'a Searcher,
-    ignore_gitignore: bool,
+    config: SearchConfig,
     budget: WalkBudget,
     search_fn: &'a F,
 }
@@ -145,11 +152,13 @@ where
                 let entry = entry.map_err(|error| file_traversal_error(&current_dir, error))?;
                 if entry.file_name() == ".gitignore" {
                     has_gitignore = true;
+                }
+                if !self.config.hidden() && entry.file_name().as_encoded_bytes()[0] == b'.' {
                     continue;
                 }
                 raw_entries.push(entry);
             }
-            if !self.ignore_gitignore && has_gitignore {
+            if !self.config.ignore_gitignore() && has_gitignore {
                 let mut builder = GitignoreBuilder::new(&current_dir);
                 if let Some(error) = builder.add(current_dir.join(".gitignore")) {
                     return Err(SearchError::FileTraversal {
@@ -173,14 +182,14 @@ where
                     .map_err(|error| file_traversal_error(&current_dir, error))?;
                 let is_dir = file_type.is_dir();
                 let path = entry.path();
-                if !self.ignore_gitignore
+                if !self.config.ignore_gitignore()
                     && is_gitignored(path.as_path(), is_dir, gitignore_stack.as_slice())
                 {
                     continue;
                 }
                 if is_dir {
                     subdirs.push(path);
-                } else if file_type.is_file() {
+                } else if file_type.is_file() && self.reads(&path) {
                     files.push(path);
                 }
             }
@@ -197,11 +206,22 @@ where
         }
     }
 
-    /// Reads and searches one file, skipping it if it is not UTF-8.
+    /// Whether a file at `path` is one to search: structured searches parse the files whose
+    /// extensions name their format.
+    fn reads(&self, path: &Path) -> bool {
+        let mode = self.config.structured_mode();
+        mode.is_none() || StructuredMode::of_path(path.as_os_str().as_encoded_bytes()) == mode
+    }
+
+    /// Reads and searches one file, skipping it if it is not text or no longer exists.
     fn file(&self, path: &Path, results: &mut Vec<T>) -> Result<(), SearchError> {
         let text = match read_text_file(path) {
-            Ok(text) => text,
-            Err(TextReadError::NotUtf8(_)) => return Ok(()),
+            Ok(text) if memchr::memchr(0, text.as_bytes()).is_none() => text,
+            Ok(_) | Err(TextReadError::NotUtf8(_)) => return Ok(()),
+            // Deleted since its directory was listed.
+            Err(TextReadError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(());
+            }
             Err(TextReadError::Io(error)) => return Err(file_read_error(path, error)),
         };
         results.push((self.search_fn)(self.searcher, path, &text)?);
@@ -252,9 +272,10 @@ impl Searcher {
     /// Searches a file or recursively searches a directory for matching files.
     ///
     /// Traversal respects `.gitignore` files unless
-    /// [`crate::SearchConfigBuilder::ignore_gitignore`] is set. Files found in a directory are
-    /// skipped unless they are valid UTF-8; [`Searcher::count_matching_lines_in_reader`] can
-    /// count lines in such files.
+    /// [`crate::SearchConfigBuilder::ignore_gitignore`] is set, and skips hidden files unless
+    /// [`crate::SearchConfigBuilder::hidden`] is. Files found in a directory are also skipped
+    /// if they are not valid UTF-8 or hold NUL bytes, as binary files do;
+    /// [`Searcher::count_matching_lines_in_reader`] can count lines in such files.
     ///
     /// # Arguments
     ///
@@ -295,8 +316,10 @@ impl Searcher {
     /// Searches a file or recursively searches a directory for structured matches.
     ///
     /// Traversal respects `.gitignore` files unless
-    /// [`crate::SearchConfigBuilder::ignore_gitignore`] is set. Files found in a directory are
-    /// skipped unless they are valid UTF-8.
+    /// [`crate::SearchConfigBuilder::ignore_gitignore`] is set, and skips hidden files unless
+    /// [`crate::SearchConfigBuilder::hidden`] is. Of the files in a directory, those whose
+    /// extensions name the configured format are parsed, such as `.yaml` and `.yml` for YAML,
+    /// unless they are binary. A file given as `path` is parsed whatever its name.
     ///
     /// # Arguments
     ///
@@ -373,7 +396,7 @@ impl Searcher {
     /// Reads `root`, or every file under it, as UTF-8 text and records each file's size and
     /// search result, visiting files on several threads.
     ///
-    /// Files under a directory that are not UTF-8 are skipped, but a non-UTF-8 `root` file is
+    /// Files under a directory that are not text are skipped, but a non-UTF-8 `root` file is
     /// a [`SearchError::FileRead`].
     pub(crate) fn scan_text_files<T, F>(
         &self,
@@ -393,7 +416,7 @@ impl Searcher {
             return Ok(vec![ScannedTextFile {
                 path: root.to_path_buf(),
                 byte_len: text.len(),
-                value: search(self, root, &text)?,
+                value: search(self, root, &text).map_err(|error| in_file(error, root))?,
             }]);
         }
 
@@ -407,18 +430,30 @@ impl Searcher {
         let mut scanned = Vec::new();
         Walk {
             searcher: self,
-            ignore_gitignore: self.config.ignore_gitignore(),
+            config: self.config,
             budget: WalkBudget::new(profiles::walk_parallelism()),
             search_fn: &|searcher: &Searcher, file_path: &Path, contents: &str| {
                 Ok(ScannedTextFile {
                     path: file_path.to_path_buf(),
                     byte_len: contents.len(),
-                    value: search(searcher, file_path, contents)?,
+                    value: search(searcher, file_path, contents)
+                        .map_err(|error| in_file(error, file_path))?,
                 })
             },
         }
         .directory(root, &[], &mut scanned)?;
         Ok(scanned)
+    }
+}
+
+/// Names the file whose contents do not parse.
+fn in_file(error: SearchError, path: &Path) -> SearchError {
+    match error {
+        SearchError::StructuredParse { mode, message } => SearchError::StructuredParse {
+            mode,
+            message: format!("{message}, in {}", path.display()),
+        },
+        error => error,
     }
 }
 
@@ -532,7 +567,7 @@ mod tests {
             .expect("test pattern should compile");
         let walk = Walk {
             searcher: &searcher,
-            ignore_gitignore: false,
+            config: crate::SearchConfig::default(),
             budget: WalkBudget::new(limit),
             search_fn: &|_: &Searcher, path: &Path, contents: &str| {
                 if contents == UNSEARCHABLE {

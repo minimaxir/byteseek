@@ -214,8 +214,16 @@ pub fn calculate_total(items: &[Item], tax_rate: f64) -> Result<f64, Calculation
 ## Agent-to-User Behavior
 
 - **NEVER** write excessive unnecessary script artifacts that needlessly pollute the worktree
-- When creating a batch of multiple subagents, **ALWAYS** launch each subagent in a separate parallel tool call: **NEVER** batch-create them with Python subprocesses. These subagents should have a minimum duration of 10 minutes and should only return their response: do not run other code to process the response
+- When creating a batch of multiple subagents, **ALWAYS** launch each subagent in a separate parallel tool call: **NEVER** batch-create them with Python subprocesses.
 - Do not ask for further clarification of functional requirements before implementation unless it is impossible to implement without doing so (e.g. if the user asks to optimize Python code and the repo does not have Python code, you may skip it without confirmation)
+- Ensure any large amounts of temporary files (e.g. debug builds) are periodically cleaned up when no longer necessary, particularly after subagents are done doing intermediate builds.
+- When the user asks to finish your work (e.g. "wrap it up"), you **MUST** immediately wind down your work and get your code into a working state for a likely commit. **NEVER** pursue additional work/tests during this process
+
+## Git Commits
+
+- **NEVER** commit unprompted; ask the user first.
+- **ALWAYS** include bullet-points of the changes in your longer commit message.
+- If the user invokes a prompt from a numeraled file, e.g. `AI/001.md`, **ALWAYS** include this number at the beginning of the commit message (e.g. `001 (major change)`) **NEVER** use this format otherwise, even if previous commits use it. Follow-up commits should append a letter, e.g. `001a (new change)`.
 
 ## Pre-Release Development
 

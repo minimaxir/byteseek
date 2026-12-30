@@ -1,31 +1,40 @@
 use std::borrow::Cow;
+use std::cell::LazyCell;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use libyaml_safer::{
-    EventData as YamlEventData, Parser as YamlParser, ScalarStyle as YamlScalarStyle,
-};
+use libyaml_safer::ScalarStyle as YamlScalarStyle;
 
+use super::json_marks::select::is_valid_json;
 use super::objects::PredicateObjects;
-use super::path::{format_path_from_segments, is_yaml_merge_event, yaml_event_navigate};
+use super::path::{format_path_from_segments, yaml_event_navigate, yaml_tree_navigate};
 use super::predicate::{
     parse_json_predicate_value, parse_toml_predicate_value, parse_yaml_predicate_value,
 };
 use super::value::{PlainYamlScalarKind, classify_yaml_plain_scalar};
+use super::yaml_stream::read_first_yaml;
 use super::{
     CompiledPredicatePattern, PatternMatcher, StructuredEngine, shift_matches, with_stack_room,
 };
 use crate::chunks::{adopt_first_chunk, map_chunks, merge_chunks, release_unused_capacity};
-use crate::jq_path::{append_array_segment, append_key_segment};
+use crate::json_scanner::bytes::may_hold_lines;
+#[cfg(feature = "python")]
+use crate::json_scanner::bytes::skip_value;
+#[cfg(feature = "cli")]
+use crate::json_scanner::bytes::skip_ws;
+#[cfg(feature = "python")]
+use crate::json_scanner::json_fold_objects_with_paths;
 use crate::json_scanner::{
-    HitPath, JSON_PARALLEL_SCAN_LEN, JsonStream, ParsedPathQuery, PathSegment,
+    HitPath, JSON_PARALLEL_SCAN_LEN, JsonStream, decoded_json_key, has_escaped, is_whole_json,
     json_fold_small_document, json_fold_values_with_paths, json_line_value_start,
     json_navigate_path, json_scalar_text_at, json_scan_values, json_scan_values_prefiltered,
     json_short_stream_value, json_stream_value,
 };
 use crate::line_end_from;
 use crate::profiles::{self, StructuredValueStrategy, structured_value_profile};
-use crate::structured_predicate::{PredicateValue, evaluate_clause};
+use crate::structured_predicate::{
+    PredicateLiteral, PredicateOperator, PredicateValue, evaluate_clause,
+};
 use crate::toml_scanner::{
     toml_fold_values_with_paths, toml_navigate_path, toml_scan_values, toml_scan_values_prefiltered,
 };
@@ -36,12 +45,6 @@ use crate::{
     SearchConfig, SearchError, StructuredMatch, StructuredMatchKind, StructuredMode,
     StructuredPredicateHandling, short_bytes_eq,
 };
-
-struct PathStackEntry {
-    path_len: usize,
-    expecting_key: bool,
-    array_index: Option<usize>,
-}
 
 fn match_bytes(bytes: &[u8], case_insensitive: bool) -> Cow<'_, [u8]> {
     if case_insensitive {
@@ -60,15 +63,17 @@ fn value_matches(
     matcher.any_pattern_matches(match_bytes(bytes, case_insensitive).as_ref(), config)
 }
 
-/// Whether a YAML stream has a `---` document marker at a line start. Large inputs are
+/// Whether a YAML stream has a `---` document marker at a line start. Very large inputs are
 /// searched in parallel chunks overlapping by one byte less than the marker.
 fn has_yaml_document_marker(bytes: &[u8]) -> bool {
-    const CHUNK_LEN: usize = profiles::PARALLEL_PASS_CHUNK;
+    /// One thread takes some 70 microseconds for this much, about what waking others costs.
+    const PARALLEL_LEN: usize = 8 * 1024 * 1024;
+    const CHUNK_LEN: usize = 512 * 1024;
 
     if bytes.starts_with(b"---") {
         return true;
     }
-    if bytes.len() < profiles::PARALLEL_PASS_LEN || !profiles::has_parallel_workers() {
+    if bytes.len() < PARALLEL_LEN || !profiles::has_parallel_workers() {
         return has_newline_marker(bytes);
     }
     // Once one chunk finds a marker, the remaining chunks skip their search.
@@ -89,26 +94,29 @@ fn has_yaml_document_marker(bytes: &[u8]) -> bool {
 /// A `---` document marker with the newline before it.
 const YAML_MARKER: &[u8] = b"\n---";
 
-/// Whether `bytes` holds [`YAML_MARKER`]. Each block is first tested branch-free for a newline
-/// followed by `-`, which compiles to vector compares and runs at about twice the speed of a
-/// substring search, since YAML is full of newlines and dashes but rarely starts a line with
-/// a dash; only blocks with such a pair are searched for the whole marker.
+/// Whether `bytes` holds [`YAML_MARKER`]. Wherever a marker starts, two of its dashes share one
+/// of the pairs that a block divides into, so each block is first tested branch-free for a pair
+/// of dashes, which takes one vector compare per vector. Only blocks with one, which are rare
+/// in YAML, are searched for the whole marker.
 fn has_newline_marker(bytes: &[u8]) -> bool {
     const BLOCK: usize = 128;
-    let mut start = 0;
-    while let Some(window) = bytes.get(start..start + BLOCK + 1) {
-        let pairs = window.iter().zip(&window[1..]);
-        let dash_lines = pairs.fold(0_u8, |found, (&byte, &next)| {
-            found | (u8::from(byte == b'\n') & u8::from(next == b'-'))
+    const DASHES: u16 = u16::from_ne_bytes(*b"--");
+
+    let (blocks, rest) = bytes.as_chunks::<BLOCK>();
+    // A marker with a pair in a block starts at most two bytes before it and ends at most one
+    // after it.
+    let is_near = |start: usize, end: usize| {
+        let near = start.saturating_sub(2)..(end + 1).min(bytes.len());
+        memchr::memmem::find(&bytes[near], YAML_MARKER).is_some()
+    };
+    let is_in_block = |(index, block): (usize, &[u8; BLOCK])| {
+        let (pairs, _) = block.as_chunks::<2>();
+        let has_dashes = pairs.iter().fold(0_u16, |found, &pair| {
+            found | u16::from(u16::from_ne_bytes(pair) == DASHES)
         });
-        let marker_end = (start + BLOCK + YAML_MARKER.len() - 1).min(bytes.len());
-        if dash_lines != 0 && memchr::memmem::find(&bytes[start..marker_end], YAML_MARKER).is_some()
-        {
-            return true;
-        }
-        start += BLOCK;
-    }
-    memchr::memmem::find(&bytes[start..], YAML_MARKER).is_some()
+        has_dashes != 0 && is_near(index * BLOCK, (index + 1) * BLOCK)
+    };
+    blocks.iter().enumerate().any(is_in_block) || is_near(bytes.len() - rest.len(), bytes.len())
 }
 
 /// Whether a YAML stream holds exactly one document: it has no `---` line, or only one that
@@ -145,7 +153,7 @@ fn is_yaml_preamble_line(line: &[u8]) -> bool {
 
 /// `path.ends_with(suffix)`, rejecting early on the last byte.
 #[inline(always)]
-fn path_ends_with(path: &[u8], suffix: &[u8]) -> bool {
+pub(super) fn path_ends_with(path: &[u8], suffix: &[u8]) -> bool {
     path.len() >= suffix.len()
         && path.last() == suffix.last()
         && short_bytes_eq(&path[path.len() - suffix.len()..], suffix)
@@ -237,6 +245,31 @@ fn line_value_starts(
     starts
 }
 
+/// `error`, met in the value after `before` in a JSON stream, with its line and column in the
+/// stream instead of in the value.
+pub(super) fn error_in_stream(error: SearchError, before: &str) -> SearchError {
+    let SearchError::StructuredParse { mode, message } = error else {
+        return error;
+    };
+    let moved = message.rsplit_once(" at line ").and_then(|(reason, at)| {
+        let (line, column) = at.split_once(" column ")?;
+        let (line, column): (usize, usize) = (line.parse().ok()?, column.parse().ok()?);
+        let line_start = before.rfind('\n').map_or(0, |line_feed| line_feed + 1);
+        let column = column
+            + if line == 1 {
+                before.len() - line_start
+            } else {
+                0
+            };
+        let line = line + memchr::memchr_iter(b'\n', before.as_bytes()).count();
+        Some(format!("{reason} at line {line} column {column}"))
+    });
+    SearchError::StructuredParse {
+        mode,
+        message: moved.unwrap_or(message),
+    }
+}
+
 /// What one task searches of a JSON stream whose values are read in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StreamItem {
@@ -282,6 +315,22 @@ fn read_stream_items(bytes: &[u8], from: usize, outsized_len: usize) -> Vec<Stre
     items
 }
 
+/// Groups the documents of a stream, given their spans, into tasks of at least
+/// [`MIN_STREAM_TASK_LEN`] bytes, as many as [`stream_task_count`] tells.
+pub(super) fn document_tasks(spans: &[Range<usize>]) -> Vec<Range<usize>> {
+    let len = spans.last().map_or(0, |last| last.end);
+    let task_len = len.div_ceil(stream_task_count(len));
+    let mut tasks = Vec::new();
+    let mut first = 0;
+    for (index, span) in spans.iter().enumerate() {
+        if span.end - spans[first].start >= task_len || index + 1 == spans.len() {
+            tasks.push(first..index + 1);
+            first = index + 1;
+        }
+    }
+    tasks
+}
+
 /// Runs `search` for tasks `0..task_count` on the pool, appending the matches they return to
 /// `matches` in task order.
 ///
@@ -289,7 +338,7 @@ fn read_stream_items(bytes: &[u8], from: usize, outsized_len: usize) -> Vec<Stre
 ///
 /// Returns the error of the first task in order that fails. Tasks not yet started by then
 /// are skipped.
-fn append_task_matches<'a>(
+pub(super) fn append_task_matches<'a>(
     task_count: usize,
     search: impl Fn(usize) -> Result<Vec<StructuredMatch<'a>>, SearchError> + Sync,
     matches: &mut Vec<StructuredMatch<'a>>,
@@ -352,9 +401,10 @@ pub(super) fn make_structured_match<'a>(
 impl StructuredEngine {
     pub(super) fn can_use_fast_predicates(&self, config: SearchConfig) -> bool {
         !self.compiled_predicates.is_empty()
-            && self.path_matcher.is_none()
             && self.value_matcher.is_none()
-            && self.path_value_matcher.is_none()
+            && self.parsed_path_queries.is_empty()
+            && self.parsed_path_value_queries.is_empty()
+            && self.loose_paths.is_empty()
             && config.structured_predicate_handling() == StructuredPredicateHandling::Ignore
     }
 
@@ -369,36 +419,13 @@ impl StructuredEngine {
     ) -> Option<Result<Vec<StructuredMatch<'a>>, SearchError>> {
         let bytes = haystack.as_bytes();
         let kind = self.fast_query_kind()?;
-        // Paths in a stream of several documents start with the document's `$[i]`, which
-        // only the parser assigns. A path starting with a key therefore never matches there,
-        // so its search needs the check only once it finds something; one starting with an
-        // index needs it first. Value queries check for markers themselves.
-        let yaml_paths = mode == StructuredMode::Yaml
-            && matches!(
-                kind,
-                StructuredMatchKind::Path | StructuredMatchKind::PathValue
-            );
-        let indexes_root = yaml_paths
-            && self
-                .parsed_path_queries
-                .iter()
-                .chain(&self.parsed_path_value_queries)
-                .any(|query| matches!(query.segments.first(), Some(PathSegment::Index(_))));
         match mode {
-            StructuredMode::Json => {
-                let first = bytes
-                    .iter()
-                    .find(|b| !matches!(**b, b' ' | b'\t' | b'\n' | b'\r'));
-                let last = bytes
-                    .iter()
-                    .rev()
-                    .find(|b| !matches!(**b, b' ' | b'\t' | b'\n' | b'\r'));
-                match (first, last) {
-                    (Some(b'{'), Some(b'}')) | (Some(b'['), Some(b']')) => {}
-                    _ => return None,
-                }
-            }
-            StructuredMode::Yaml if indexes_root && !is_single_yaml_document(bytes) => {
+            StructuredMode::Json => {}
+            // Only the parser tells the documents of a stream apart. Value queries check for
+            // their markers themselves.
+            StructuredMode::Yaml
+                if kind != StructuredMatchKind::Value && !is_single_yaml_document(bytes) =>
+            {
                 return None;
             }
             StructuredMode::Yaml => {}
@@ -416,14 +443,7 @@ impl StructuredEngine {
         }
         match kind {
             StructuredMatchKind::Path | StructuredMatchKind::PathValue => {
-                let found = self.fast_path_search::<P>(haystack, mode, limit, kind)?;
-                let unchecked_match = yaml_paths
-                    && !indexes_root
-                    && found.as_ref().is_ok_and(|matches| !matches.is_empty());
-                if unchecked_match && !is_single_yaml_document(bytes) {
-                    return None;
-                }
-                Some(found)
+                self.fast_path_search::<P>(haystack, mode, limit, kind)
             }
             StructuredMatchKind::Value if mode == StructuredMode::Yaml => {
                 self.fast_yaml_value_search::<P>(haystack, config, limit)
@@ -435,11 +455,27 @@ impl StructuredEngine {
         }
     }
 
+    /// Whether some comparison is with null.
+    fn compares_with_null(&self) -> bool {
+        let mut clauses =
+            (self.compiled_predicates.iter()).flat_map(|predicate| &predicate.clauses);
+        clauses.any(|clause| {
+            matches!(
+                clause.operator,
+                PredicateOperator::Eq(PredicateLiteral::Null)
+            )
+        })
+    }
+
     pub(super) fn fast_predicate_search<'a, P: HitPath>(
         &self,
         haystack: &'a str,
         mode: StructuredMode,
     ) -> Option<Vec<StructuredMatch<'a>>> {
+        // The YAML scanner passes over keys without values, which are null.
+        if mode == StructuredMode::Yaml && self.compares_with_null() {
+            return None;
+        }
         let bytes = haystack.as_bytes();
         // Expands one monomorphized fold per format, keeping dispatch out of the callback.
         macro_rules! fold {
@@ -471,7 +507,7 @@ impl StructuredEngine {
             StructuredMode::Yaml => fold!(
                 false,
                 yaml_fold_values_with_paths,
-                [self.predicate_item_needle.as_ref()],
+                [self.predicate_item_text.as_ref()],
                 |start, end| parse_yaml_predicate_value(&haystack[start..end])
             )?,
             StructuredMode::Toml => fold!(false, toml_fold_values_with_paths, [], |start, end| {
@@ -482,6 +518,76 @@ impl StructuredEngine {
         let states = merge_predicate_chunks(chunks)?;
         self.finish_predicate_states::<P>(haystack, &states, &mut matches);
         Some(matches)
+    }
+
+    /// Finds JSON predicate containers sequentially, without path lookups or parallel chunks.
+    #[cfg(feature = "python")]
+    pub(super) fn fast_predicate_objects<'a>(
+        &self,
+        haystack: &'a str,
+        limit: usize,
+    ) -> Vec<StructuredMatch<'a>> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut states = self.new_predicate_states();
+        let mut visit = |states: &mut Vec<PredicateState<'_>>,
+                         path: &[u8],
+                         start: usize,
+                         end: usize,
+                         depth: usize,
+                         containers: &[usize]| {
+            if !self.predicate_path_matches(path) {
+                return;
+            }
+            let Some(value) = parse_json_predicate_value(haystack, start, end) else {
+                return;
+            };
+            for (pattern, objects) in states {
+                for clause in &pattern.clauses {
+                    if !path_ends_with(path, &clause.suffix_bytes)
+                        || !matches!(evaluate_clause(&value, &clause.operator), Ok(true))
+                    {
+                        continue;
+                    }
+                    let Some(object_depth) = depth.checked_sub(clause.segments.len()) else {
+                        continue;
+                    };
+                    let Some(&object_start) = containers.get(object_depth) else {
+                        continue;
+                    };
+                    objects.record(
+                        &object_start.to_ne_bytes(),
+                        clause.clause_index,
+                        (start, end),
+                    );
+                }
+            }
+        };
+        json_fold_objects_with_paths(haystack.as_bytes(), &mut states, &mut visit);
+
+        let mut matches = Vec::new();
+        for (pattern, objects) in &states {
+            matches.extend(objects.map_complete(|object_key, _| {
+                let start = usize::from_ne_bytes(
+                    object_key
+                        .try_into()
+                        .expect("object keys are start offsets"),
+                );
+                let end = skip_value(haystack.as_bytes(), start);
+                make_structured_match(
+                    &haystack[start..end],
+                    (start, end),
+                    pattern.pattern_index,
+                    String::new(),
+                    StructuredMatchKind::Predicate,
+                )
+            }));
+        }
+        matches.sort_unstable_by_key(|matched| matched.start);
+        matches.dedup_by_key(|matched| matched.start);
+        matches.truncate(limit);
+        matches
     }
 
     /// Whether JSON values are parsed only once a clause's path matches theirs, which pays
@@ -644,7 +750,8 @@ impl StructuredEngine {
     ) -> Result<Vec<StructuredMatch<'a>>, SearchError> {
         let document = &stream[start..end];
         let mut matches =
-            with_stack_room(|| self.search_one_document::<P>(document, config, usize::MAX))?;
+            with_stack_room(|| self.search_one_document::<P>(document, config, usize::MAX))
+                .map_err(|error| error_in_stream(error, &stream[..start]))?;
         shift_matches(&mut matches, start);
         Ok(matches)
     }
@@ -691,8 +798,13 @@ impl StructuredEngine {
             };
             next = following;
             let document = &stream[start..end];
+            let failed = |error| error_in_stream(error, &stream[..start]);
             let matches_before = matches.len();
             let folded = folds
+                // Values before the last end where their brackets close, and are whole unless torn.
+                && ((following < bytes.len() && !may_hold_lines(document.as_bytes()))
+                    || is_whole_json(document.as_bytes()))
+                && (P::TRUSTS_JSON || is_valid_json(document))
                 && if lazy {
                     self.fold_stream_value::<true>(document, &mut path, &mut states)
                 } else {
@@ -700,7 +812,8 @@ impl StructuredEngine {
                 };
             if !folded {
                 let room = limit - matches_before;
-                matches.append(&mut self.search_one_document::<P>(document, config, room)?);
+                let found = self.search_one_document::<P>(document, config, room);
+                matches.append(&mut found.map_err(failed)?);
             } else if states.iter().any(|(_, objects)| !objects.is_empty()) {
                 self.finish_predicate_states::<P>(document, &states, &mut matches);
                 states.iter_mut().for_each(|(_, objects)| objects.clear());
@@ -709,6 +822,32 @@ impl StructuredEngine {
             matches.truncate(limit);
         }
         Ok((matches, next))
+    }
+
+    /// Searches `lines`, whole lines of JSON Lines that start with a value, on this thread,
+    /// each value as its own document.
+    ///
+    /// # Returns
+    ///
+    /// Up to `limit` matches, which are those that a search of all the JSON Lines finds in
+    /// `lines`. `None` if only that search tells what they are: when a value goes on past
+    /// `lines`, does not parse, or fails to be searched.
+    #[cfg(feature = "cli")]
+    pub(crate) fn search_json_lines<'a, P: HitPath>(
+        &self,
+        lines: &'a str,
+        config: SearchConfig,
+        limit: usize,
+    ) -> Option<Vec<StructuredMatch<'a>>> {
+        let bytes = lines.as_bytes();
+        let part = StreamPart {
+            values: skip_ws(bytes, 0)..bytes.len(),
+            // However long, a value has to end.
+            stops_before: Some(usize::MAX),
+        };
+        let searched = with_stack_room(|| self.search_stream_part::<P>(lines, part, config, limit));
+        let (matches, next) = searched.ok()?;
+        (next == bytes.len() || matches.len() == limit).then_some(matches)
     }
 
     /// Records in `states` the clauses that the scalars of `document`, one value of a JSON
@@ -793,7 +932,7 @@ impl StructuredEngine {
                 if LAZY && parsed_value.is_none() {
                     parsed_value = parse();
                 }
-                let Some(value) = parsed_value else {
+                let Some(value) = &parsed_value else {
                     return;
                 };
                 if matches!(evaluate_clause(value, &clause.operator), Ok(true)) {
@@ -837,6 +976,11 @@ impl StructuredEngine {
         if states.len() > 1 {
             matches[found..].sort_by_key(|matched| matched.start);
         }
+        if self.has_alternatives {
+            let mut distinct = matches.split_off(found);
+            distinct.dedup_by_key(|matched| (matched.start, matched.end, matched.pattern_index));
+            matches.append(&mut distinct);
+        }
     }
 
     #[inline(always)]
@@ -861,6 +1005,8 @@ impl StructuredEngine {
             .as_ref()
             .filter(|_| mode == StructuredMode::Json && !path_value && limit >= queries.len())
             .map(|batch| batch.navigate(bytes));
+        // The document that queries the YAML scanner can't answer are looked up in.
+        let document = LazyCell::new(|| read_first_yaml(haystack));
         let mut matches = Vec::with_capacity(limit.min(queries.len()));
         for (query_index, query) in queries.iter().enumerate() {
             let expected = if path_value {
@@ -879,9 +1025,12 @@ impl StructuredEngine {
                 },
                 StructuredMode::Yaml => match yaml_navigate_path(bytes, &query.segments) {
                     Some(span) => Some(span),
-                    None => match yaml_event_navigate(haystack, &query.segments)? {
-                        Ok(span) => span,
-                        Err(error) => return Some(Err(error)),
+                    None => match &*document {
+                        Some(document) => yaml_tree_navigate(document, &query.segments)?,
+                        None => match yaml_event_navigate(haystack, &query.segments)? {
+                            Ok(span) => span,
+                            Err(error) => return Some(Err(error)),
+                        },
                     },
                 },
                 // TOML navigation misses are inconclusive, so `?` defers to the parser.
@@ -928,6 +1077,39 @@ impl StructuredEngine {
         Some(Ok(matches))
     }
 
+    /// Whether the value pattern may be in text of `haystack` that is written with escapes
+    /// where the pattern isn't, so that scans of the written text miss it.
+    ///
+    /// # Arguments
+    ///
+    /// * `has_escapes` - Whether there may be escapes for characters that don't need one
+    pub(super) fn escapes_hide_value(
+        &self,
+        haystack: &str,
+        has_escapes: bool,
+        config: SearchConfig,
+    ) -> bool {
+        let needle = (self.value_matcher.as_ref()).and_then(PatternMatcher::prefilter_needle);
+        let Some(needle) = needle else {
+            return false;
+        };
+        let bytes = haystack.as_bytes();
+        if config.structured_mode() == Some(StructuredMode::Toml) {
+            return memchr::memchr(b'\\', bytes).is_some();
+        }
+        let Ok(pattern) = std::str::from_utf8(needle.as_bytes()) else {
+            return false;
+        };
+        let needs_escape = |byte: &u8| matches!(byte, b'"' | b'\\' | 0..=0x1F);
+        let folds = config.case_mode() == crate::CaseMode::AsciiInsensitive;
+        let is_sought = |escaped: char| {
+            pattern.contains(escaped)
+                || (folds && pattern.contains(escaped.to_ascii_lowercase()))
+                || (escaped == char::MAX && pattern.chars().any(|each| each.len_utf16() > 1))
+        };
+        needle.as_bytes().iter().any(needs_escape) || (has_escapes && has_escaped(bytes, is_sought))
+    }
+
     fn fast_value_search<'a, P: HitPath>(
         &self,
         haystack: &'a str,
@@ -942,9 +1124,30 @@ impl StructuredEngine {
         let pattern_len = needle.map_or(0, |needle| needle.as_bytes().len());
         let profile = structured_value_profile(bytes.len(), pattern_len, case_insensitive);
         // The prefilter needle folds case itself, so its matcher reads values unfolded.
-        let needle = needle.filter(|_| profile.strategy == StructuredValueStrategy::Prefiltered);
-        let matches_value = |value: &[u8]| matcher.any_pattern_matches(value, config);
-        let matches_naive = |value: &[u8]| value_matches(matcher, value, config, case_insensitive);
+        let is_prefiltered = profile.strategy == StructuredValueStrategy::Prefiltered;
+        let needle = needle.filter(|_| is_prefiltered);
+        let item_text = matcher.yaml_item_text.as_ref().filter(|_| is_prefiltered);
+        // Text with escapes is matched as it reads if the pattern is in it as written.
+        let matches_unescaped = |value: &[u8]| {
+            let read = (mode == StructuredMode::Json).then(|| decoded_json_key(value));
+            read.flatten()
+                .map(|read| value_matches(matcher, read.as_bytes(), config, case_insensitive))
+        };
+        let matches_as_read = |value: &[u8], matches: bool| {
+            if matches {
+                matches_unescaped(value).unwrap_or(true)
+            } else {
+                config.whole_word() && matches_unescaped(value).unwrap_or(false)
+            }
+        };
+        let matches_value =
+            |value: &[u8]| matches_as_read(value, matcher.any_pattern_matches(value, config));
+        let matches_naive = |value: &[u8]| {
+            matches_as_read(
+                value,
+                value_matches(matcher, value, config, case_insensitive),
+            )
+        };
         let collect = |start, end, path: P| {
             let node_text = &haystack[start..end];
             let path = path.into_string();
@@ -952,10 +1155,10 @@ impl StructuredEngine {
         };
         // A macro, since the scanners differ in hit types and only JSON is infallible.
         macro_rules! scan {
-            ($plain:path, $prefiltered:path, $optional:path $(, $depth:expr)?) => {{
-                let hits = $optional(match needle {
-                    Some(needle) => $prefiltered(
-                        bytes, needle, $($depth,)? limit, matches_value,
+            ($plain:path, $prefiltered:path, $prefilter:ident, $optional:path $(, $depth:expr)?) => {{
+                let hits = $optional(match $prefilter {
+                    Some(prefilter) => $prefiltered(
+                        bytes, prefilter, $($depth,)? limit, matches_value,
                     ),
                     None => $plain(bytes, limit, matches_naive),
                 })?;
@@ -966,51 +1169,42 @@ impl StructuredEngine {
             StructuredMode::Json => scan!(
                 json_scan_values,
                 json_scan_values_prefiltered,
+                needle,
                 Some,
                 profile.prefilter_min_depth
             ),
             StructuredMode::Yaml => scan!(
                 yaml_scan_values,
                 yaml_scan_values_prefiltered,
+                item_text,
                 std::convert::identity
             ),
             StructuredMode::Toml => scan!(
                 toml_scan_values,
                 toml_scan_values_prefiltered,
+                needle,
                 std::convert::identity
             ),
         }
     }
 
     /// The single pattern kind the scanners can answer for this pattern set, if any. Mixed
-    /// kinds, unparsed paths, and multiple value patterns need the full parser.
-    fn fast_query_kind(&self) -> Option<StructuredMatchKind> {
-        let all_parsed = |matcher: &PatternMatcher, queries: &[ParsedPathQuery]| {
-            matcher.pattern_indexes.len() == queries.len()
-        };
+    /// kinds, wildcards, and multiple value patterns need the full parser.
+    pub(super) fn fast_query_kind(&self) -> Option<StructuredMatchKind> {
+        if !self.loose_paths.is_empty() {
+            return None;
+        }
         match (
-            &self.path_matcher,
+            self.parsed_path_queries.is_empty(),
             &self.value_matcher,
-            &self.path_value_matcher,
+            self.parsed_path_value_queries.is_empty(),
         ) {
-            (Some(paths), None, None) if all_parsed(paths, &self.parsed_path_queries) => {
-                Some(StructuredMatchKind::Path)
-            }
-            (None, None, Some(path_values))
-                if all_parsed(path_values, &self.parsed_path_value_queries) =>
-            {
-                Some(StructuredMatchKind::PathValue)
-            }
-            (None, Some(values), None) if values.pattern_indexes.len() == 1 => {
+            (false, None, true) => Some(StructuredMatchKind::Path),
+            (true, None, false) => Some(StructuredMatchKind::PathValue),
+            (true, Some(values), true) if values.pattern_indexes.len() == 1 => {
                 Some(StructuredMatchKind::Value)
             }
-            (Some(_), None, None)
-            | (None, None, Some(_))
-            | (None, Some(_), None)
-            | (None, None, None)
-            | (Some(_), Some(_), _)
-            | (Some(_), None, Some(_))
-            | (None, Some(_), Some(_)) => None,
+            _ => None,
         }
     }
 
@@ -1027,154 +1221,8 @@ impl StructuredEngine {
         if !scan_meets_markers && has_yaml_document_marker(haystack.as_bytes()) {
             return None;
         }
-        if let Some(matches) =
-            self.fast_value_search::<P>(haystack, config, StructuredMode::Yaml, limit)
-        {
-            return Some(Ok(matches));
-        }
-        if scan_meets_markers && has_yaml_document_marker(haystack.as_bytes()) {
-            return None;
-        }
-        self.yaml_event_value_search::<P>(haystack, config, limit)
-    }
-
-    /// Finds value matches by walking libyaml events, for syntax the byte scanner rejects.
-    /// Returns `None` at a key that is a collection, an alias, or a merge, which only the full
-    /// parser reads correctly.
-    fn yaml_event_value_search<'a, P: HitPath>(
-        &self,
-        haystack: &'a str,
-        config: SearchConfig,
-        limit: usize,
-    ) -> Option<Result<Vec<StructuredMatch<'a>>, SearchError>> {
-        let matcher = self.value_matcher.as_ref().expect("checked by caller");
-        let case_insensitive = config.case_mode() == crate::CaseMode::AsciiInsensitive;
-        let mut matches = Vec::with_capacity(limit.min(64));
-        let mut path_stack: Vec<PathStackEntry> = Vec::with_capacity(32);
-        let mut path = Vec::with_capacity(128);
-        path.push(b'$');
-
-        let mut parser = YamlParser::new();
-        let mut yaml_bytes = haystack.as_bytes();
-        parser.set_input_string(&mut yaml_bytes);
-
-        loop {
-            let event = match parser.parse() {
-                Ok(event) => event,
-                Err(error) => {
-                    return Some(Err(SearchError::StructuredParse {
-                        mode: StructuredMode::Yaml,
-                        message: error.to_string(),
-                    }));
-                }
-            };
-            let expecting_key = path_stack
-                .last()
-                .is_some_and(|entry| entry.array_index.is_none() && entry.expecting_key);
-            if expecting_key
-                && (matches!(
-                    event.data,
-                    YamlEventData::Alias { .. }
-                        | YamlEventData::SequenceStart { .. }
-                        | YamlEventData::MappingStart { .. }
-                ) || is_yaml_merge_event(&event.data))
-            {
-                return None;
-            }
-
-            match &event.data {
-                YamlEventData::StreamEnd => break,
-                YamlEventData::Scalar { value, style, .. } => {
-                    let start = usize::try_from(event.start_mark.index).unwrap_or(0);
-                    let end = usize::try_from(event.end_mark.index).unwrap_or(start);
-                    let raw_text = &haystack[start..end];
-                    let match_text = match classify_yaml_plain_scalar(raw_text, *style) {
-                        PlainYamlScalarKind::Null => "null",
-                        PlainYamlScalarKind::Bool(true) => "true",
-                        PlainYamlScalarKind::Bool(false) => "false",
-                        PlainYamlScalarKind::Number => raw_text,
-                        PlainYamlScalarKind::String => value.as_str(),
-                    };
-
-                    if !expecting_key
-                        && value_matches(matcher, match_text.as_bytes(), config, case_insensitive)
-                    {
-                        let path_str = P::build(|| {
-                            String::from_utf8(path.clone()).expect("path is always valid UTF-8")
-                        })
-                        .into_string();
-                        matches.push(make_structured_match(
-                            raw_text,
-                            (start, end),
-                            0,
-                            path_str,
-                            StructuredMatchKind::Value,
-                        ));
-                        if matches.len() == limit {
-                            break;
-                        }
-                    }
-
-                    if let Some(entry) = path_stack.last_mut() {
-                        if let Some(index) = entry.array_index.as_mut() {
-                            *index += 1;
-                            path.truncate(entry.path_len);
-                            append_array_segment(&mut path, *index);
-                        } else if entry.expecting_key {
-                            let path_len_before = entry.path_len;
-                            path.truncate(path_len_before);
-                            append_key_segment(&mut path, value.as_bytes());
-                            entry.expecting_key = false;
-                        } else {
-                            entry.expecting_key = true;
-                        }
-                    }
-                }
-                // An alias is a whole value whose content was already searched.
-                YamlEventData::Alias { .. } => {
-                    if let Some(entry) = path_stack.last_mut() {
-                        if let Some(index) = entry.array_index.as_mut() {
-                            *index += 1;
-                            path.truncate(entry.path_len);
-                            append_array_segment(&mut path, *index);
-                        } else {
-                            entry.expecting_key = !entry.expecting_key;
-                        }
-                    }
-                }
-                YamlEventData::SequenceStart { .. } => {
-                    path_stack.push(PathStackEntry {
-                        path_len: path.len(),
-                        expecting_key: false,
-                        array_index: Some(0),
-                    });
-                    append_array_segment(&mut path, 0);
-                }
-                YamlEventData::MappingStart { .. } => {
-                    path_stack.push(PathStackEntry {
-                        path_len: path.len(),
-                        expecting_key: true,
-                        array_index: None,
-                    });
-                }
-                YamlEventData::SequenceEnd | YamlEventData::MappingEnd => {
-                    if let Some(entry) = path_stack.pop() {
-                        path.truncate(entry.path_len);
-                    }
-                    if let Some(parent) = path_stack.last_mut() {
-                        if let Some(idx) = parent.array_index.as_mut() {
-                            *idx += 1;
-                            path.truncate(parent.path_len);
-                            append_array_segment(&mut path, *idx);
-                        } else {
-                            parent.expecting_key = true;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        Some(Ok(matches))
+        self.fast_value_search::<P>(haystack, config, StructuredMode::Yaml, limit)
+            .map(Ok)
     }
 }
 
@@ -1218,9 +1266,8 @@ mod tests {
 
     #[test]
     fn yaml_document_markers_are_found_across_scan_blocks() {
-        // Markers before, across and after the 128-byte blocks, at the very end, and near
-        // misses: two dashes, a dash line, and dashes not at a line start.
-        for marker_at in [1_usize, 2, 125, 126, 127, 128, 129, 255, 256, 300, 397] {
+        // Near misses are two dashes, a dash line, and dashes not at a line start.
+        for marker_at in 1..=397 {
             for (marker, found) in [
                 (&b"---"[..], true),
                 (b"--", false),
@@ -1500,15 +1547,16 @@ mod tests {
         let up_to_the_long_value = search(0..stream.len(), Some(JSON_PARALLEL_SCAN_LEN));
         let first_value = search(0..8, None);
         let up_to_the_cut_value = search(cut - 8..stream.len(), Some(JSON_PARALLEL_SCAN_LEN));
-        let every_value = search(0..stream.len(), None);
+        let every_value = search(0..cut, None);
         let whole_stream = engine.search(&stream, config, usize::MAX);
 
         assert_eq!(up_to_the_long_value, (vec![5, 13], long_start));
         assert_eq!(first_value, (vec![5], 8));
         assert_eq!(up_to_the_cut_value, (vec![cut - 3], cut));
         // The long value's numbers sit in an array, which the pattern's path does not name.
-        assert_eq!(every_value, (vec![5, 13, cut - 3], stream.len()));
-        assert_eq!(whole_stream.map(|found| found.len()), Ok(3));
+        assert_eq!(every_value, (vec![5, 13, cut - 3], cut));
+        // The parser reports what follows the last value.
+        assert!(whole_stream.is_err());
     }
 
     #[test]

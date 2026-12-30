@@ -68,6 +68,14 @@ pub(crate) fn yaml_navigate_path(bytes: &[u8], segments: &[PathSegment]) -> Opti
                     return extract_yaml_value_span(bytes, item_pos);
                 }
 
+                // What looks like keys below these is their text, or takes the parser.
+                if matches!(
+                    bytes.get(item_pos),
+                    Some(b'|' | b'>' | b'"' | b'\'' | b'[' | b'{' | b'&' | b'!' | b'*')
+                ) {
+                    return None;
+                }
+
                 // The item's keys sit at `dash_indent + 2`, starting on the dash line itself.
                 child_indent = dash_indent + 2;
                 scan_from = item_pos - 2 - dash_indent;
@@ -76,6 +84,14 @@ pub(crate) fn yaml_navigate_path(bytes: &[u8], segments: &[PathSegment]) -> Opti
     }
 
     None
+}
+
+/// Returns whether a line is a non-empty sequence item at `indent`.
+fn is_sequence_item_at(bytes: &[u8], line_start: usize, indent: usize) -> bool {
+    let content = skip_spaces(bytes, line_start);
+    count_indent(bytes, line_start) == indent
+        && bytes.get(content) == Some(&b'-')
+        && bytes.get(content + 1) == Some(&b' ')
 }
 
 /// Returns the start of the next content line after `pos`'s line.
@@ -118,35 +134,55 @@ fn find_yaml_key(
 pub(super) fn find_key_colon(bytes: &[u8], start: usize, line_end: usize) -> Option<usize> {
     memchr_iter(b':', &bytes[start..line_end])
         .map(|offset| start + offset)
-        .find(|&colon| matches!(bytes.get(colon + 1), None | Some(b' ' | b'\n')))
+        .find(|&colon| {
+            matches!(
+                bytes.get(colon + 1),
+                None | Some(b' ' | b'\t' | b'\r' | b'\n')
+            )
+        })
 }
 
 /// Finds the `target_idx`th item of the sequence whose first content line starts at or after
 /// line `start`, with items at `indent` under a key at `parent_indent` (`None` at the root),
 /// and returns `(content_after_dash, indent)`.
 ///
-/// Items are found with `memmem`, then one pass checks that no line between the first and the
-/// target is indented at most `parent_indent`, which would end the sequence first.
+/// Empty items are left to the parser: their value can start on the following line, so the
+/// inline span calculation cannot represent them. Counting one here would also skip it when
+/// finding a later item.
 fn find_yaml_sequence_item(
     bytes: &[u8],
     start: usize,
     (indent, parent_indent): (usize, Option<usize>),
     target_idx: usize,
 ) -> Option<(usize, usize)> {
-    let is_item = |line_start: usize| {
-        count_indent(bytes, line_start) == indent && bytes[line_start + indent..].starts_with(b"- ")
-    };
+    let is_item = |line_start: usize| is_sequence_item_at(bytes, line_start, indent);
     // A nested sequence on its parent's dash line (`- - x`) is left to the parser.
     let first = next_content_line(bytes, &mut (start..bytes.len()))?.start;
     if !is_item(first) {
         return None;
     }
-    // The first item has no newline before it in the searched slice.
     let item = match target_idx.checked_sub(1) {
         None => first,
-        Some(later) => memmem::find_iter(&bytes[first..], &sequence_item_prefix(indent))
-            .nth(later)
-            .map(|offset| first + offset + 1)?,
+        Some(mut later) => {
+            let mut prefix = sequence_item_prefix(indent);
+            let _ = prefix.pop();
+            let mut found = None;
+            for offset in memmem::find_iter(&bytes[first..], &prefix) {
+                let line_start = first + offset + 1;
+                match bytes.get(line_start + indent + 1) {
+                    Some(b' ') => {
+                        if later == 0 {
+                            found = Some(line_start);
+                            break;
+                        }
+                        later -= 1;
+                    }
+                    None | Some(b'\n' | b'\r' | b'\t') => return None,
+                    _ => {}
+                }
+            }
+            found?
+        }
     };
     if let Some(parent_indent) = parent_indent {
         // Sequences at their key's indentation are ended by any shallow line but an item.
@@ -259,5 +295,52 @@ mod tests {
         );
         let nested = [PathSegment::Index(2), PathSegment::Index(0)];
         assert_eq!(navigate(document, &nested), None);
+    }
+
+    #[test]
+    fn exact_indexed_paths_remain_navigable() {
+        let document = "tags:\n- name: actions\n  description: x\n";
+        assert_eq!(
+            navigate(document, &[key("tags"), PathSegment::Index(0), key("name")]),
+            Some("actions")
+        );
+    }
+
+    #[test]
+    fn crlf_mapping_items_are_left_to_the_parser() {
+        let document = "- key:\r\n  nested: 1\r\n- next\r\n";
+
+        assert_eq!(navigate(document, &[PathSegment::Index(0)]), None);
+        assert_eq!(navigate(document, &[PathSegment::Index(1)]), Some("next"));
+    }
+
+    #[test]
+    fn empty_sequence_items_are_not_skipped() {
+        let document = "- first\n-\n  a: 1\n- last\n";
+        let item = |index| navigate(document, &[PathSegment::Index(index)]);
+
+        assert_eq!(item(0), Some("first"));
+        assert_eq!(item(1), None);
+        assert_eq!(item(2), None);
+    }
+
+    #[test]
+    fn keys_are_not_found_in_the_text_of_items() {
+        for item in [
+            "|\n  a: 1",
+            ">- # c\n\n  a: 1",
+            "&x |\n  a: 1",
+            "\"x\n  a: 1\"",
+        ] {
+            let document = format!("- {item}\n- a: 2\n");
+            assert_eq!(
+                navigate(&document, &[PathSegment::Index(0), key("a")]),
+                None
+            );
+            assert_eq!(
+                navigate(&document, &[PathSegment::Index(1), key("a")]),
+                Some("2")
+            );
+        }
     }
 }

@@ -1,226 +1,182 @@
 use std::borrow::Cow;
 
-use json_spanned_value::{Value as JsonValueInner, spanned as json_spanned};
-use libyaml_safer::{
-    Document as YamlDocument, Node as YamlNode, NodeData as YamlNodeData,
-    ScalarStyle as YamlScalarStyle,
-};
+use libyaml_safer::ScalarStyle as YamlScalarStyle;
+use memchr::memchr;
 use toml_spanner::{Item as TomlItem, Value as TomlValue};
 
+use super::tree::{NodeData, NodeRef};
+use super::value::is_yaml_decimal;
 use super::value::{
-    PlainYamlScalarKind, classify_yaml_plain_scalar, is_yaml_merge_key, yaml_base_60,
-    yaml_document_byte_range, yaml_document_key_text, yaml_mapping_entries, yaml_special_float,
+    PlainYamlScalarKind, classify_yaml_plain_scalar, is_yaml_merge_key, key_text, mapping_entries,
+    yaml_base_60, yaml_special_float,
 };
+use super::yaml_stream::read_yaml;
 use super::{CompiledPredicatePattern, PathSegment};
+use crate::json_scanner::json_scalar_text_at;
 use crate::structured_predicate::{Number, PredicateTypeError, PredicateValue, evaluate_clause};
 
 pub(super) struct ResolvedPredicateScalar<'value> {
-    start: usize,
-    end: usize,
-    value: PredicateValue<'value>,
-}
-
-pub(super) trait PredicateResolver {
-    fn resolve<'value>(
-        &'value self,
-        segments: &[PathSegment],
-    ) -> Result<Option<ResolvedPredicateScalar<'value>>, PredicateTypeError>;
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) node_id: Option<u32>,
+    pub(super) value: PredicateValue<'value>,
 }
 
 type PredicateEvaluationError<'a> = (&'a [PathSegment], PredicateTypeError);
 
-pub(super) fn evaluate_compiled_predicate<'pattern>(
-    resolver: &impl PredicateResolver,
+/// Finds the value that `predicate` compares first in the object `node`, if it matches.
+pub(super) fn evaluate_compiled_predicate<'pattern, 'value>(
+    node: impl PredicateNode<'value>,
+    haystack: &'value str,
     predicate: &'pattern CompiledPredicatePattern,
-) -> Result<Option<(usize, usize)>, PredicateEvaluationError<'pattern>> {
+) -> Result<Option<(usize, usize, Option<u32>)>, PredicateEvaluationError<'pattern>> {
     let mut anchor = None;
     for clause in &predicate.clauses {
-        let resolved = resolver
-            .resolve(&clause.segments)
+        let resolved = resolve(node, haystack, &clause.segments)
             .map_err(|error| (clause.segments.as_slice(), error))?;
         let Some(resolved) = resolved else {
             return Ok(None);
         };
-        if !evaluate_clause(resolved.value, &clause.operator)
+        if !evaluate_clause(&resolved.value, &clause.operator)
             .map_err(|error| (clause.segments.as_slice(), error))?
         {
             return Ok(None);
         }
-        anchor.get_or_insert((resolved.start, resolved.end));
+        anchor.get_or_insert((resolved.start, resolved.end, resolved.node_id));
     }
     Ok(anchor)
 }
 
-pub(super) trait PredicateNode {
-    type Context: ?Sized;
-
-    fn child<'node>(
-        &'node self,
-        context: &'node Self::Context,
+/// A node of a parsed document whose values predicates compare.
+pub(super) trait PredicateNode<'value>: Copy {
+    /// The value at `segment`, or an error if the node has no such children.
+    fn child(
+        self,
         segment: &PathSegment,
-        haystack: &'node str,
-    ) -> Result<Option<&'node Self>, PredicateTypeError>;
+        haystack: &'value str,
+    ) -> Result<Option<Self>, PredicateTypeError>;
 
-    fn scalar<'node>(
-        &'node self,
-        haystack: &'node str,
-    ) -> Result<ResolvedPredicateScalar<'node>, PredicateTypeError>;
+    fn scalar(
+        self,
+        haystack: &'value str,
+    ) -> Result<ResolvedPredicateScalar<'value>, PredicateTypeError>;
 }
 
-pub(super) struct AstPredicateResolver<'a, Node: PredicateNode> {
-    context: &'a Node::Context,
-    node: &'a Node,
-    haystack: &'a str,
-}
-
-impl<'a, Node: PredicateNode> AstPredicateResolver<'a, Node> {
-    pub(super) fn new(context: &'a Node::Context, node: &'a Node, haystack: &'a str) -> Self {
-        Self {
-            context,
-            node,
-            haystack,
-        }
+fn resolve<'value>(
+    node: impl PredicateNode<'value>,
+    haystack: &'value str,
+    segments: &[PathSegment],
+) -> Result<Option<ResolvedPredicateScalar<'value>>, PredicateTypeError> {
+    let mut node = node;
+    for segment in segments {
+        let Some(child) = node.child(segment, haystack)? else {
+            return Ok(None);
+        };
+        node = child;
     }
+    node.scalar(haystack).map(Some)
 }
 
-impl<Node: PredicateNode> PredicateResolver for AstPredicateResolver<'_, Node> {
-    fn resolve<'value>(
-        &'value self,
-        segments: &[PathSegment],
-    ) -> Result<Option<ResolvedPredicateScalar<'value>>, PredicateTypeError> {
-        let mut node = self.node;
-        for segment in segments {
-            let Some(child) = node.child(self.context, segment, self.haystack)? else {
-                return Ok(None);
-            };
-            node = child;
-        }
-        node.scalar(self.haystack).map(Some)
-    }
-}
-
-// JSON and TOML own their children; YAML's document-indexed lookup stays separate.
-macro_rules! impl_ast_predicate_node {
-    ($node_type:ty, $node:ident, $haystack:ident => $inner:expr, $span:expr;
-        $value_type:ident, $mapping:ident, $boolean:ident $(, $null:ident)?;
-        $key:ident, $entries:ident => $lookup:expr;
-        $number:pat $(, written: $written:pat)?
-    ) => {
-        impl PredicateNode for $node_type {
-            type Context = ();
-
-            fn child<'node>(
-                &'node $node,
-                _context: &'node Self::Context,
-                segment: &PathSegment,
-                _haystack: &'node str,
-            ) -> Result<Option<&'node Self>, PredicateTypeError> {
-                match (segment, $inner) {
-                    (PathSegment::Key($key), $value_type::$mapping($entries)) => Ok($lookup),
-                    (PathSegment::Index(index), $value_type::Array(values)) => {
-                        Ok(values.get(*index))
-                    }
-                    (PathSegment::Key(_), _) | (PathSegment::Index(_), _) => {
-                        Err(PredicateTypeError::InvalidContainer)
-                    }
-                }
-            }
-
-            fn scalar<'node>(
-                &'node $node,
-                $haystack: &'node str,
-            ) -> Result<ResolvedPredicateScalar<'node>, PredicateTypeError> {
-                let (start, end) = $span;
-                let value = match $inner {
-                    $($value_type::$null => PredicateValue::Null,)?
-                    $value_type::$boolean(value) => PredicateValue::Bool(*value),
-                    $number => PredicateValue::Number(parse_numeric_text(&$haystack[start..end])?),
-                    $value_type::String(value) => PredicateValue::String(value.as_ref()),
-                    $($written => PredicateValue::String(&$haystack[start..end]),)?
-                    $value_type::Array(_) | $value_type::$mapping(_) => {
-                        return Err(PredicateTypeError::MissingScalar);
-                    }
-                };
-                Ok(ResolvedPredicateScalar { start, end, value })
-            }
-        }
-    };
-}
-
-impl_ast_predicate_node!(json_spanned::Value, self, haystack => self.get_ref(), self.span();
-    JsonValueInner, Object, Bool, Null;
-    key, entries => entries.get(key.as_str());
-    JsonValueInner::Number(_)
-);
-
-impl PredicateNode for YamlNode {
-    type Context = YamlDocument;
-
-    fn child<'node>(
-        &'node self,
-        document: &'node Self::Context,
+impl<'value> PredicateNode<'value> for NodeRef<'value, '_> {
+    fn child(
+        self,
         segment: &PathSegment,
-        haystack: &'node str,
-    ) -> Result<Option<&'node Self>, PredicateTypeError> {
-        match (segment, &self.data) {
-            (PathSegment::Key(expected), YamlNodeData::Mapping { pairs, .. }) => {
+        haystack: &'value str,
+    ) -> Result<Option<Self>, PredicateTypeError> {
+        match (segment, self.data()) {
+            (PathSegment::Key(expected), NodeData::Mapping) => {
                 let mut merges = false;
-                for pair in pairs {
-                    let key = yaml_document_key_text(document, pair.key, haystack);
-                    if key == "<<" && is_yaml_merge_key(document, pair.key) {
+                for (key, child) in self.pairs() {
+                    if is_yaml_merge_key(key) {
                         merges = true;
-                    } else if key == expected
-                        && let Some(child) = document.get_node(pair.value)
-                    {
+                    } else if key_text(key, haystack) == expected {
                         return Ok(Some(child));
                     }
                 }
                 // Merged keys never replace the mapping's own, so they're only looked up after.
                 Ok(merges
                     .then(|| {
-                        yaml_mapping_entries(document, pairs, haystack)
-                            .find(|&(key, _)| key == expected)
+                        mapping_entries(self, haystack, false).find(|&(key, _)| key == expected)
                     })
                     .flatten()
                     .map(|(_, child)| child))
             }
-            (PathSegment::Index(index), YamlNodeData::Sequence { items, .. }) => Ok(items
-                .get(*index)
-                .and_then(|child_id| document.get_node(*child_id))),
-            (PathSegment::Key(_), _) | (PathSegment::Index(_), _) => {
+            (PathSegment::Index(index), NodeData::Sequence) => Ok(self.items().nth(*index)),
+            (PathSegment::Key(_) | PathSegment::Index(_), _) => {
                 Err(PredicateTypeError::InvalidContainer)
             }
         }
     }
 
-    fn scalar<'node>(
-        &'node self,
-        haystack: &'node str,
-    ) -> Result<ResolvedPredicateScalar<'node>, PredicateTypeError> {
-        let YamlNodeData::Scalar { value, style } = &self.data else {
+    fn scalar(
+        self,
+        _haystack: &'value str,
+    ) -> Result<ResolvedPredicateScalar<'value>, PredicateTypeError> {
+        let Some((text, style)) = NodeRef::scalar(self) else {
             return Err(PredicateTypeError::MissingScalar);
         };
-        let (start, end) =
-            yaml_document_byte_range(self).ok_or(PredicateTypeError::MissingScalar)?;
-        let node_text = &haystack[start..end];
-        let value = match classify_yaml_plain_scalar(node_text, *style) {
+        let (start, end) = self.span();
+        let value = match classify_yaml_plain_scalar(text, style) {
             PlainYamlScalarKind::Null => PredicateValue::Null,
+            // A key without a value has null.
+            PlainYamlScalarKind::String if style == YamlScalarStyle::Plain && text.is_empty() => {
+                PredicateValue::Null
+            }
             PlainYamlScalarKind::Bool(value) => PredicateValue::Bool(value),
-            PlainYamlScalarKind::Number => PredicateValue::Number(parse_numeric_text(node_text)?),
-            PlainYamlScalarKind::String => PredicateValue::String(value.as_str()),
+            PlainYamlScalarKind::Number => PredicateValue::Number(parse_numeric_text(text)?),
+            PlainYamlScalarKind::String => PredicateValue::String(Cow::Borrowed(text)),
         };
-        Ok(ResolvedPredicateScalar { start, end, value })
+        Ok(ResolvedPredicateScalar {
+            start,
+            end,
+            node_id: Some(self.index()),
+            value,
+        })
     }
 }
 
-// TOML datetimes compare as written, like RFC 3339 timestamps in JSON and YAML strings.
-// Only scalars are compared, so a table's span, which takes a walk over it, isn't needed.
-impl_ast_predicate_node!(TomlItem<'_>, self, haystack => self.value(),
-    (self.span().start as usize, self.span().end as usize);
-    TomlValue, Table, Boolean;
-    key, entries => entries.get(key);
-    TomlValue::Integer(_) | TomlValue::Float(_), written: TomlValue::DateTime(_)
-);
+impl<'value> PredicateNode<'value> for &'value TomlItem<'_> {
+    fn child(
+        self,
+        segment: &PathSegment,
+        _haystack: &'value str,
+    ) -> Result<Option<Self>, PredicateTypeError> {
+        match (segment, self.value()) {
+            (PathSegment::Key(key), TomlValue::Table(entries)) => Ok(entries.get(key)),
+            (PathSegment::Index(index), TomlValue::Array(values)) => Ok(values.get(*index)),
+            (PathSegment::Key(_) | PathSegment::Index(_), _) => {
+                Err(PredicateTypeError::InvalidContainer)
+            }
+        }
+    }
+
+    // TOML datetimes compare as written, like RFC 3339 timestamps in JSON and YAML strings.
+    // Only scalars are compared, so a table's span, which takes a walk over it, isn't needed.
+    fn scalar(
+        self,
+        haystack: &'value str,
+    ) -> Result<ResolvedPredicateScalar<'value>, PredicateTypeError> {
+        let (start, end) = (self.span().start as usize, self.span().end as usize);
+        let raw_text = &haystack[start..end];
+        let value = match self.value() {
+            TomlValue::Boolean(value) => PredicateValue::Bool(*value),
+            TomlValue::Integer(_) | TomlValue::Float(_) => {
+                PredicateValue::Number(parse_numeric_text(raw_text)?)
+            }
+            TomlValue::String(value) => PredicateValue::String(Cow::Borrowed(*value)),
+            TomlValue::DateTime(_) => PredicateValue::String(Cow::Borrowed(raw_text)),
+            TomlValue::Array(_) | TomlValue::Table(_) => {
+                return Err(PredicateTypeError::MissingScalar);
+            }
+        };
+        Ok(ResolvedPredicateScalar {
+            start,
+            end,
+            node_id: None,
+            value,
+        })
+    }
+}
 
 pub(super) fn parse_numeric_text(raw_text: &str) -> Result<Number, PredicateTypeError> {
     if let Some(value) = parse_small_integer(raw_text.as_bytes()) {
@@ -236,6 +192,42 @@ pub(super) fn parse_numeric_text(raw_text: &str) -> Result<Number, PredicateType
         .or_else(|| yaml_special_float(&normalized).map(Number::Float))
         .or_else(|| yaml_base_60(&normalized))
         .ok_or(PredicateTypeError::InvalidNumber)
+}
+
+/// The normalized text and radix of a YAML integer, including integers too large for `Number`.
+pub(super) fn yaml_integer_text(raw_text: &str) -> Option<(Cow<'_, str>, u32)> {
+    let normalized = if raw_text.contains('_') {
+        Cow::Owned(raw_text.replace('_', ""))
+    } else {
+        Cow::Borrowed(raw_text)
+    };
+    let unsigned = normalized
+        .strip_prefix(['+', '-'])
+        .unwrap_or(normalized.as_ref());
+    let valid_digits = |digits: &[u8], radix: u32| {
+        !digits.is_empty()
+            && digits.iter().all(|byte| match radix {
+                16 => byte.is_ascii_hexdigit(),
+                8 => matches!(byte, b'0'..=b'7'),
+                2 => matches!(byte, b'0' | b'1'),
+                _ => false,
+            })
+    };
+    let radix = match unsigned.as_bytes() {
+        [b'0', b'x' | b'X', digits @ ..] if valid_digits(digits, 16) => 16,
+        [b'0', b'o' | b'O', digits @ ..] if valid_digits(digits, 8) => 8,
+        [b'0', b'b' | b'B', digits @ ..] if valid_digits(digits, 2) => 2,
+        bytes
+            if is_yaml_decimal(bytes)
+                && !bytes.contains(&b'.')
+                && !bytes.contains(&b'e')
+                && !bytes.contains(&b'E') =>
+        {
+            10
+        }
+        _ => return None,
+    };
+    Some((normalized, radix))
 }
 
 /// Parses YAML and TOML integers written with a `0x`, `0o`, or `0b` prefix.
@@ -288,10 +280,10 @@ pub(super) fn parse_json_predicate_value(
     match text.as_bytes()[start] {
         b'"' => {
             let inner = text.get(start + 1..end.saturating_sub(1))?;
-            if inner.contains('\\') {
-                return None;
-            }
-            Some(PredicateValue::String(inner))
+            let value = json_scalar_text_at(text.as_bytes(), start, end)
+                .filter(|_| memchr(b'\\', inner.as_bytes()).is_some())
+                .unwrap_or(Cow::Borrowed(inner));
+            Some(PredicateValue::String(value))
         }
         b'n' => Some(PredicateValue::Null),
         b't' => Some(PredicateValue::Bool(true)),
@@ -304,18 +296,31 @@ pub(super) fn parse_json_predicate_value(
 
 pub(super) fn parse_yaml_predicate_value(raw_text: &str) -> Option<PredicateValue<'_>> {
     let trimmed = raw_text.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
     if is_wrapped_quote(trimmed) {
-        return Some(PredicateValue::String(&trimmed[1..trimmed.len() - 1]));
+        let inner = &trimmed[1..trimmed.len() - 1];
+        return Some(PredicateValue::String(
+            if inner.contains(['\\', '\'', '\n']) {
+                Cow::Owned(yaml_quoted_text(trimmed)?)
+            } else {
+                Cow::Borrowed(inner)
+            },
+        ));
     }
     match classify_yaml_plain_scalar(trimmed, YamlScalarStyle::Plain) {
         PlainYamlScalarKind::Null => Some(PredicateValue::Null),
+        PlainYamlScalarKind::String if trimmed.is_empty() => Some(PredicateValue::Null),
         PlainYamlScalarKind::Bool(value) => Some(PredicateValue::Bool(value)),
         PlainYamlScalarKind::Number => parse_numeric_text(trimmed).ok().map(PredicateValue::Number),
-        PlainYamlScalarKind::String => Some(PredicateValue::String(trimmed)),
+        PlainYamlScalarKind::String => Some(PredicateValue::String(Cow::Borrowed(trimmed))),
     }
+}
+
+/// Reads a quoted YAML scalar with escapes or line breaks in it.
+#[cold]
+fn yaml_quoted_text(quoted: &str) -> Option<String> {
+    let (documents, _) = read_yaml(quoted);
+    let (text, _) = documents.first()?.root()?.scalar()?;
+    Some(text.to_owned())
 }
 
 pub(super) fn parse_toml_predicate_value(raw_text: &str) -> Option<PredicateValue<'_>> {
@@ -324,7 +329,14 @@ pub(super) fn parse_toml_predicate_value(raw_text: &str) -> Option<PredicateValu
         return None;
     }
     if is_wrapped_quote(trimmed) {
-        return Some(PredicateValue::String(&trimmed[1..trimmed.len() - 1]));
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let as_written =
+            !inner.starts_with(['"', '\'']) && (trimmed.starts_with('\'') || !inner.contains('\\'));
+        return Some(PredicateValue::String(if as_written {
+            Cow::Borrowed(inner)
+        } else {
+            Cow::Owned(toml_quoted_text(trimmed)?)
+        }));
     }
     if trimmed.eq_ignore_ascii_case("true") {
         return Some(PredicateValue::Bool(true));
@@ -332,11 +344,27 @@ pub(super) fn parse_toml_predicate_value(raw_text: &str) -> Option<PredicateValu
     if trimmed.eq_ignore_ascii_case("false") {
         return Some(PredicateValue::Bool(false));
     }
-    Some(
-        parse_numeric_text(trimmed)
-            .ok()
-            .map_or(PredicateValue::String(trimmed), PredicateValue::Number),
-    )
+    Some(parse_numeric_text(trimmed).ok().map_or(
+        PredicateValue::String(Cow::Borrowed(trimmed)),
+        PredicateValue::Number,
+    ))
+}
+
+/// Reads a TOML string with escapes or three quotes around it.
+#[cold]
+fn toml_quoted_text(quoted: &str) -> Option<String> {
+    let arena = toml_spanner::Arena::new();
+    let assignment = format!("v = {quoted}");
+    let document = toml_spanner::parse(&assignment, &arena).ok()?;
+    match document.table().get("v")?.value() {
+        TomlValue::String(value) => Some((*value).to_owned()),
+        TomlValue::Integer(_)
+        | TomlValue::Float(_)
+        | TomlValue::Boolean(_)
+        | TomlValue::DateTime(_)
+        | TomlValue::Array(_)
+        | TomlValue::Table(_) => None,
+    }
 }
 
 fn is_wrapped_quote(text: &str) -> bool {
@@ -379,6 +407,38 @@ mod tests {
         }
         for text in ["", "-", "+1", "1.5", "1_000", "0x1F", "1234567890123456789"] {
             assert_eq!(parse_small_integer(text.as_bytes()), None, "{text}");
+        }
+    }
+
+    #[cfg(feature = "python")]
+    #[test]
+    fn yaml_integer_text_recognizes_arbitrary_size_integers() {
+        for (raw, expected, radix) in [
+            ("9223372036854775808", "9223372036854775808", 10),
+            (
+                "+1_000_000_000_000_000_000_000",
+                "+1000000000000000000000",
+                10,
+            ),
+            ("-0xFFFF_FFFF", "-0xFFFFFFFF", 16),
+            ("0o777_777", "0o777777", 8),
+            ("0b1010_1010", "0b10101010", 2),
+        ] {
+            let (text, found_radix) = yaml_integer_text(raw).expect("an integer");
+            assert_eq!(text, expected, "{raw}");
+            assert_eq!(found_radix, radix, "{raw}");
+        }
+        for raw in [
+            "1.0",
+            "1e3",
+            "0x",
+            "1:30",
+            "1000000000000000000000:20:30",
+            "1:60",
+            ".inf",
+            "1:30.5",
+        ] {
+            assert!(yaml_integer_text(raw).is_none(), "{raw}");
         }
     }
 

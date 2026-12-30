@@ -1,13 +1,12 @@
-use std::{borrow::Cow, cmp::Reverse};
+use std::borrow::Cow;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use grep_matcher::{LineMatchKind, Matcher};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use memchr::{memchr, memrchr};
-use smallvec::SmallVec;
 
 use crate::chunks::fill_chunks;
-use crate::{CaseMode, Match, SearchConfig, SearchError, profiles};
+use crate::{CaseMode, SearchConfig, SearchError, profiles};
 
 const WORD_TABLE: [bool; 256] = word_table();
 
@@ -26,10 +25,12 @@ pub(crate) fn build_automaton(
     patterns: &[Vec<u8>],
     config: SearchConfig,
     match_kind: MatchKind,
+    prefilter: bool,
 ) -> Result<AhoCorasick, SearchError> {
     let max_pattern_len = patterns.iter().map(Vec::len).max().unwrap_or(1);
     let mut builder = AhoCorasickBuilder::new();
     builder.match_kind(match_kind);
+    builder.prefilter(prefilter);
     builder.ascii_case_insensitive(config.case_mode() == CaseMode::AsciiInsensitive);
     builder.kind(profiles::aho_kind(patterns.len(), max_pattern_len));
     builder
@@ -60,69 +61,6 @@ pub(crate) fn build_line_matcher(
         .build_literals(pattern_refs.as_slice())
         .map_err(|error| SearchError::AutomatonBuild {
             message: error.to_string(),
-        })
-}
-
-/// Appends the prioritized matches of a group sharing one end and clears it. Returns whether
-/// `limit` was reached; callers must not call it again after that.
-pub(crate) fn flush_multi_group(
-    pending: &mut SmallVec<[Match; 4]>,
-    haystack: &[u8],
-    config: SearchConfig,
-    pattern_lengths: &[usize],
-    matches: &mut Vec<Match>,
-    last_end: &mut usize,
-    limit: usize,
-) -> bool {
-    pending.sort_unstable_by_key(|entry| {
-        (
-            Reverse(pattern_lengths[entry.pattern_index]),
-            entry.pattern_index,
-        )
-    });
-
-    let remaining = limit - matches.len();
-    let group_limit = if config.overlapping() {
-        remaining
-    } else {
-        remaining.min(1)
-    };
-    matches.extend(
-        pending
-            .iter()
-            .copied()
-            .filter(|candidate| {
-                (!config.whole_word() || is_word_boundary(haystack, candidate.start, candidate.end))
-                    && (config.overlapping() || candidate.start >= *last_end)
-            })
-            .take(group_limit),
-    );
-    if !config.overlapping()
-        && let Some(last) = matches.last()
-    {
-        *last_end = last.end;
-    }
-    pending.clear();
-    matches.len() == limit
-}
-
-pub(crate) fn select_best_pending_match(
-    pending: &[Match],
-    haystack: &[u8],
-    config: SearchConfig,
-    pattern_lengths: &[usize],
-) -> Option<Match> {
-    pending
-        .iter()
-        .copied()
-        .filter(|candidate| {
-            !config.whole_word() || is_word_boundary(haystack, candidate.start, candidate.end)
-        })
-        .min_by_key(|candidate| {
-            (
-                Reverse(pattern_lengths[candidate.pattern_index]),
-                candidate.pattern_index,
-            )
         })
 }
 
@@ -259,11 +197,60 @@ pub(crate) fn effective_limit(max_matches: Option<usize>, limit_override: Option
     }
 }
 
+/// Whether `haystack[start..end]` isn't joined to word characters.
 #[inline]
 pub(crate) fn is_word_boundary(haystack: &[u8], start: usize, end: usize) -> bool {
-    let has_left_boundary = start == 0 || !is_word_byte(haystack[start - 1]);
-    let has_right_boundary = end == haystack.len() || !is_word_byte(haystack[end]);
-    has_left_boundary && has_right_boundary
+    !follows_word(haystack, start) && !precedes_word(haystack, end)
+}
+
+/// Whether a word character ends at `at`, or bytes that aren't UTF-8, next to which ripgrep
+/// finds no words either.
+#[inline]
+pub(crate) fn follows_word(haystack: &[u8], at: usize) -> bool {
+    haystack[..at].last().is_some_and(|&byte| {
+        if byte.is_ascii() {
+            is_word_byte(byte)
+        } else {
+            // Like the regex engine of ripgrep, which searches each line alone, takes stray
+            // continuation bytes to be part of the character before them on their line.
+            let tail = &haystack[at.saturating_sub(4)..at];
+            let start = tail.iter().rposition(|&byte| !is_continuation_byte(byte));
+            let start = start.filter(|&start| tail[start] != b'\n');
+            joins_words(start.and_then(|start| bstr::decode_utf8(&tail[start..]).0))
+        }
+    })
+}
+
+/// Whether `byte` continues a UTF-8 character that an earlier one started.
+#[inline]
+pub(crate) fn is_continuation_byte(byte: u8) -> bool {
+    byte & 0xC0 == 0x80
+}
+
+/// Whether a word character starts at `at`, or bytes that aren't UTF-8.
+#[inline]
+pub(crate) fn precedes_word(haystack: &[u8], at: usize) -> bool {
+    haystack.get(at).is_some_and(|&byte| {
+        if byte.is_ascii() {
+            is_word_byte(byte)
+        } else {
+            joins_words(bstr::decode_utf8(&haystack[at..]).0)
+        }
+    })
+}
+
+/// Whether a decoded character, or `None` for bytes that aren't UTF-8, joins the text next to it.
+#[inline(never)]
+fn joins_words(character: Option<char>) -> bool {
+    character.is_none_or(regex_syntax::is_word_character)
+}
+
+/// Whether an ASCII word character lies next to `haystack[start..end]`: a cheaper test than
+/// [`is_word_boundary`] that rules out most candidates.
+#[inline]
+pub(crate) fn touches_ascii_word(haystack: &[u8], start: usize, end: usize) -> bool {
+    let is_word = |byte: Option<&u8>| byte.is_some_and(|&byte| is_word_byte(byte));
+    is_word(haystack[..start].last()) || is_word(haystack.get(end))
 }
 
 #[inline]
@@ -271,7 +258,15 @@ fn is_word_byte(byte: u8) -> bool {
     WORD_TABLE[usize::from(byte)]
 }
 
-/// How many word bytes `bytes` starts with.
+/// The last offset up to `at` that follows an ASCII character no word has, or zero.
+pub(crate) fn word_start_before(haystack: &[u8], at: usize) -> usize {
+    haystack[..at]
+        .iter()
+        .rposition(|&byte| byte.is_ascii() && !is_word_byte(byte))
+        .map_or(0, |before| before + 1)
+}
+
+/// How many ASCII word characters `bytes` starts with.
 #[inline]
 pub(crate) fn word_run_len(bytes: &[u8]) -> usize {
     bytes
@@ -305,6 +300,16 @@ pub(crate) fn terminated_line_content_end(
     } else {
         line_end
     }
+}
+
+/// `bytes` as text, with bytes that are not UTF-8 replaced. Validating first keeps text that is
+/// already UTF-8, nearly all of it, from the slower lossy decoder.
+pub(crate) fn lossy_text(bytes: &[u8]) -> Cow<'_, str> {
+    #[cfg(feature = "cli")]
+    let valid = simdutf8::basic::from_utf8(bytes).ok();
+    #[cfg(not(feature = "cli"))]
+    let valid = std::str::from_utf8(bytes).ok();
+    valid.map_or_else(|| String::from_utf8_lossy(bytes), Cow::Borrowed)
 }
 
 /// The lines of `bytes`, as `str::lines` splits them.

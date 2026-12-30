@@ -1,7 +1,11 @@
 use std::borrow::Cow;
 
-use bytes::{container_end_within, skip_string, skip_value, skip_ws};
-use memchr::{memchr, memrchr};
+use bytes::{balanced_escapes, container_end_within, skip_string, skip_value, skip_ws};
+use memchr::{memchr, memchr_iter, memrchr};
+
+use crate::chunks::map_chunks;
+use crate::jq_path::unquote;
+use crate::profiles;
 
 mod batch;
 /// Shared JSON-compatible double-quoted string scanning.
@@ -12,7 +16,9 @@ mod parallel;
 mod traversal;
 
 pub(crate) use batch::JsonPathBatch;
-pub(crate) use parallel::PARALLEL_SCAN_LEN as JSON_PARALLEL_SCAN_LEN;
+pub(crate) use parallel::{PARALLEL_SCAN_LEN as JSON_PARALLEL_SCAN_LEN, SplitScan, split_array};
+#[cfg(feature = "python")]
+pub(crate) use traversal::json_fold_objects_with_paths;
 pub(crate) use traversal::{
     json_fold_small_document, json_fold_values_with_paths, json_scan_values,
     json_scan_values_prefiltered, json_scan_values_with_paths,
@@ -24,8 +30,13 @@ mod tests;
 pub(crate) use tests::json_value_stream;
 
 /// How far from each end of a document the JSON Lines probes look for a line break, which
-/// bounds their cost however large the document is.
-const STREAM_PROBE_LEN: usize = 4096;
+/// bounds their cost however large the document is. A document on one line takes far longer to
+/// parse than to look through for a line break.
+pub(crate) const STREAM_PROBE_LEN: usize = 4 * 1024 * 1024;
+
+/// [`STREAM_PROBE_LEN`] for a document whose brackets are read next, which tells a stream from
+/// one document too, and in less time than one thread takes to look through long lines.
+pub(crate) const SHORT_STREAM_PROBE_LEN: usize = 4 * 1024;
 
 /// Where the values of a stream of JSON values, such as JSON Lines, lie.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,24 +48,52 @@ pub(crate) struct JsonStream {
 }
 
 /// Returns the extent of a stream of JSON values, such as JSON Lines, or `None` for a single
-/// document. A stream is recognized when its first or last line, found within
-/// [`STREAM_PROBE_LEN`] bytes of its end of the document, holds a whole value with more
-/// beside it, which no single document does.
-pub(crate) fn json_stream_extent(bytes: &[u8]) -> Option<JsonStream> {
+/// document. A stream is recognized when its first or last line, found within `probe_len` bytes
+/// of its end of the document, holds a whole value with more beside it, which no single
+/// document does. Others, such as the indented values that `jq` writes, turn out to be one when
+/// they are searched as a document: see [`json_stream_of`].
+pub(crate) fn json_stream_extent(bytes: &[u8], probe_len: usize) -> Option<JsonStream> {
+    let end = content_end(bytes)?;
+    let content = &bytes[..end];
+    if !first_line_holds_value(content, probe_len) && !last_line_holds_value(content, probe_len) {
+        return None;
+    }
+    json_stream_of(content)
+}
+
+/// Returns the extent of the JSON values in `bytes`, or `None` if nothing follows the first.
+pub(crate) fn json_stream_of(bytes: &[u8]) -> Option<JsonStream> {
+    let end = content_end(bytes)?;
     let start = skip_ws(bytes, 0);
-    let end = bytes.iter().rposition(|byte| !byte.is_ascii_whitespace())? + 1;
-    let first_line_holds_value = || {
-        let probe = &bytes[start..end.min(start + STREAM_PROBE_LEN)];
-        value_end_within(bytes, start, start + memchr(b'\n', probe)?)
-    };
-    let last_line_holds_value = || {
-        let probe_start = end.saturating_sub(STREAM_PROBE_LEN).max(start);
-        let line_start = probe_start + memrchr(b'\n', &bytes[probe_start..end])? + 1;
-        value_end_within(bytes, skip_ws(bytes, line_start), end)
-    };
-    first_line_holds_value().or_else(last_line_holds_value)?;
     let (first, second) = json_stream_value(bytes, start, end)?;
     (second < end).then_some(JsonStream { first, end })
+}
+
+/// Where the content of `bytes` ends, without the whitespace after it.
+fn content_end(bytes: &[u8]) -> Option<usize> {
+    Some((bytes.iter()).rposition(|byte| !byte.is_ascii_whitespace())? + 1)
+}
+
+/// Whether the first line of a document that starts with `head` holds a whole value and ends
+/// within `probe_len` bytes.
+pub(crate) fn first_line_holds_value(head: &[u8], probe_len: usize) -> bool {
+    let start = skip_ws(head, 0);
+    let probe = &head[start..head.len().min(start + probe_len)];
+    memchr(b'\n', probe)
+        .is_some_and(|line_len| value_end_within(head, start, start + line_len).is_some())
+}
+
+/// Whether the last line of a document that ends with `tail` holds a whole value and starts
+/// within `probe_len` bytes of its end.
+pub(crate) fn last_line_holds_value(tail: &[u8], probe_len: usize) -> bool {
+    let Some(end) = content_end(tail) else {
+        return false;
+    };
+    let probe_start = end.saturating_sub(probe_len);
+    memrchr(b'\n', &tail[probe_start..end]).is_some_and(|line_feed| {
+        let line_start = skip_ws(tail, probe_start + line_feed + 1);
+        value_end_within(tail, line_start, end).is_some()
+    })
 }
 
 /// Returns the span of the value at `start` in a stream of JSON values whose last one ends at
@@ -66,7 +105,7 @@ pub(crate) fn json_stream_value(
     content_end: usize,
 ) -> Option<((usize, usize), usize)> {
     let end = skip_value(bytes, start);
-    (end > start).then(|| {
+    (end > start && is_apart(bytes, start, end)).then(|| {
         (
             (start, end.min(content_end)),
             skip_ws(bytes, end).min(content_end),
@@ -95,13 +134,65 @@ pub(crate) fn json_line_value_start(bytes: &[u8], target: usize) -> Option<usize
     Some(skip_ws(bytes, line)).filter(|&start| start < bytes.len())
 }
 
+/// Whether the value at `start..end` is told apart from what follows it: `null` and `1` aren't
+/// in `null1`.
+fn is_apart(bytes: &[u8], start: usize, end: usize) -> bool {
+    matches!(bytes[start], b'{' | b'[' | b'"')
+        || bytes
+            .get(end)
+            .is_none_or(|next| matches!(next, b' ' | b'\t' | b'\n' | b'\r' | b'{' | b'[' | b'"'))
+}
+
 /// Returns where the JSON value at `start` ends if it ends by `limit`.
 fn value_end_within(bytes: &[u8], start: usize, limit: usize) -> Option<usize> {
     match *bytes.get(start)? {
         b'{' => container_end_within(bytes, start, (b'{', b'}'), limit),
         b'[' => container_end_within(bytes, start, (b'[', b']'), limit),
-        _ => Some(skip_value(bytes, start)).filter(|&end| start < end && end <= limit),
+        _ => Some(skip_value(bytes, start))
+            .filter(|&end| start < end && end <= limit && is_apart(bytes, start, end)),
     }
+}
+
+/// Whether `bytes` starts and ends like a JSON object or array, with only whitespace around it
+/// and every bracket and string in it closed and in place, so that it holds one value.
+pub(crate) fn is_whole_json(bytes: &[u8]) -> bool {
+    whole_json_escapes(bytes).is_some()
+}
+
+/// Whether text in the JSON that [`is_whole_json`] may have escapes that JSON doesn't need,
+/// such as `\u00e9` or `\/`, or `None` if it is not whole.
+pub(crate) fn whole_json_escapes(bytes: &[u8]) -> Option<bool> {
+    let bytes = bytes.trim_ascii();
+    let has_ends = matches!(
+        (bytes.first(), bytes.last()),
+        (Some(b'{'), Some(b'}')) | (Some(b'['), Some(b']'))
+    );
+    has_ends.then(|| balanced_escapes(bytes)).flatten()
+}
+
+/// Whether an escape in `bytes` may stand for a character that `is_sought`.
+pub(crate) fn has_escaped(bytes: &[u8], is_sought: impl Fn(char) -> bool + Sync) -> bool {
+    let has_escaped = |chunk: usize| {
+        let start = chunk * profiles::PARALLEL_PASS_CHUNK;
+        let searched = &bytes[start..];
+        let len = searched.len().min(profiles::PARALLEL_PASS_CHUNK);
+        memchr_iter(b'\\', &searched[..len]).any(|at| match searched.get(at + 1) {
+            Some(b'/') => is_sought('/'),
+            Some(b'u') => {
+                let digits = searched.get(at + 2..at + 6);
+                let digits = digits.and_then(|digits| std::str::from_utf8(digits).ok());
+                let unit = digits.and_then(|digits| u32::from_str_radix(digits, 16).ok());
+                // Half of a pair stands for any character that takes two.
+                unit.is_some_and(|unit| is_sought(char::from_u32(unit).unwrap_or(char::MAX)))
+            }
+            _ => false,
+        })
+    };
+    let chunks = bytes.len().div_ceil(profiles::PARALLEL_PASS_CHUNK);
+    if chunks < 2 || !profiles::has_parallel_workers() {
+        return (0..chunks).any(has_escaped);
+    }
+    map_chunks(chunks, has_escaped).contains(&true)
 }
 
 /// Returns `(key_start, key_end, value_start)` for the object member at `position`.
@@ -146,69 +237,119 @@ pub(crate) struct ParsedPathQuery {
 
 /// Parse a structured pattern like `$.events[777].payload.user.name` or
 /// `$.events[38].payload.status=failed` into path segments.
-pub(crate) fn parse_path_pattern(pattern: &[u8], pattern_index: usize) -> Option<ParsedPathQuery> {
-    let text = std::str::from_utf8(pattern).ok()?;
-    if !text.starts_with('$') {
-        return None;
-    }
-
-    let path_bytes = text.as_bytes();
+///
+/// # Errors
+///
+/// Returns what is wrong with the path.
+pub(crate) fn parse_path_pattern(
+    text: &str,
+    pattern_index: usize,
+) -> Result<ParsedPathQuery, String> {
+    let bytes = text.as_bytes();
     let mut segments = Vec::new();
-    let mut pos = 1;
+    let mut pos = usize::from(text.starts_with('$'));
     // The path ends at an `=` outside brackets, which starts the expected value.
-    while pos < path_bytes.len() && path_bytes[pos] != b'=' {
-        match path_bytes[pos] {
-            b'.' => {
-                pos += 1;
-                let start = pos;
-                while pos < path_bytes.len() && !matches!(path_bytes[pos], b'.' | b'[' | b'=') {
-                    pos += 1;
+    while pos < bytes.len() && bytes[pos] != b'=' {
+        let segment_start = pos;
+        pos += 1;
+        match (bytes[segment_start], bytes.get(pos)) {
+            (b'.', _) => {
+                let len = (bytes[pos..].iter())
+                    .position(|byte| matches!(byte, b'.' | b'[' | b'='))
+                    .unwrap_or(bytes.len() - pos);
+                if len == 0 {
+                    return Err(format!("a key is missing after `{}`", &text[..pos]));
                 }
-                if pos > start {
-                    segments.push(PathSegment::Key(text[start..pos].to_string()));
-                }
+                segments.push(PathSegment::Key(text[pos..pos + len].to_owned()));
+                pos += len;
             }
-            b'[' if path_bytes.get(pos + 1) == Some(&b'"') => {
-                let start = pos + 1;
-                pos = start + 1;
-                while pos < path_bytes.len() && path_bytes[pos] != b'"' {
-                    pos += 1 + usize::from(path_bytes[pos] == b'\\');
+            (b'[', Some(b'"' | b'\'')) => {
+                let (key, rest) = unquote(&text[pos..])
+                    .ok_or_else(|| format!("the quote in `{text}` is never closed"))?;
+                let quoted = &text[pos..text.len() - rest.len()];
+                // Paths print keys as JSON strings, which have more escapes.
+                let key = serde_json::from_str(quoted).unwrap_or(key);
+                if !rest.starts_with(']') {
+                    return Err(format!(
+                        "`]` is missing after `{}`",
+                        &text[..text.len() - rest.len()]
+                    ));
                 }
-                // An escape or the key itself ran into the end: the quote never closes.
-                if pos >= path_bytes.len() {
-                    return None;
-                }
-                pos += 1;
-                let quoted = &text[start..pos];
-                let key = if quoted.contains('\\') {
-                    serde_json::from_str(quoted).ok()?
-                } else {
-                    quoted[1..quoted.len() - 1].to_string()
-                };
                 segments.push(PathSegment::Key(key));
-                if path_bytes.get(pos) == Some(&b']') {
-                    pos += 1;
-                }
+                pos = text.len() - rest.len() + 1;
             }
-            b'[' => {
-                let start = pos + 1;
-                pos = start;
-                while pos < path_bytes.len() && path_bytes[pos] != b']' {
-                    pos += 1;
-                }
-                segments.push(PathSegment::Index(text[start..pos].parse().ok()?));
-                pos += 1;
+            (b'[', _) => {
+                let len = memchr(b']', &bytes[pos..])
+                    .ok_or_else(|| format!("`]` is missing in `{text}`"))?;
+                let index = &text[pos..pos + len];
+                segments.push(PathSegment::Index(index.parse().map_err(|_| {
+                    format!(
+                        "`[{index}]` is not an index; expected a number from 0, `[*]`, or a \
+                         quoted key"
+                    )
+                })?));
+                pos += len + 1;
             }
-            _ => return None,
+            _ => {
+                return Err(format!(
+                    "`{text}` is not a path; keys follow a `.`, as in `$.key`"
+                ));
+            }
         }
     }
-    let expected_value = text.get(pos + 1..).map(str::to_string);
-
-    Some(ParsedPathQuery {
+    Ok(ParsedPathQuery {
         segments,
-        expected_value,
+        expected_value: text.get(pos + 1..).map(str::to_owned),
         pattern_index,
     })
+}
+
+/// Whether the path that `text` starts with has a wildcard.
+pub(crate) fn has_wildcard(text: &str) -> bool {
+    next_wildcard(text).is_some()
+}
+
+/// A part of a path that stands for several.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wildcard {
+    /// `[*]`, `[]`, or `.*`: any one key or index.
+    Child,
+    /// `..`: any number of keys and indexes, before the key or index that follows.
+    Descendants,
+}
+
+/// Finds the first wildcard in the path that `text` starts with, outside quoted keys.
+///
+/// # Returns
+///
+/// The wildcard, the text before it, and the text after it.
+pub(crate) fn next_wildcard(text: &str) -> Option<(Wildcard, &str, &str)> {
+    let mut rest = text;
+    while let Some(at) = rest.find(['.', '[', '=']) {
+        let before = &text[..text.len() - rest.len() + at];
+        rest = &rest[at..];
+        let found = [
+            ("[*]", Wildcard::Child),
+            ("[]", Wildcard::Child),
+            (".*", Wildcard::Child),
+            ("..", Wildcard::Descendants),
+        ]
+        .into_iter()
+        .find_map(|(token, wildcard)| {
+            let after = rest.strip_prefix(token)?;
+            // `.*` is a wildcard alone, not the start of a key.
+            let ends = token != ".*" || after.is_empty() || after.starts_with(['.', '[', '=']);
+            ends.then_some((wildcard, before, after))
+        });
+        if found.is_some() || rest.starts_with('=') {
+            return found;
+        }
+        rest = &rest[1..];
+        if rest.starts_with(['"', '\'']) && text[..text.len() - rest.len()].ends_with('[') {
+            rest = unquote(rest)?.1;
+        }
+    }
+    None
 }
 
 /// Find a key in a JSON object. `pos` points to `{`.
@@ -322,13 +463,13 @@ fn unescape_json_string(inner: &[u8]) -> String {
     // Built as bytes so the text between escapes is copied without decoding.
     let mut result = Vec::with_capacity(inner.len());
     let mut i = 0;
-    while i < inner.len() {
-        if inner[i] != b'\\' || i + 1 == inner.len() {
-            result.push(inner[i]);
-            i += 1;
-            continue;
-        }
-        match inner[i + 1] {
+    while let Some(run) = memchr(b'\\', &inner[i..]) {
+        result.extend_from_slice(&inner[i..i + run]);
+        i += run;
+        let Some(&escape) = inner.get(i + 1) else {
+            break;
+        };
+        match escape {
             escaped @ (b'"' | b'\\' | b'/') => result.push(escaped),
             b'n' => result.push(b'\n'),
             b'r' => result.push(b'\r'),
@@ -356,10 +497,11 @@ fn unescape_json_string(inner: &[u8]) -> String {
         }
         i += 2;
     }
+    result.extend_from_slice(&inner[i..]);
     // Valid UTF-8 input stays valid; anything else is replaced lossily.
     String::from_utf8(result)
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
 
 /// Result from scanning all values in a JSON document.
-pub(crate) use collection::{HitPath, ScalarHit as JsonScalarHit};
+pub(crate) use collection::{Checked, HitPath, ScalarHit as JsonScalarHit};

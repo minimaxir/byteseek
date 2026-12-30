@@ -4,11 +4,14 @@
 
 use crate::Match;
 
-const PATH_COLOR: &[u8] = b"\x1b[0m\x1b[35m";
-const LINE_NUMBER_COLOR: &[u8] = b"\x1b[0m\x1b[32m";
-const MATCH_COLOR: &[u8] = b"\x1b[0m\x1b[1m\x1b[31m";
-// ripgrep resets around columns without coloring them.
-const COLUMN_COLOR: &[u8] = b"\x1b[0m";
+/// Starts a path.
+pub const PATH_COLOR: &[u8] = b"\x1b[0m\x1b[35m";
+/// Starts a line number.
+pub const LINE_NUMBER_COLOR: &[u8] = b"\x1b[0m\x1b[32m";
+/// Starts a match.
+pub const MATCH_COLOR: &[u8] = b"\x1b[0m\x1b[1m\x1b[31m";
+/// Starts a column or offset, around which ripgrep resets colors without setting any.
+pub const COLUMN_COLOR: &[u8] = b"\x1b[0m";
 const RESET: &[u8] = b"\x1b[0m";
 
 /// Separator after the path and line number of a selected line.
@@ -34,9 +37,10 @@ pub struct Printer {
 }
 
 impl Printer {
+    /// Writes `text`, in `color` when output is colored.
     #[inline]
-    fn colored(&self, out: &mut Vec<u8>, color: &[u8], text: &[u8]) {
-        if self.color {
+    pub fn colored(&self, out: &mut Vec<u8>, color: &[u8], text: &[u8]) {
+        if self.color && !text.is_empty() {
             out.extend_from_slice(color);
             out.extend_from_slice(text);
             out.extend_from_slice(RESET);
@@ -105,23 +109,35 @@ impl Printer {
             .then(|| matches.iter().map(|found| found.start + 1).min())
             .flatten();
         self.prefix(out, path, line_number, column, separator);
-        if self.color && !matches.is_empty() {
-            let mut written = 0;
-            for found in matches {
-                // Overlapping matches extend the highlight instead of repeating text.
-                let start = found.start.max(written);
-                if found.end <= start {
-                    continue;
-                }
-                out.extend_from_slice(&bytes[written..start]);
-                self.colored(out, MATCH_COLOR, &bytes[start..found.end]);
-                written = found.end;
-            }
-            out.extend_from_slice(&bytes[written..]);
-        } else {
-            out.extend_from_slice(bytes);
-        }
+        self.highlighted(out, bytes, matches);
         out.push(b'\n');
+    }
+
+    /// Writes `bytes`, highlighting `matches`, which are offsets into it in order of their
+    /// starts. Matches that touch or overlap share a highlight.
+    pub fn highlighted(&self, out: &mut Vec<u8>, bytes: &[u8], matches: &[Match]) {
+        let mut written = 0;
+        let mut rest = if self.color { matches } else { &[] };
+        while let Some((first, others)) = rest.split_first() {
+            let mut end = first.end;
+            let joined = (others.iter())
+                .take_while(|next| {
+                    let joins = next.start <= end;
+                    if joins {
+                        end = end.max(next.end);
+                    }
+                    joins
+                })
+                .count();
+            rest = &others[joined..];
+            let end = end.min(bytes.len());
+            if end > first.start {
+                out.extend_from_slice(&bytes[written..first.start]);
+                self.colored(out, MATCH_COLOR, &bytes[first.start..end]);
+                written = end;
+            }
+        }
+        out.extend_from_slice(&bytes[written..]);
     }
 
     /// Writes one match, which starts at 1-based `column`, on its own line.
@@ -138,11 +154,17 @@ impl Printer {
         out.push(b'\n');
     }
 
-    /// Writes a structured match as `path:JQ_PATH:text`.
-    pub fn structured(&self, out: &mut Vec<u8>, path: &[u8], json_path: &str, text: &str) {
-        if self.with_filename && !self.heading {
-            self.path_then(out, path, MATCH_SEPARATOR);
-        }
+    /// Writes a structured match, which starts at `line_number` and `column`, as
+    /// `path:JQ_PATH:text`.
+    pub fn structured(
+        &self,
+        out: &mut Vec<u8>,
+        path: &[u8],
+        (line_number, column): (usize, usize),
+        json_path: &str,
+        text: &str,
+    ) {
+        self.prefix(out, path, line_number, Some(column), MATCH_SEPARATOR);
         self.colored(out, LINE_NUMBER_COLOR, json_path.as_bytes());
         out.push(MATCH_SEPARATOR);
         self.colored(out, MATCH_COLOR, text.as_bytes());
@@ -310,10 +332,7 @@ mod tests {
             );
         });
 
-        assert_eq!(
-            output,
-            "\x1b[0m\x1b[1m\x1b[31mab\x1b[0m\x1b[0m\x1b[1m\x1b[31mc\x1b[0md\n"
-        );
+        assert_eq!(output, "\x1b[0m\x1b[1m\x1b[31mabc\x1b[0md\n");
     }
 
     #[test]

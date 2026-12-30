@@ -4,10 +4,10 @@ use super::batch::JsonPathBatch;
 use super::bytes::{container_end_within, skip_container, skip_escaped_string};
 use super::parallel::{ElementShape, PARALLEL_SCAN_LEN, PrefilteredSplitScan, SplitScan};
 use super::{
-    JsonStream, PathSegment, json_fold_small_document, json_fold_values_with_paths,
-    json_line_value_start, json_navigate_path, json_scan_values, json_scan_values_prefiltered,
-    json_scan_values_with_paths, json_short_stream_value, json_stream_extent, json_stream_value,
-    parse_path_pattern,
+    JsonStream, PathSegment, STREAM_PROBE_LEN, json_fold_small_document,
+    json_fold_values_with_paths, json_line_value_start, json_navigate_path, json_scan_values,
+    json_scan_values_prefiltered, json_scan_values_with_paths, json_short_stream_value,
+    json_stream_extent, json_stream_value, parse_path_pattern,
 };
 use crate::occurrences::{Needle, OccurrenceCursor, SEARCH_WINDOW};
 
@@ -572,7 +572,7 @@ fn a_fresh_prefiltered_state_collects_one_scan() {
 #[test]
 fn path_patterns_read_back_every_printed_key() {
     let keys = |pattern: &str| {
-        let query = parse_path_pattern(pattern.as_bytes(), 0).expect("valid path");
+        let query = parse_path_pattern(pattern, 0).expect("valid path");
         let segments = query
             .segments
             .iter()
@@ -605,14 +605,46 @@ fn path_patterns_read_back_every_printed_key() {
         keys(r#"$["a=b"].c=d=e"#),
         (vec!["a=b".into(), "c".into()], Some("d=e".into()))
     );
-    assert!(parse_path_pattern(br#"$["open"#, 0).is_none());
-    assert!(parse_path_pattern(b"$.flags[true]", 0).is_none());
+    assert_eq!(keys("$['it\\'s']"), (vec!["it's".into()], None));
+    for invalid in [
+        r#"$["open"#,
+        "$.flags[true]",
+        "$.a..b",
+        "$.",
+        "$.a[0",
+        "$[\"a\"b]",
+        "$x",
+    ] {
+        assert!(parse_path_pattern(invalid, 0).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn wildcards_are_found_outside_quoted_keys_and_values() {
+    use super::Wildcard::{Child, Descendants};
+
+    for (pattern, expected) in [
+        ("$.a[*].b", Some((Child, "$.a", ".b"))),
+        ("$.a[].b", Some((Child, "$.a", ".b"))),
+        ("$.a.*", Some((Child, "$.a", ""))),
+        ("$..name", Some((Descendants, "$", "name"))),
+        ("$.a.*b", None),
+        (r#"$["x..y"].z"#, None),
+        (
+            r#"$["x\"[*]"]..z"#,
+            Some((Descendants, r#"$["x\"[*]"]"#, "z")),
+        ),
+        ("$.a=x..y", None),
+        ("$.a", None),
+    ] {
+        assert_eq!(super::next_wildcard(pattern), expected, "{pattern}");
+    }
 }
 
 /// The spans of a JSON stream's values, read in order; `None` for a single document. A value
 /// that does not parse spans the rest of the stream, so parsing it reports the error.
 pub(crate) fn json_value_stream(bytes: &[u8]) -> Option<Vec<(usize, usize)>> {
-    let stream = json_stream_extent(bytes)?;
+    let stream = json_stream_extent(bytes, STREAM_PROBE_LEN)?;
     let mut values = Vec::new();
     let mut next = stream.first.0;
     while next < stream.end {
@@ -654,7 +686,7 @@ fn stream_values_report_their_span_and_the_next_value() {
     let end = stream.len();
 
     let extent = JsonStream { first: (0, 7), end };
-    assert_eq!(json_stream_extent(stream), Some(extent));
+    assert_eq!(json_stream_extent(stream, STREAM_PROBE_LEN), Some(extent));
     assert_eq!(json_stream_value(stream, 0, end), Some(((0, 7), 10)));
     assert_eq!(json_stream_value(stream, 10, end), Some(((10, 16), 17)));
     assert_eq!(json_stream_value(stream, 17, end), Some(((17, 18), 19)));
@@ -666,8 +698,25 @@ fn stream_values_report_their_span_and_the_next_value() {
         first: (1, 2),
         end: 4,
     };
-    assert_eq!(json_stream_extent(b" 1\n2 \n"), Some(trimmed));
+    assert_eq!(
+        json_stream_extent(b" 1\n2 \n", STREAM_PROBE_LEN),
+        Some(trimmed)
+    );
     assert_eq!(json_stream_value(b" 1\n2 \n", 3, 4), Some(((3, 4), 4)));
+}
+
+#[test]
+fn streams_of_long_lines_are_told_from_long_documents() {
+    let long = format!("{{\"a\":\"{}\"}}", "x".repeat(100_000));
+
+    let stream = json_value_stream(format!("{long}\n{long}\n{long}\n").as_bytes());
+
+    assert_eq!(stream.map(|values| values.len()), Some(3));
+    assert_eq!(json_stream_extent(long.as_bytes(), STREAM_PROBE_LEN), None);
+    assert_eq!(
+        json_stream_extent(format!("[{long},\n{long}]").as_bytes(), STREAM_PROBE_LEN),
+        None
+    );
 }
 
 #[test]
@@ -767,7 +816,7 @@ fn path_navigation_matches_keys_by_their_decoded_text() {
     ];
     let queries = cases
         .iter()
-        .map(|(pattern, _)| parse_path_pattern(pattern.as_bytes(), 0).expect("valid path"))
+        .map(|(pattern, _)| parse_path_pattern(pattern, 0).expect("valid path"))
         .collect::<Vec<_>>();
 
     let batched = JsonPathBatch::new(&queries).navigate(document);

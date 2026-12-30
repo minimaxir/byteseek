@@ -1,10 +1,11 @@
-use aho_corasick::{Match as AhoMatch, packed};
+use aho_corasick::{Input, Match as AhoMatch, Span, packed};
 use smallvec::SmallVec;
 
 use super::{
-    FOLDED_CHUNK_LEN, MultiPatternEngine, candidate_match, candidate_match_at, next_line_start,
+    FOLDED_CHUNK_LEN, MANY_WORDS, MultiPatternEngine, SHORT_TEXT_LEN, candidate_match,
+    candidate_match_at, next_line_start,
 };
-use crate::{CaseMode, Match, SearchConfig, fold_ascii, fold_ascii_bytes};
+use crate::{CaseMode, Match, SearchConfig, WholeWords, fold_ascii, fold_ascii_bytes};
 
 /// Converts native hits with haystack `offset` and appends at most `limit` total matches.
 /// Callers keep `output.len() <= limit`; inlining removes offset arithmetic when it is zero.
@@ -101,6 +102,37 @@ impl MultiPatternEngine {
             return;
         }
         for_each_folded_chunk(haystack, scan);
+    }
+
+    /// Visits the whole words that `words` picks, in order. `visit` returns where to go on
+    /// searching, at the end of the word or later, or `None` to stop.
+    pub(super) fn visit_words(
+        &self,
+        words: &WholeWords,
+        haystack: &[u8],
+        mut visit: impl FnMut(Match) -> Option<usize>,
+    ) {
+        let suits_packed =
+            haystack.len() >= SHORT_TEXT_LEN || self.packed_patterns.len() < MANY_WORDS;
+        let packed = self.packed_leftmost_longest.as_ref();
+        let Some(searcher) = packed.filter(|_| suits_packed) else {
+            let automaton = self.leftmost_longest();
+            let find = |from| automaton.find(Input::new(haystack).range(from..));
+            words.visit(haystack, find, &mut visit);
+            return;
+        };
+        self.for_each_packed_chunk(haystack, |offset, chunk| {
+            let find = |from| searcher.find_in(chunk, Span::from(from..chunk.len()));
+            let mut visit = |word: Match| {
+                visit(Match {
+                    start: offset + word.start,
+                    end: offset + word.end,
+                    ..word
+                })
+                .map(|next| next - offset)
+            };
+            words.visit(chunk, find, &mut visit).is_some()
+        });
     }
 
     /// Visits equal-end groups in automaton order without changing per-mode tie selection.

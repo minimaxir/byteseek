@@ -14,6 +14,7 @@ use std::{mem, ops::Range};
 
 use memchr::{memchr, memrchr};
 
+use crate::matcher::word_start_before;
 use crate::{
     CaseMode, SearchConfig, Watched, Watcher, fold_ascii, is_word_boundary, normalize_pattern,
     window_matches_ascii_insensitive,
@@ -1028,7 +1029,12 @@ impl PairScanner {
             // unseen occurrence starts at most a pattern length back, and not before the
             // line.
             let earliest = position.saturating_sub(self.longest - 1);
-            memrchr(b'\n', &haystack[earliest..position]).map_or(earliest, |end| earliest + end + 1)
+            match memrchr(b'\n', &haystack[earliest..position]) {
+                Some(end) => earliest + end + 1,
+                // The text from here on must not hide that a word began before it.
+                None if self.whole_word => word_start_before(haystack, earliest),
+                None => earliest,
+            }
         });
         Scanned {
             count,

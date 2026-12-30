@@ -42,9 +42,15 @@ files = ["python/byteseek"]
 
 [dependency-groups]
 bench = [
+    "msgspec>=0.23.0",
     "orjson>=3.13.0",
     "pyahocorasick>=2.3.1",
+    "pysimdjson>=8.0.0",
     "pyyaml>=6.0.4",
     "rtoml>=0.14.0",
+    "ruamel.yaml>=0.18.20",
+    "ryaml>=0.6.1",
+    "tomli>=2.3.1",
     "types-pyyaml>=6.0.12.20261122",
+    "ujson>=5.11.0",
 ]

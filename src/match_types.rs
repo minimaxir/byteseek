@@ -136,7 +136,7 @@ pub enum SearchError {
     #[error("structured mode is not enabled for this searcher")]
     StructuredModeDisabled,
     /// Parsing the structured haystack failed.
-    #[error("failed to parse structured input as {mode:?}: {message}")]
+    #[error("not valid {}: {message}", .mode.name())]
     StructuredParse {
         /// Structured parsing mode requested for the haystack.
         mode: crate::StructuredMode,
@@ -151,6 +151,17 @@ pub enum SearchError {
         /// Validation detail for the rejected pattern.
         message: String,
     },
+    /// Object extraction requires every pattern to be a comparison.
+    #[error(
+        "objects=True returns the objects that comparisons hold in, but pattern {index} isn't a comparison"
+    )]
+    PredicateObjectPattern {
+        /// Position of the non-comparison pattern.
+        index: usize,
+    },
+    /// Strict predicate errors cannot be ignored by the object scanner.
+    #[error("objects=True isn't supported with structured predicate ERROR handling")]
+    PredicateObjectsStrict,
     /// Structured predicate evaluation encountered null or invalid typed data.
     #[error("structured predicate at pattern index {pattern_index} failed at {path}: {message}")]
     StructuredPredicate {
@@ -172,6 +183,20 @@ pub enum SearchError {
     /// Approximate matching is not available for boolean-query mode.
     #[error("approximate matching is not supported when boolean query mode is enabled")]
     BooleanApproximateUnsupported,
+    /// A regular expression could not be parsed, or can match no line.
+    #[error("invalid regular expression at index {index}: {message}")]
+    InvalidRegex {
+        /// Position of the invalid pattern in the original pattern list.
+        index: usize,
+        /// Validation detail for the rejected pattern.
+        message: String,
+    },
+    /// Regular expressions are not available together with another way of matching.
+    #[error("regular expressions can't be combined with {option}")]
+    RegexUnsupported {
+        /// The configuration option that rules them out.
+        option: &'static str,
+    },
     /// Walking a directory tree failed during file search.
     #[error("failed to traverse files under {path}: {message}")]
     FileTraversal {

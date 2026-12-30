@@ -1,24 +1,29 @@
 //! Reading input in pieces of whole lines, so a file's search holds a bounded part of it.
 
 use std::fs::File;
-use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
+use std::io::{self, ErrorKind, Read};
 use std::mem;
 use std::ops::Range;
 
 use memchr::{memchr, memchr_iter, memrchr};
 
+use crate::count_lines;
+
 /// Most bytes a piece of an input searched alone reads, unless one line is longer: enough for
 /// its lines to be split across threads.
 pub const PIECE_LEN: usize = 2 * 1024 * 1024;
-/// Most bytes a piece reads when pieces are searched side by side, one thread each, of many
-/// files or of one: the memory they hold stays small however many threads there are, and a
-/// piece stays short of the 512 KiB from which one search is split across threads.
+/// Most bytes a piece reads when files are searched side by side, one thread each, so the memory
+/// they hold stays small however many threads there are.
 pub const CONCURRENT_PIECE_LEN: usize = 256 * 1024;
+/// Most bytes a piece reads when many threads share one file, whose reads wait for each other.
+/// With the end of its last line, it stays short of the 512 KiB from which one search is split
+/// across threads.
+pub const SHARED_PIECE_LEN: usize = 480 * 1024;
 /// Fewest bytes a piece reads, for inputs whose length is unknown or misreported as zero.
 const MIN_PIECE_LEN: usize = 16 * 1024;
 /// Bytes ripgrep reads first, before it searches any line: a NUL byte among them stops its
 /// search before the first line.
-const FIRST_READ_LEN: usize = 64 * 1024;
+pub const FIRST_READ_LEN: usize = 64 * 1024;
 /// Bytes first read before a piece read at an offset, per line kept before it.
 const KEPT_LINE_LEN: u64 = 256;
 /// Bytes first read past a piece read at an offset, to find where its last line ends.
@@ -32,6 +37,9 @@ pub enum Binary {
     /// NUL bytes are searched as line feeds, and lines print up to the line of the first; a
     /// notice then says that the file matched, if any line did.
     Notice,
+    /// NUL bytes are searched as line feeds without stopping at any, as JSON output reports
+    /// the first one's offset beside every match.
+    Convert,
     /// The search stops at the line of the first NUL byte, with a warning if a line before it
     /// was selected and without the count or path it would have printed.
     Quit,
@@ -44,8 +52,8 @@ impl Binary {
     }
 }
 
-/// Finds an input's first NUL byte as its bytes are read, if the search stops there, and turns
-/// NUL bytes into line feeds for [`Binary::Notice`].
+/// Finds an input's first NUL byte as its bytes are read, unless they are searched as they are,
+/// and turns NUL bytes into line feeds for [`Binary::Notice`] and [`Binary::Convert`].
 #[derive(Debug, Clone, Copy)]
 pub struct Nuls {
     binary: Binary,
@@ -64,8 +72,8 @@ impl Nuls {
     /// Looks at `bytes`, at `offset` in the input. Bytes read again, from before the first NUL
     /// byte found, are looked at again.
     pub fn scan(&mut self, bytes: &mut [u8], offset: usize) {
-        let finds = self.binary.stops() && self.first.is_none_or(|first| offset < first);
-        let converts = self.binary == Binary::Notice;
+        let finds = self.binary != Binary::Search && self.first.is_none_or(|first| offset < first);
+        let converts = matches!(self.binary, Binary::Notice | Binary::Convert);
         if !finds && !converts {
             return;
         }
@@ -88,11 +96,6 @@ impl Nuls {
             }
         }
     }
-
-    /// The offset of the first NUL byte found.
-    pub fn first(&self) -> Option<usize> {
-        self.first
-    }
 }
 
 /// Whole lines read from a source, one piece at a time. A piece can start with the last lines
@@ -100,8 +103,13 @@ impl Nuls {
 #[derive(Debug)]
 pub struct Pieces<R> {
     reader: R,
-    /// Bytes read and not yet passed, after the lines kept from the last piece.
+    /// Bytes read and not yet passed, after the lines kept from the last piece. Its length
+    /// stays, so that it is only zeroed as it grows.
     buffer: Vec<u8>,
+    /// How many bytes of `buffer` hold input.
+    filled: usize,
+    /// How long the input is, if it told.
+    len: Option<usize>,
     /// How many bytes `buffer` fills to before a piece is cut from it.
     target: usize,
     /// One past the last byte of the piece last returned.
@@ -109,7 +117,11 @@ pub struct Pieces<R> {
     /// Offset in the input of `buffer[0]`.
     offset: usize,
     eof: bool,
+    /// The read that failed, which ends the input after the last whole line read before it.
+    failure: Option<io::Error>,
     nuls: Nuls,
+    /// The input may pause between lines, which are then not held back for more.
+    live: bool,
     /// NUL bytes are left for the search of each piece to look for.
     deferred: bool,
     /// Lines kept at the front of the piece last returned, and where its new bytes start.
@@ -125,10 +137,12 @@ pub struct Piece<'a> {
     pub kept_lines: usize,
     /// Where in `bytes` the lines not seen before start.
     pub new_start: usize,
-    /// The input's first NUL byte, if the search stops there and it is in the piece's new
-    /// bytes: the piece then ends at the start of its line, or at the input's start when
-    /// ripgrep's first read holds it. ripgrep stops between those two, where a later read of
-    /// its buffer started.
+    /// Offset in the input of `bytes`.
+    pub offset: usize,
+    /// The input's first NUL byte, if it is in the piece's new bytes. If the search stops
+    /// there, the piece ends at the start of its line, or at the input's start when ripgrep's
+    /// first read holds it. ripgrep stops between those two, where a later read of its buffer
+    /// started.
     pub nul: Option<usize>,
     /// The piece's lines from the NUL byte's line on.
     pub past_nul: &'a [u8],
@@ -141,28 +155,32 @@ pub struct Piece<'a> {
 
 impl<'a> Piece<'a> {
     /// The piece of whole lines `bytes`, at `offset` in the input, that starts with
-    /// `kept_lines` ending at `new_start`, cut at the line of `nul` if that is among its new
-    /// bytes.
+    /// `kept_lines` ending at `new_start`, cut at the line of the first of `nuls` if that is
+    /// among its new bytes and stops the search.
     pub fn new(
         bytes: &'a [u8],
         (kept_lines, new_start): (usize, usize),
         offset: usize,
-        nul: Option<usize>,
+        nuls: &Nuls,
     ) -> Self {
-        let nul = nul.filter(|nul| (offset + new_start..offset + bytes.len()).contains(nul));
+        let new = offset + new_start..offset + bytes.len();
+        let nul = nuls.first.filter(|nul| new.contains(nul));
         // Kept lines end with a line feed, so the NUL byte's line starts among the new bytes.
-        let end = nul.map_or(bytes.len(), |nul| {
-            if nul < FIRST_READ_LEN {
-                new_start
-            } else {
-                memrchr(b'\n', &bytes[..nul - offset]).map_or(0, |line_feed| line_feed + 1)
-            }
-        });
+        let end = nul
+            .filter(|_| nuls.binary.stops())
+            .map_or(bytes.len(), |nul| {
+                if nul < FIRST_READ_LEN {
+                    new_start
+                } else {
+                    memrchr(b'\n', &bytes[..nul - offset]).map_or(0, |line_feed| line_feed + 1)
+                }
+            });
         let (bytes, past_nul) = bytes.split_at(end);
         Self {
             bytes,
             kept_lines,
             new_start,
+            offset,
             nul,
             past_nul,
             unchecked: false,
@@ -173,6 +191,16 @@ impl<'a> Piece<'a> {
     /// The bytes not seen in an earlier piece.
     pub fn new_bytes(&self) -> &[u8] {
         &self.bytes[self.new_start..]
+    }
+
+    /// How many lines were not seen in an earlier piece.
+    pub fn new_lines(&self) -> usize {
+        match self.feeds {
+            Some(feeds) if self.new_start == 0 => {
+                feeds + usize::from(self.bytes.last().is_some_and(|&byte| byte != b'\n'))
+            }
+            Some(_) | None => count_lines(self.new_bytes()),
+        }
     }
 }
 
@@ -190,11 +218,18 @@ impl<R: Read> Pieces<R> {
         Self {
             reader,
             buffer: Vec::new(),
+            filled: 0,
+            // Special files that tell no length have one of zero.
+            len: len
+                .filter(|&len| len > 0)
+                .and_then(|len| usize::try_from(len).ok()),
             target,
             end: 0,
             offset: 0,
             eof: false,
+            failure: None,
             nuls: Nuls::new(binary),
+            live: false,
             deferred: false,
             kept: (0, 0),
         }
@@ -209,6 +244,14 @@ impl<R: Read> Pieces<R> {
         self
     }
 
+    /// Has pieces end at the last line read when `live` and the input pauses, as a pipe from
+    /// `tail -f` does, instead of waiting for a whole piece.
+    #[must_use]
+    pub fn live(mut self, live: bool) -> Self {
+        self.live = live;
+        self
+    }
+
     /// Reads the next piece, which starts with the last `keep` lines of the piece before.
     ///
     /// # Returns
@@ -217,27 +260,41 @@ impl<R: Read> Pieces<R> {
     ///
     /// # Errors
     ///
-    /// Returns the reader's error if a read fails.
+    /// Returns the reader's error if a read fails, once the whole lines read before it have passed.
     pub fn next(&mut self, keep: usize) -> io::Result<Option<Piece<'_>>> {
         self.kept = self.keep_lines(keep);
         let new_start = self.kept.1;
         loop {
-            if !self.eof && self.buffer.len() < self.target {
-                let (from, wanted) = (self.buffer.len(), self.target - self.buffer.len());
-                let read = append(&mut self.reader, wanted as u64, &mut self.buffer)?;
-                self.eof = read < wanted;
+            if !self.eof && self.filled < self.target {
+                let from = self.filled;
+                let ended = if self.live {
+                    self.fill_live(from)
+                } else {
+                    let known_end = self.len.map(|len| len.saturating_sub(self.offset));
+                    let room = (&mut self.filled, self.target);
+                    fill(&mut self.reader, &mut self.buffer, room, known_end)
+                };
+                self.eof = ended.unwrap_or_else(|error| {
+                    self.failure = Some(error);
+                    true
+                });
                 if !self.deferred {
-                    (self.nuls).scan(&mut self.buffer[from..], self.offset + from);
+                    (self.nuls).scan(&mut self.buffer[from..self.filled], self.offset + from);
                 }
             }
             if self.eof {
-                if self.buffer.len() == new_start {
-                    return Ok(None);
+                self.end = if self.failure.is_some() {
+                    let lines = memrchr(b'\n', &self.buffer[new_start..self.filled]);
+                    lines.map_or(new_start, |line_feed| new_start + line_feed + 1)
+                } else {
+                    self.filled
+                };
+                if self.end == new_start {
+                    return self.failure.take().map_or(Ok(None), Err);
                 }
-                self.end = self.buffer.len();
                 break;
             }
-            if let Some(last_newline) = memrchr(b'\n', &self.buffer[new_start..]) {
+            if let Some(last_newline) = memrchr(b'\n', &self.buffer[new_start..self.filled]) {
                 self.end = new_start + last_newline + 1;
                 break;
             }
@@ -254,6 +311,32 @@ impl<R: Read> Pieces<R> {
         Ok(Some(piece))
     }
 
+    /// Reads up to the target, less when a line has ended since `from` and a short read shows
+    /// that the input has no more to give for now. Returns whether the input ended.
+    fn fill_live(&mut self, from: usize) -> io::Result<bool> {
+        /// A read shorter than any pipe's buffer.
+        const SHORT_READ: usize = 4 * 1024;
+
+        while self.filled < self.target {
+            let start = self.filled;
+            let end = (start + FIRST_READ_LEN).min(self.target);
+            if self.buffer.len() < end {
+                self.buffer.resize(end, 0);
+            }
+            match self.reader.read(&mut self.buffer[start..end]) {
+                Ok(0) => return Ok(true),
+                Ok(read) => self.filled += read,
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+            let has_line = || memchr(b'\n', &self.buffer[from..self.filled]).is_some();
+            if self.filled - start < SHORT_READ && has_line() {
+                break;
+            }
+        }
+        Ok(false)
+    }
+
     /// The piece last returned again, after looking for NUL bytes in all that was read: cut
     /// at the line of the first, or with its NUL bytes as line feeds, as the search needs.
     /// Later pieces come with their NUL bytes looked for.
@@ -261,7 +344,7 @@ impl<R: Read> Pieces<R> {
         self.check();
         // NUL bytes that became line feeds may end lines past the piece's last.
         if !self.eof
-            && let Some(last_newline) = memrchr(b'\n', &self.buffer[self.kept.1..])
+            && let Some(last_newline) = memrchr(b'\n', &self.buffer[self.kept.1..self.filled])
         {
             self.end = self.kept.1 + last_newline + 1;
         }
@@ -271,18 +354,20 @@ impl<R: Read> Pieces<R> {
     /// Looks for NUL bytes in the bytes read while that was deferred.
     fn check(&mut self) {
         if mem::take(&mut self.deferred) {
-            self.nuls.scan(&mut self.buffer, self.offset);
+            self.nuls.scan(&mut self.buffer[..self.filled], self.offset);
         }
     }
 
     /// The piece that ends at `end`.
     fn piece(&self) -> Piece<'_> {
-        Piece::new(
-            &self.buffer[..self.end],
-            self.kept,
-            self.offset,
-            self.nuls.first(),
-        )
+        Piece::new(&self.buffer[..self.end], self.kept, self.offset, &self.nuls)
+    }
+
+    /// How many bytes the search of an input `len` bytes long, if known, covers when it ends
+    /// after the piece last returned: all of them, even if `--max-count` kept some unread.
+    pub fn searched(&self, len: Option<u64>) -> usize {
+        let unread = len.filter(|_| !self.eof);
+        unread.map_or(self.offset + self.filled, |len| len as usize)
     }
 
     /// Moves the last `keep` lines of the piece last returned, and the bytes read after it, to
@@ -298,10 +383,33 @@ impl<R: Read> Pieces<R> {
             .map_or(0, |line_feed| line_feed + 1);
         let kept_lines = memchr_iter(b'\n', &piece[kept_from..]).count();
         let new_start = self.end - kept_from;
-        self.buffer.drain(..kept_from);
+        self.buffer.copy_within(kept_from..self.filled, 0);
+        self.filled -= kept_from;
         self.offset += kept_from;
         self.end = 0;
         (kept_lines, new_start)
+    }
+}
+
+/// Reads a file from `offset` on wherever other threads that share it read. Opening it again by
+/// its path may give another file, or for `/dev/stdin` one that all of them move.
+///
+/// On Windows this moves where the file itself is read next, so a file read this way is never
+/// read directly there.
+#[derive(Debug)]
+pub struct ReadAt<'f> {
+    pub file: &'f File,
+    pub offset: u64,
+}
+
+impl Read for ReadAt<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        let read = std::os::unix::fs::FileExt::read_at(self.file, buffer, self.offset)?;
+        #[cfg(windows)]
+        let read = std::os::windows::fs::FileExt::seek_read(self.file, buffer, self.offset)?;
+        self.offset += read as u64;
+        Ok(read)
     }
 }
 
@@ -316,24 +424,26 @@ impl<R: Read> Pieces<R> {
 ///
 /// # Errors
 ///
-/// Returns the error of a failed seek or read.
+/// Returns the error of a failed read.
 pub fn read_piece_at<'b>(
-    file: &mut File,
+    file: &File,
     segment: Range<u64>,
     keep: usize,
     binary: Binary,
     buffer: &'b mut Vec<u8>,
 ) -> io::Result<Option<Piece<'b>>> {
     let mut nuls = Nuls::new(binary);
+    let mut reader;
     // The bytes before the segment show where its first line starts and hold the lines kept;
     // they are read again from further back when the kept lines are longer. Reading a little
     // past the segment usually finds where its last line ends in the same read.
     let mut back = (keep as u64 + 1) * KEPT_LINE_LEN;
     let (base, filled, start, kept_from, kept_lines) = loop {
         let base = segment.start.saturating_sub(back);
-        file.seek(SeekFrom::Start(base))?;
+        reader = ReadAt { file, offset: base };
         let wanted = (segment.end - base) as usize + LINE_END_LEN;
-        let filled = fill(file, buffer, 0..wanted)?;
+        let mut filled = 0;
+        fill(&mut reader, buffer, (&mut filled, wanted), None)?;
         nuls.scan(&mut buffer[..filled], base as usize);
         let (head, tail) = ((segment.start - base) as usize, wanted - LINE_END_LEN);
         let start = if head == 0 {
@@ -374,7 +484,7 @@ pub fn read_piece_at<'b>(
         let mut step = LINE_END_LEN;
         loop {
             let from = end;
-            end = fill(file, buffer, from..from + step)?;
+            fill(&mut reader, buffer, (&mut end, from + step), None)?;
             nuls.scan(&mut buffer[from..end], base as usize + from);
             if let Some(at) = memchr(b'\n', &buffer[from..end]) {
                 end = from + at + 1;
@@ -390,41 +500,65 @@ pub fn read_piece_at<'b>(
         &buffer[kept_from..end],
         (kept_lines, start - kept_from),
         base as usize + kept_from,
-        nuls.first(),
+        &nuls,
     )))
 }
 
-/// Reads `file` from where it is into `buffer[range]` until the range fills or the file ends,
-/// and returns where the bytes read end. The buffer keeps its length between reads, so it is
-/// only zeroed as it grows.
-fn fill(file: &mut File, buffer: &mut Vec<u8>, range: Range<usize>) -> io::Result<usize> {
-    if let Some(more) = range.end.checked_sub(buffer.len()) {
+/// Reads `reader` onto the first `filled` bytes of `buffer`, with one call if that gives enough,
+/// until it holds `end` bytes or the input ends: calls from many threads wait for each other.
+/// The buffer keeps its length between reads, so it is only zeroed as it grows.
+///
+/// # Returns
+///
+/// Whether the input ended. `known_end` is how many bytes the buffer will then hold, if known,
+/// which saves the read that would tell.
+fn fill(
+    reader: &mut impl Read,
+    buffer: &mut Vec<u8>,
+    (filled, end): (&mut usize, usize),
+    known_end: Option<usize>,
+) -> io::Result<bool> {
+    if buffer.is_empty() {
+        *buffer = vec![0; end];
+    } else if let Some(more) = end.checked_sub(buffer.len()) {
         // Exact growth keeps a buffer that a piece's last line outgrows from doubling.
         buffer.reserve_exact(more);
-        buffer.resize(range.end, 0);
+        buffer.resize(end, 0);
     }
-    let mut filled = range.start;
-    while filled < range.end {
-        match file.read(&mut buffer[filled..range.end]) {
-            Ok(0) => break,
-            Ok(read) => filled += read,
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+    while *filled < end {
+        match reader.read(&mut buffer[*filled..end]) {
+            Ok(0) => return Ok(true),
+            Ok(read) => *filled += read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         }
+        if *filled < end && known_end.is_some_and(|known_end| *filled >= known_end) {
+            return Ok(true);
+        }
     }
-    Ok(filled)
-}
-
-/// Reads up to `len` more bytes of `reader` onto the end of `buffer`. Reading into spare
-/// capacity leaves it unzeroed.
-fn append(reader: impl Read, len: u64, buffer: &mut Vec<u8>) -> io::Result<usize> {
-    buffer.reserve_exact(usize::try_from(len).unwrap_or(0));
-    reader.take(len).read_to_end(buffer)
+    Ok(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_inputs_give_the_lines_of_each_short_read() {
+        let input = b"one\ntwo\nthree";
+        let reader = ShortReads {
+            remaining: input,
+            step: 5,
+        };
+        let mut pieces = Pieces::new(reader, None, PIECE_LEN, Binary::Quit).live(true);
+        let mut read = Vec::new();
+
+        while let Some(piece) = pieces.next(0).expect("reads succeed") {
+            read.push(piece.bytes.to_vec());
+        }
+
+        assert_eq!(read, [&b"one\n"[..], b"two\n", b"three"]);
+    }
 
     /// Returns at most `step` bytes per read, like a pipe.
     struct ShortReads<'a> {
@@ -465,6 +599,21 @@ mod tests {
 
     fn concat_new(read: &[PieceRead]) -> Vec<u8> {
         read.iter().flat_map(|(bytes, _)| bytes.clone()).collect()
+    }
+
+    #[test]
+    fn whole_lines_read_before_a_failure_pass_first() {
+        for live in [false, true] {
+            let failing = tempfile::tempdir().expect("create a temporary directory");
+            // Reading a directory fails.
+            let failing = File::open(failing.path()).expect("the directory opens");
+            let reader = (&b"one\ntwo"[..]).chain(failing);
+            let mut pieces = Pieces::new(reader, None, PIECE_LEN, Binary::Quit).live(live);
+
+            let piece = pieces.next(0).expect("a line was read").expect("one piece");
+            assert_eq!(piece.bytes, b"one\n");
+            assert!(pieces.next(0).is_err());
+        }
     }
 
     #[test]
@@ -513,12 +662,12 @@ mod tests {
     fn read_all_at(input: &[u8], segment_len: u64, keep: usize) -> Vec<PieceRead> {
         let mut temporary = tempfile::NamedTempFile::new().expect("create a temporary file");
         io::Write::write_all(&mut temporary, input).expect("write the temporary file");
-        let mut file = File::open(temporary.path()).expect("the temporary file opens");
+        let file = File::open(temporary.path()).expect("the temporary file opens");
         let (len, mut buffer, mut read) = (input.len() as u64, Vec::new(), Vec::new());
         let mut new_from = 0;
         for start in (0..len).step_by(segment_len as usize) {
             let segment = start..len.min(start + segment_len);
-            let piece = read_piece_at(&mut file, segment, keep, Binary::Search, &mut buffer);
+            let piece = read_piece_at(&file, segment, keep, Binary::Search, &mut buffer);
             let Some(piece) = piece.expect("the file reads") else {
                 continue;
             };
@@ -578,17 +727,17 @@ mod tests {
         let mut quit = Nuls::new(Binary::Quit);
         quit.scan(&mut bytes, 10);
         quit.scan(&mut bytes.clone(), 20);
-        assert_eq!((quit.first(), &bytes), (Some(11), b"a\0b\0c"));
+        assert_eq!((quit.first, &bytes), (Some(11), b"a\0b\0c"));
 
         let mut notice = Nuls::new(Binary::Notice);
         let mut later = *b"x\0";
         notice.scan(&mut later, 7);
         notice.scan(&mut [0], 3);
-        assert_eq!((notice.first(), &later), (Some(3), b"x\n"));
+        assert_eq!((notice.first, &later), (Some(3), b"x\n"));
 
         let mut search = Nuls::new(Binary::Search);
         search.scan(&mut bytes, 0);
-        assert_eq!((search.first(), &bytes), (None, b"a\0b\0c"));
+        assert_eq!((search.first, &bytes), (None, b"a\0b\0c"));
     }
 
     #[test]
@@ -621,10 +770,10 @@ mod tests {
 
         let mut file = tempfile::NamedTempFile::new().expect("create a temporary file");
         io::Write::write_all(&mut file, &input).expect("write the temporary file");
-        let mut reader = File::open(file.path()).expect("the temporary file opens");
+        let reader = File::open(file.path()).expect("the temporary file opens");
         let mut buffer = Vec::new();
         let len = input.len() as u64;
-        let piece = read_piece_at(&mut reader, 8..len, 2, Binary::Quit, &mut buffer)
+        let piece = read_piece_at(&reader, 8..len, 2, Binary::Quit, &mut buffer)
             .expect("the file reads")
             .expect("lines start in the segment");
         assert_eq!(piece.nul, Some(nul));

@@ -4,6 +4,8 @@ use std::ops::Range;
 pub(crate) trait HitPath: Send + Sized {
     /// Whether scans need to track paths at all.
     const KEEPS_PATH: bool;
+    /// Whether scans may take JSON for valid without reading all of it first.
+    const TRUSTS_JSON: bool = true;
 
     /// Calls `make` only when the path is kept.
     fn build(make: impl FnOnce() -> String) -> Self;
@@ -31,6 +33,24 @@ impl HitPath for () {
 
     #[inline]
     fn build(_make: impl FnOnce() -> String) -> Self {}
+
+    #[inline]
+    fn into_string(self) -> String {
+        String::new()
+    }
+}
+
+/// Skips building paths like `()`, for searches that must report all invalid JSON.
+pub(crate) struct Checked;
+
+impl HitPath for Checked {
+    const KEEPS_PATH: bool = false;
+    const TRUSTS_JSON: bool = false;
+
+    #[inline]
+    fn build(_make: impl FnOnce() -> String) -> Self {
+        Self
+    }
 
     #[inline]
     fn into_string(self) -> String {

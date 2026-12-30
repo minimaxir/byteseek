@@ -204,6 +204,45 @@ fn append_escaped(path: &mut Vec<u8>, key: &[u8]) {
     }
 }
 
+/// Reads the quoted text that `text` starts with, in single or double quotes. A backslash
+/// escapes a quote, a backslash, a slash, or as `\\n`, `\\r`, `\\t`, or `\\uXXXX` a character;
+/// before anything else it stands for itself, as in the regular expression `"\\d"`.
+///
+/// # Returns
+///
+/// The unescaped text and what follows its closing quote, or `None` if that is missing.
+pub(crate) fn unquote(text: &str) -> Option<(String, &str)> {
+    let mut chars = text.chars();
+    let quote = chars.next()?;
+    let mut unquoted = String::new();
+    loop {
+        match chars.next()? {
+            '\\' => match chars.next()? {
+                escaped @ ('\\' | '/' | '"' | '\'') => unquoted.push(escaped),
+                'n' => unquoted.push('\n'),
+                'r' => unquoted.push('\r'),
+                't' => unquoted.push('\t'),
+                'u' => {
+                    let digits = chars.as_str().get(..4);
+                    let decoded = digits
+                        .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+                        .and_then(char::from_u32);
+                    match decoded {
+                        Some(decoded) => {
+                            unquoted.push(decoded);
+                            chars = chars.as_str()[4..].chars();
+                        }
+                        None => unquoted.push_str("\\u"),
+                    }
+                }
+                other => unquoted.extend(['\\', other]),
+            },
+            character if character == quote => return Some((unquoted, chars.as_str())),
+            character => unquoted.push(character),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,6 +269,20 @@ mod tests {
         assert_eq!(key_path(""), r#"$[""]"#);
         assert_eq!(key_path("say \"hi\""), r#"$["say \"hi\""]"#);
         assert_eq!(key_path("caf\u{e9}"), "$[\"caf\u{e9}\"]");
+    }
+
+    #[test]
+    fn quoted_text_is_unescaped_up_to_its_closing_quote() {
+        for (text, expected) in [
+            (r#""a \"b\" \\ c" rest"#, Some((r#"a "b" \ c"#, " rest"))),
+            (r"'it\'s'", Some(("it's", ""))),
+            (r#""\d+\u00e9\uZZ""#, Some(("\\d+\u{e9}\\uZZ", ""))),
+            (r#""open"#, None),
+            (r#""open\""#, None),
+        ] {
+            let expected = expected.map(|(unquoted, rest)| (unquoted.to_owned(), rest));
+            assert_eq!(unquote(text), expected, "{text}");
+        }
     }
 
     #[test]

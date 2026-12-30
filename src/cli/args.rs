@@ -1,5 +1,6 @@
 //! Command-line flags, named and defaulted as ripgrep names and defaults them.
 
+use std::convert::Infallible;
 use std::ffi::OsString;
 use std::io::{self, IsTerminal};
 use std::num::NonZeroUsize;
@@ -7,10 +8,19 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use clap::builder::styling::{AnsiColor, Effects, Styles};
-use clap::{ArgAction, Parser, ValueEnum};
+use clap::error::ErrorKind;
+use clap::{ArgAction, CommandFactory, FromArgMatches, Parser, ValueEnum};
+use regex_syntax::ast::{self, Ast, ClassSetItem, Visitor};
 
+pub use self::extra::DetailArgs;
+use self::extra::{AcceptedArgs, FilterArgs};
+use crate::cli::decode::Decoding;
+use crate::cli::pretty::Limit;
 use crate::cli::style;
 use crate::{CaseMode, StructuredMode, StructuredPredicateHandling};
+
+mod compat;
+mod extra;
 
 /// Help colors in the convention of Cargo and other Rust tools.
 const HELP_STYLES: Styles = Styles::styled()
@@ -30,6 +40,7 @@ fn usage() -> String {
         "byteseek [OPTIONS] PATTERN [PATH...]",
         "byteseek [OPTIONS] -e PATTERN... [PATH...]",
         "byteseek [OPTIONS] -f PATTERNFILE... [PATH...]",
+        "byteseek [OPTIONS] --files [PATH...]",
     ]
     .map(|line| {
         line.split(' ')
@@ -86,21 +97,24 @@ fn examples() -> String {
 }
 
 /// Notes shown after the flags in both `-h` and `--help`.
-const AFTER_HELP: &str = "Patterns are literal text. A regular expression is accepted only when \
-                          it matches one fixed string, like foo\\.bar; pass -F to search for any \
-                          other as written. Exit status is 0 if a line was selected, 1 if none \
-                          was, and 2 on error.";
+const AFTER_HELP: &str = "Patterns are regular expressions; pass -F to search for text as \
+                          written. Exit status is 0 if a line was selected, 1 if none was, and 2 \
+                          on error.";
 
-/// Recursively search the current directory for lines matching literal patterns, with
 /// The output modes of which, as in ripgrep, the last given applies.
-const SUMMARIES: [&str; 4] = [
+const SUMMARIES: [&str; 5] = [
     "count",
     "count_matches",
     "files_with_matches",
     "files_without_match",
+    "json",
 ];
 
-/// ripgrep's flags and output.
+/// Search files for lines matching a pattern, with ripgrep's flags and output.
+///
+/// Directories are searched recursively, skipping hidden and binary files and anything a
+/// .gitignore excludes. Patterns can also match within N typos (-k), combine terms (--query),
+/// or select values in JSON, YAML, and TOML by path and predicate.
 #[derive(Debug, Parser)]
 #[command(
     name = "byteseek",
@@ -122,10 +136,11 @@ pub struct Args {
         short = 'e',
         long = "regexp",
         value_name = "PATTERN",
+        allow_hyphen_values = true,
         help_heading = "Input"
     )]
     patterns: Vec<String>,
-    /// Read patterns from a file, one per line. Repeatable.
+    /// Read patterns from a file, one per line; "-" reads them from stdin. Repeatable.
     #[arg(
         short = 'f',
         long = "file",
@@ -134,10 +149,10 @@ pub struct Args {
     )]
     pattern_files: Vec<PathBuf>,
 
-    /// Treat patterns as literal strings without parsing them as regular expressions.
+    /// Search for patterns as written instead of as regular expressions.
     #[arg(short = 'F', long, help_heading = "Search")]
     fixed_strings: bool,
-    /// Fold ASCII case when matching.
+    /// Ignore case when matching.
     #[arg(short = 'i', long, overrides_with_all = ["case_sensitive", "smart_case"],
         help_heading = "Search")]
     ignore_case: bool,
@@ -145,7 +160,7 @@ pub struct Args {
     #[arg(short = 's', long, overrides_with_all = ["ignore_case", "smart_case"],
         help_heading = "Search")]
     case_sensitive: bool,
-    /// Fold case unless a pattern has an uppercase letter.
+    /// Ignore case unless a pattern has an uppercase letter.
     #[arg(short = 'S', long, overrides_with_all = ["ignore_case", "case_sensitive"],
         help_heading = "Search")]
     smart_case: bool,
@@ -169,9 +184,9 @@ pub struct Args {
     binary: bool,
     /// Number of threads to search with [default: all cores].
     #[arg(short = 'j', long, value_name = "NUM", help_heading = "Search")]
-    threads: Option<NonZeroUsize>,
+    threads: Option<usize>,
 
-    /// Also match text within N insertions, deletions, or substitutions.
+    /// Also match text within N insertions, deletions, or substitutions of a byte.
     #[arg(short = 'k', long, value_name = "N", help_heading = "Extended search")]
     max_errors: Option<usize>,
     /// Treat each pattern as a boolean query, e.g. 'ERROR AND status=500 AND NOT ignored'.
@@ -253,12 +268,18 @@ pub struct Args {
     /// Print nothing, over any other output mode; exit 0 as soon as a line is selected.
     #[arg(short = 'q', long, help_heading = "Output modes")]
     quiet: bool,
-    /// Print summary tables instead of matches. Sections: files, dirs, patterns, compare,
-    /// cooccur, and with --parse paths and values=<JQ_PATH>. Files are chosen as by the
-    /// library: hidden files are searched and only .gitignore files apply.
+    /// Print summary tables instead of matches, as in --report=dirs,compare. Sections: files,
+    /// dirs, patterns, compare, cooccur, and with structured patterns paths and
+    /// values=JQ_PATH.
     #[arg(
         long,
-        conflicts_with_all = [SUMMARIES.as_slice(), &["only_matching", "quiet"]].concat(),
+        conflicts_with_all = [
+            SUMMARIES.as_slice(),
+            &["only_matching", "quiet", "invert_match", "max_count", "files"],
+            &["after_context", "before_context", "context"],
+            &["multiline", "vimgrep", "passthru", "stats", "replace"],
+        ]
+        .concat(),
         value_name = "SECTIONS",
         num_args = 0..=1,
         require_equals = true,
@@ -326,8 +347,10 @@ pub struct Args {
     /// Print the path on every line.
     #[arg(long, overrides_with = "heading", help_heading = "Output")]
     no_heading: bool,
-    /// Lay output out for reading in a terminal: paths head their matches, a gutter shows
-    /// which pattern matched, and a summary closes the search.
+    /// Lay output out for reading in a terminal: paths head their matches, which are marked in
+    /// a color per pattern that suits the terminal's own, and a summary closes the search. With
+    /// --no-heading, --json, or --vimgrep, it only turns on colors and line numbers, as in
+    /// ripgrep.
     #[arg(short = 'p', long, help_heading = "Output")]
     pretty: bool,
     /// When to color output.
@@ -344,9 +367,24 @@ pub struct Args {
     #[arg(short = 'C', long, value_name = "NUM", help_heading = "Output")]
     context: Option<usize>,
     /// Order files found in directories [default: recent with --pretty, else none]. `recent`
-    /// prints once the search ends; `path` searches with one thread.
-    #[arg(long, value_enum, value_name = "SORTBY", help_heading = "Output")]
+    /// prints once the search ends; the others but `none` search with one thread.
+    #[arg(long, value_enum, value_name = "SORTBY", overrides_with_all = ["sortr", "sort_files"],
+        help_heading = "Output")]
     sort: Option<SortBy>,
+    /// Like --sort, in reverse.
+    #[arg(long, value_enum, value_name = "SORTBY", overrides_with_all = ["sort", "sort_files"],
+        help_heading = "Output")]
+    sortr: Option<SortBy>,
+    /// The old name of `--sort path`.
+    #[arg(long, hide = true, overrides_with_all = ["sort", "sortr"])]
+    sort_files: bool,
+
+    #[command(flatten)]
+    filter: FilterArgs,
+    #[command(flatten)]
+    detail: DetailArgs,
+    #[command(flatten)]
+    accepted: AcceptedArgs,
 }
 
 /// Structured formats `--parse` accepts.
@@ -382,6 +420,12 @@ pub enum SortBy {
     Recent,
     /// Lexicographic by path.
     Path,
+    /// The least recently modified file first.
+    Modified,
+    /// The least recently read file first.
+    Accessed,
+    /// The oldest file first.
+    Created,
     /// Whatever order parallel search finishes in.
     None,
 }
@@ -440,7 +484,7 @@ impl FromStr for ReportSection {
                 _ => {
                     return Err(format!(
                         "unknown section `{section}`; expected files, dirs, patterns, compare, \
-                         cooccur, paths, or values=<JQ_PATH>"
+                         cooccur, paths, or values=JQ_PATH"
                     ));
                 }
             },
@@ -488,6 +532,46 @@ pub struct Selection {
     pub binary: bool,
 }
 
+/// The literal characters of regular expressions, which decide smart case.
+#[derive(Debug, Default)]
+struct Literals {
+    any: bool,
+    uppercase: bool,
+}
+
+impl Literals {
+    fn add(&mut self, literal: char) {
+        self.any = true;
+        self.uppercase |= literal.is_uppercase();
+    }
+}
+
+impl Visitor for Literals {
+    type Output = Self;
+    type Err = Infallible;
+
+    fn finish(self) -> Result<Self, Infallible> {
+        Ok(self)
+    }
+
+    fn visit_pre(&mut self, ast: &Ast) -> Result<(), Infallible> {
+        if let Ast::Literal(literal) = ast {
+            self.add(literal.c);
+        }
+        Ok(())
+    }
+
+    fn visit_class_set_item_pre(&mut self, item: &ClassSetItem) -> Result<(), Infallible> {
+        if let ClassSetItem::Literal(literal) = item {
+            self.add(literal.c);
+        } else if let ClassSetItem::Range(range) = item {
+            self.add(range.start.c);
+            self.add(range.end.c);
+        }
+        Ok(())
+    }
+}
+
 impl Args {
     /// Positional arguments, patterns given with `-e`, and pattern files, in that order.
     pub fn pattern_sources(&self) -> (&[OsString], &[String], &[PathBuf]) {
@@ -511,14 +595,24 @@ impl Args {
                 .any(|pattern| pattern.starts_with("$.") || pattern.starts_with("$["))
     }
 
-    /// The case mode for `patterns`, applying smart case.
+    /// The case mode for `patterns`, applying smart case: in regular expressions, only literal
+    /// characters count, as in ripgrep, so case folds for neither `Foo` nor `\pL`.
     pub fn case_mode(&self, patterns: &[String]) -> CaseMode {
-        let fold = self.ignore_case
-            || (self.smart_case
-                && !patterns
-                    .iter()
-                    .any(|pattern| pattern.chars().any(char::is_uppercase)));
-        if fold {
+        let folds = || {
+            let mut literals = Literals::default();
+            for pattern in patterns {
+                // What doesn't parse is a structured pattern, or fails when it is compiled.
+                let regex = (!self.literal_patterns())
+                    .then(|| ast::parse::Parser::new().parse(pattern).ok())
+                    .flatten();
+                match regex {
+                    Some(regex) => literals = ast::visit(&regex, literals).unwrap_or_default(),
+                    None => pattern.chars().for_each(|literal| literals.add(literal)),
+                }
+            }
+            literals.any && !literals.uppercase
+        };
+        if self.ignore_case || (self.smart_case && folds()) {
             CaseMode::AsciiInsensitive
         } else {
             CaseMode::Sensitive
@@ -574,10 +668,55 @@ impl Args {
         }
     }
 
+    /// Parses a command line, which starts with the program's name.
+    ///
+    /// # Errors
+    ///
+    /// Returns a usage error, or help or the version when they are asked for.
+    pub fn from_line<I, T>(line: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        let mut command = compat::accept(Self::command());
+        let matches = command.try_get_matches_from_mut(line)?;
+        if let Some((flag, reason)) = compat::unsupported(&matches) {
+            let message = format!("--{flag} is not supported: {reason}");
+            return Err(command.error(ErrorKind::UnknownArgument, message));
+        }
+        Self::from_arg_matches(&matches)
+    }
+
+    /// How inputs are decoded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `--encoding` names no encoding.
+    pub fn decoding(&self) -> anyhow::Result<Decoding> {
+        Decoding::new(self.filter.encoding.as_deref(), self.filter.search_zip)
+    }
+
+    /// The first flag given that selects or shows lines, which structured documents don't
+    /// have.
+    pub fn line_flag(&self) -> Option<&'static str> {
+        [
+            (self.invert_match, "-v/--invert-match"),
+            (self.line_regexp, "-x/--line-regexp"),
+            (self.after_context.is_some(), "-A/--after-context"),
+            (self.before_context.is_some(), "-B/--before-context"),
+            (self.context.is_some(), "-C/--context"),
+        ]
+        .into_iter()
+        .find_map(|(given, flag)| given.then_some(flag))
+        .or_else(|| self.detail.first())
+    }
+
     /// How selected lines are printed. Line numbers, headings, and color default on when
     /// stdout is a terminal.
     pub fn printing(&self) -> Printing {
         let terminal = io::stdout().is_terminal();
+        // Without its own layout, `-p` means what it means to ripgrep.
+        let pretty = self.pretty && !self.pretty();
         let mode = if self.quiet {
             Mode::Quiet
         } else if self.count_matches || (self.count && self.only_matching) {
@@ -596,7 +735,7 @@ impl Args {
         Printing {
             mode,
             include_zero: self.include_zero,
-            with_filename: if self.with_filename {
+            with_filename: if self.with_filename || (self.detail.vimgrep && !self.no_filename) {
                 Some(true)
             } else if self.no_filename {
                 Some(false)
@@ -606,18 +745,19 @@ impl Args {
             line_number: if self.line_number {
                 true
             } else {
-                !self.no_line_number && (terminal || self.column)
+                !self.no_line_number
+                    && (terminal || self.pretty || self.column || self.detail.vimgrep)
             },
-            column: self.column,
+            column: (self.column || self.detail.vimgrep) && !self.no_column,
             null: self.null,
             heading: if self.heading {
                 true
             } else {
-                !self.no_heading && terminal
+                !self.no_heading && (terminal || pretty)
             },
             color: match self.color {
                 ColorChoice::Never => false,
-                ColorChoice::Auto => style::auto_color(terminal),
+                ColorChoice::Auto => pretty || style::auto_color(terminal),
                 ColorChoice::Always | ColorChoice::Ansi => true,
             },
             before: self.before_context.or(self.context).unwrap_or(0),
@@ -625,9 +765,57 @@ impl Args {
         }
     }
 
-    /// Whether output uses the `--pretty` layout.
+    /// Whether output uses the `--pretty` layout, which formats for other programs don't.
     pub fn pretty(&self) -> bool {
-        self.pretty
+        self.pretty && !self.no_heading && !self.detail.json && !self.detail.vimgrep
+    }
+
+    /// Flags that choose which files are searched, besides the common ones.
+    pub fn filter(&self) -> &FilterArgs {
+        &self.filter
+    }
+
+    /// Flags for detailed output, if one is given.
+    pub fn detail(&self) -> Option<&DetailArgs> {
+        // `--pretty` limits and trims lines itself.
+        let needs_detail = if self.pretty() {
+            self.detail.finds_more()
+        } else {
+            self.detail.first().is_some()
+        };
+        needs_detail.then_some(&self.detail)
+    }
+
+    /// Whether to print each line as soon as it is found.
+    pub fn line_buffered(&self) -> bool {
+        self.accepted.line_buffered
+    }
+
+    /// Whether to skip the configuration file.
+    pub fn no_config(&self) -> bool {
+        self.accepted.no_config
+    }
+
+    /// Logs that the input called `name` can't be searched, unless `--no-messages` is given.
+    pub fn log_unreadable(&self, error: impl std::fmt::Display) {
+        if !self.accepted.no_messages {
+            tracing::error!("{error}");
+        }
+    }
+
+    /// Whether PCRE2, which isn't included, is asked for.
+    pub fn wants_pcre2(&self) -> bool {
+        self.accepted.pcre2 || (self.accepted.engine.as_ref()).is_some_and(|name| name == "pcre2")
+    }
+
+    /// How `--pretty` shows long lines, and whether without the whitespace that starts them.
+    pub fn line_look(&self) -> (Limit, bool) {
+        let limit = match self.detail.max_columns {
+            None => Limit::Rows,
+            Some(0) => Limit::None,
+            Some(most) => Limit::Columns(most),
+        };
+        (limit, self.detail.trim)
     }
 
     /// When to color output.
@@ -669,21 +857,36 @@ impl Args {
     /// recently changed first for `--pretty`, whose headings date each file anyway, and
     /// ripgrep's finish order otherwise, which costs nothing.
     pub fn sort(&self) -> SortBy {
-        self.sort.unwrap_or(if self.pretty {
+        let path = self.sort_files.then_some(SortBy::Path);
+        (self.sort.or(self.sortr).or(path)).unwrap_or(if self.pretty() {
             SortBy::Recent
         } else {
             SortBy::None
         })
     }
 
-    /// The worker thread count, if set.
+    /// Whether the order of files is reversed.
+    pub fn reverses_sort(&self) -> bool {
+        self.sortr.is_some()
+    }
+
+    /// The worker thread count, if set; zero leaves the choice to the search, as in ripgrep.
     pub fn threads(&self) -> Option<NonZeroUsize> {
-        self.threads
+        self.threads.and_then(NonZeroUsize::new)
     }
 
     /// The report sections requested, if `--report` was given.
     pub fn report(&self) -> Option<&[ReportSection]> {
         self.report.as_deref()
+    }
+
+    /// A search pattern that names sections of `--report`, which take an `=` before them.
+    pub fn section_like_pattern<'p>(&self, patterns: &'p [String]) -> Option<&'p str> {
+        let [pattern] = patterns else { return None };
+        let names_sections =
+            (pattern.split(',')).all(|section| section.parse::<ReportSection>().is_ok());
+        let defaulted = [ReportSection::Files, ReportSection::Patterns];
+        (names_sections && self.report() == Some(&defaulted)).then_some(pattern)
     }
 
     /// Rows per report table.
@@ -697,7 +900,7 @@ mod tests {
     use super::*;
 
     fn parse(arguments: &[&str]) -> Args {
-        Args::try_parse_from(std::iter::once("byteseek").chain(arguments.iter().copied()))
+        Args::from_line(std::iter::once("byteseek").chain(arguments.iter().copied()))
             .expect("arguments should parse")
     }
 
@@ -732,6 +935,31 @@ mod tests {
             CaseMode::AsciiInsensitive
         );
         assert_eq!(parse(&["-S"]).case_mode(&mixed), CaseMode::Sensitive);
+        let smart = |flags: &[&str], pattern: &str| parse(flags).case_mode(&[pattern.to_owned()]);
+        for folded in [
+            r"(?P<Name>foo)",
+            r"foo\pL",
+            r"foo\p{Ll}\W",
+            r"[a-z\D]",
+            "(?U)a+",
+        ] {
+            assert_eq!(
+                smart(&["-S"], folded),
+                CaseMode::AsciiInsensitive,
+                "{folded}"
+            );
+        }
+        for exact in [
+            r"\pL",
+            "[[:upper:]]",
+            "[A-z]",
+            r"\x41",
+            "a|(b[^C])",
+            "$.a[Foo",
+        ] {
+            assert_eq!(smart(&["-S"], exact), CaseMode::Sensitive, "{exact}");
+        }
+        assert_eq!(smart(&["-S", "-F"], r"foo\pL"), CaseMode::Sensitive);
     }
 
     #[test]
@@ -755,8 +983,8 @@ mod tests {
                 .printing()
                 .include_zero
         );
-        assert!(Args::try_parse_from(["byteseek", "--report", "-o", "x"]).is_err());
-        assert!(Args::try_parse_from(["byteseek", "-c", "--report", "x"]).is_err());
+        assert!(Args::from_line(["byteseek", "--report", "-o", "x"]).is_err());
+        assert!(Args::from_line(["byteseek", "-c", "--report", "x"]).is_err());
     }
 
     #[test]
@@ -841,6 +1069,6 @@ mod tests {
                 .as_slice()
             )
         );
-        assert!(Args::try_parse_from(["byteseek", "--report=bogus", "x"]).is_err());
+        assert!(Args::from_line(["byteseek", "--report=bogus", "x"]).is_err());
     }
 }

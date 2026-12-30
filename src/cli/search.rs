@@ -6,51 +6,73 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::mem;
 use std::ops::Range;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use bstr::ByteSlice;
-use memchr::memchr;
+use memchr::{memchr, memrchr_iter};
 use smallvec::SmallVec;
 
+use crate::chunks::map_chunks;
 use crate::cli::args::{Mode, Selection};
+use crate::cli::detail::{self, Detail, Detailed, FileTotals};
+use crate::cli::json_lines::find_in_documents;
 pub use crate::cli::pieces::Binary;
-use crate::cli::pieces::{CONCURRENT_PIECE_LEN, Nuls, Piece, Pieces, read_piece_at};
-use crate::cli::pretty::{Pretty, Row, Tally};
+use crate::cli::pieces::{
+    CONCURRENT_PIECE_LEN, FIRST_READ_LEN, Nuls, Piece, Pieces, SHARED_PIECE_LEN, read_piece_at,
+};
+use crate::cli::pretty::{Line, LineStarts, Pretty, Tally};
 use crate::cli::printer::{CONTEXT_SEPARATOR, MATCH_SEPARATOR, Printer};
+use crate::cli::records::{Fields, Found};
+use crate::cli::report::Report;
 use crate::matcher::terminated_line_content_end;
+use crate::searcher::line_split_points;
 use crate::{
-    LineMatch, LineVisit, Match, MatchedLine, SearchError, Searcher, StructuredMode, Watch,
-    Watched, count_lines, line_end_from,
+    LineMatch, LineVisit, Match, MatchedLine, SearchError, Searcher, StructuredMatch,
+    StructuredMode, Watch, Watched, count_lines, line_end_from, lossy_text,
 };
 
 /// A selected line: zero-based index, searched text, and matches. Inverted selections have
 /// neither text nor matches.
 struct Selected<'a> {
     index: usize,
-    line: Option<&'a str>,
-    matches: &'a [Match],
+    line: Option<&'a [u8]>,
+    matches: SmallVec<[Match; 2]>,
+}
+
+impl<'a> Selected<'a> {
+    fn text(&self) -> Cow<'a, str> {
+        lossy_text(self.line.unwrap_or_default())
+    }
 }
 
 /// The original bytes of a file's lines, `\r` included, which are printed in place of the
 /// searched text as ripgrep prints them.
 enum RawLines<'a> {
     /// The searched text borrows these bytes, so a line's address gives its position in them.
-    Borrowed(&'a [u8]),
-    /// Every line, for inverted selections, context, and text with replaced bytes.
+    Borrowed {
+        bytes: &'a [u8],
+        /// The index and start of the line after the one last read, at first the first line
+        /// that no earlier piece held.
+        next: (usize, usize),
+    },
+    /// Every line, for inverted selections and text with replaced bytes.
     Indexed(Vec<&'a [u8]>),
 }
 
 impl<'a> RawLines<'a> {
-    fn new(bytes: &'a [u8], indexed: bool) -> Self {
+    fn new(piece: &Piece<'a>, indexed: bool) -> Self {
         if !indexed {
-            return Self::Borrowed(bytes);
+            return Self::Borrowed {
+                bytes: piece.bytes,
+                next: (piece.kept_lines, piece.new_start),
+            };
         }
         Self::Indexed(
-            bytes
+            (piece.bytes)
                 .lines_with_terminator()
                 .map(|line| line.strip_suffix(b"\n").unwrap_or(line))
                 .collect(),
@@ -59,28 +81,51 @@ impl<'a> RawLines<'a> {
 
     fn len(&self) -> usize {
         match self {
-            Self::Borrowed(_) => 0,
+            Self::Borrowed { .. } => 0,
             Self::Indexed(lines) => lines.len(),
         }
     }
 
-    /// The bytes of line `index`, whose searched text is `line` if it was matched.
-    fn get(&self, index: usize, line: Option<&str>) -> &'a [u8] {
-        match (self, line) {
-            (Self::Indexed(lines), _) => lines[index],
-            (Self::Borrowed(bytes), Some(line)) => {
-                let start = line.as_ptr() as usize - bytes.as_ptr() as usize;
-                let len = memchr(b'\n', &bytes[start..]).unwrap_or(bytes.len() - start);
-                &bytes[start..start + len]
+    /// The bytes of line `index`, whose searched text is `line` if it was matched; any other
+    /// line must follow the one last read or moved to.
+    fn get(&mut self, index: usize, line: Option<&[u8]>) -> &'a [u8] {
+        match self {
+            Self::Indexed(lines) => lines[index],
+            Self::Borrowed { bytes, next } => {
+                let (start, len) =
+                    line.map_or((next.1, 0), |line| (offset_in(bytes, line), line.len()));
+                let end = line_end_from(bytes, start + len);
+                *next = (index + 1, end + 1);
+                &bytes[start..end]
             }
-            (Self::Borrowed(_), None) => &[],
+        }
+    }
+
+    /// Moves to line `index`, unless it is next, back from the matched line that `after` finds
+    /// past it.
+    fn move_to<'l>(&mut self, index: usize, after: impl FnOnce() -> Option<(usize, &'l [u8])>) {
+        if let Self::Borrowed { bytes, next } = self
+            && next.0 != index
+            && let Some((after, line)) = after()
+        {
+            // Going back, the line feed that ends the line before `index` comes after those of
+            // the lines between.
+            let start = memrchr_iter(b'\n', &bytes[..offset_in(bytes, line)])
+                .nth(after - index)
+                .map_or(0, |line_feed| line_feed + 1);
+            *next = (index, start);
         }
     }
 }
 
+/// Where `line`, a part of `bytes`, starts in them.
+fn offset_in(bytes: &[u8], line: &[u8]) -> usize {
+    line.as_ptr() as usize - bytes.as_ptr() as usize
+}
+
 /// A row of a file's line output before it is rendered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Slot {
+pub enum Slot {
     /// Lines were skipped between groups with context.
     Gap,
     /// A context line, by index.
@@ -109,29 +154,29 @@ struct Layout {
 }
 
 impl Layout {
-    /// Lays out `selected` lines with `before` and `after` lines of context, taking context
-    /// from the lines `lines` spans, then the after-context owed within them.
+    /// Lays out `selected` groups of lines with `before` and `after` lines of context, taking
+    /// context from the lines `lines` spans, then the after-context owed within them.
     fn place(
         &mut self,
-        selected: &[Selected],
+        selected: impl ExactSizeIterator<Item = Range<usize>>,
         (before, after): (usize, usize),
         lines: Range<usize>,
     ) -> Vec<Slot> {
         let mut slots = Vec::with_capacity(selected.len());
-        for (position, line) in selected.iter().enumerate() {
-            self.flush_after_context(line.index, &mut slots);
-            let before_start = line
-                .index
+        for (position, group) in selected.enumerate() {
+            self.flush_after_context(group.start, &mut slots);
+            let before_start = group
+                .start
                 .saturating_sub(before)
                 .max(self.written_end.unwrap_or(0))
                 .max(lines.start);
             if (before > 0 || after > 0) && self.written_end.is_some_and(|end| before_start > end) {
                 slots.push(Slot::Gap);
             }
-            slots.extend((before_start..line.index).map(Slot::Context));
+            slots.extend((before_start..group.start).map(Slot::Context));
             slots.push(Slot::Selected(position));
-            self.written_end = Some(line.index + 1);
-            self.after_end = line.index + 1 + after;
+            self.written_end = Some(group.end);
+            self.after_end = group.end.saturating_add(after);
         }
         self.flush_after_context(lines.end, &mut slots);
         slots
@@ -151,33 +196,6 @@ impl Layout {
     fn owes_context(&self) -> bool {
         self.after_end > self.written_end.unwrap_or(0)
     }
-}
-
-/// The file name patterns of each structured format, which also name it by extension.
-const FORMAT_GLOBS: [(StructuredMode, &[&str]); 3] = [
-    (StructuredMode::Json, &["*.json", "*.jsonl", "*.ndjson"]),
-    (StructuredMode::Yaml, &["*.yaml", "*.yml"]),
-    (StructuredMode::Toml, &["*.toml"]),
-];
-
-/// The file name patterns of `mode`, such as `*.yml` for YAML.
-pub fn format_globs(mode: StructuredMode) -> &'static [&'static str] {
-    FORMAT_GLOBS
-        .iter()
-        .find(|(format, _)| *format == mode)
-        .map_or(&[], |(_, globs)| globs)
-}
-
-/// The structured format the extension of `path` names, case-insensitively.
-fn format_of(path: &[u8]) -> Option<StructuredMode> {
-    let name = path.rsplit(|&byte| matches!(byte, b'/' | b'\\')).next()?;
-    let extension = &name[name.iter().rposition(|&byte| byte == b'.')? + 1..];
-    FORMAT_GLOBS.iter().find_map(|(format, globs)| {
-        globs
-            .iter()
-            .any(|glob| glob.as_bytes()[2..].eq_ignore_ascii_case(extension))
-            .then_some(*format)
-    })
 }
 
 /// A searcher per structured format, for structured patterns given without `--parse`: each
@@ -211,7 +229,7 @@ impl FormatSearchers {
 
     /// The searcher for the format the extension of `path` names.
     fn for_path(&self, path: &[u8]) -> Option<&Searcher> {
-        Some(match format_of(path)? {
+        Some(match StructuredMode::of_path(path)? {
             StructuredMode::Json => &self.json,
             StructuredMode::Yaml => &self.yaml,
             StructuredMode::Toml => &self.toml,
@@ -236,19 +254,35 @@ pub struct Source<'a, R> {
     pub reader: R,
     /// The input's length, when known.
     pub len: Option<u64>,
-    /// A regular file holding the input, which can be read again to look ahead.
-    pub path: Option<&'a Path>,
+    /// The regular file holding the input, for threads to read parts of.
+    pub file: Option<&'a File>,
     /// What a NUL byte does to the search.
     pub binary: Binary,
     /// Most bytes a piece reads, unless one line is longer. Pieces searched on many threads
-    /// read at most [`CONCURRENT_PIECE_LEN`].
+    /// read at most [`SHARED_PIECE_LEN`].
     pub piece_len: usize,
     /// A regular file's pieces may be read and searched on every thread of the pool, as
     /// when the file is searched alone.
     pub parallel: bool,
+    /// The input may pause between lines, as a pipe does.
+    pub live: bool,
 }
 
-impl<R> Source<'_, R> {
+impl<'a, R> Source<'a, R> {
+    /// The same source, reading its input from `reader`.
+    pub fn reading<S>(self, reader: S) -> Source<'a, S> {
+        Source {
+            name: self.name,
+            reader,
+            len: self.len,
+            file: self.file,
+            binary: self.binary,
+            piece_len: self.piece_len,
+            parallel: self.parallel,
+            live: self.live,
+        }
+    }
+
     /// Whether the input is a regular file whose pieces are read and searched on many
     /// threads: one long enough to give each thread a piece.
     pub fn reads_in_parallel(&self) -> bool {
@@ -256,8 +290,8 @@ impl<R> Source<'_, R> {
     }
 
     fn parallel_file(&self) -> Option<ParallelFile<'_>> {
-        let (path, len) = (self.path?, self.len?);
-        let piece_len = self.piece_len.min(CONCURRENT_PIECE_LEN);
+        let (file, len) = (self.file?, self.len?);
+        let piece_len = self.piece_len.min(SHARED_PIECE_LEN);
         // Asking for the pool's threads starts the pool, which a short file never needs.
         if !self.parallel || len <= 2 * piece_len as u64 {
             return None;
@@ -265,7 +299,7 @@ impl<R> Source<'_, R> {
         let threads = rayon::current_num_threads();
         (threads > 1 && len > threads.saturating_mul(piece_len) as u64).then_some(ParallelFile {
             name: self.name,
-            path,
+            file,
             len,
             binary: self.binary,
             piece_len,
@@ -278,38 +312,37 @@ impl<R> Source<'_, R> {
 #[derive(Debug, Clone, Copy)]
 struct ParallelFile<'a> {
     name: &'a [u8],
-    path: &'a Path,
+    file: &'a File,
     len: u64,
     binary: Binary,
     piece_len: usize,
     threads: usize,
 }
 
-/// Passes the output from `start` on to `emit`, if any, and drops it from `out`.
-fn emit_from(
-    out: &mut Vec<u8>,
-    start: usize,
-    emit: &mut Option<Emit<'_>>,
-) -> Result<(), WriteError> {
-    if let Some(emit) = emit {
-        emit(&out[start..]).map_err(WriteError)?;
-        out.truncate(start);
-    }
-    Ok(())
-}
-
 /// What a file's search carries from one piece of it to the next.
 #[derive(Debug, Default)]
-struct Progress {
+pub struct Progress {
     /// Index of the first line that the next piece reads anew.
     next_line: usize,
-    /// Lines selected so far.
-    selected: usize,
-    /// Matches counted so far, for `--count-matches`.
-    matches: usize,
+    /// Lines selected so far, or groups of lines that matches span.
+    pub selected: usize,
+    /// Lines in those groups, for totals.
+    pub matched_lines: usize,
+    /// Matches counted so far, for `--count-matches` and totals.
+    pub matches: usize,
     /// The file's heading was written.
     headed: bool,
     layout: Layout,
+}
+
+impl Progress {
+    /// Adds the progress of a piece searched apart, which starts from none.
+    fn add(&mut self, piece: &Self) {
+        self.next_line += piece.next_line;
+        self.selected += piece.selected;
+        self.matched_lines += piece.matched_lines;
+        self.matches += piece.matches;
+    }
 }
 
 /// What searching one piece of a file found, before it adds to the file's output.
@@ -333,13 +366,14 @@ enum Scan<'a> {
     /// matches in them: see [`FileSearcher::formats_bytes`]. With their line feeds, when
     /// those were counted as the piece was read.
     Bytes(&'a [u8], Option<usize>),
+    /// What detailed output shows of a piece.
+    Detailed(Detailed<'a>),
     /// Output formatted apart from the rest of the file, which adding swaps in for the
-    /// output's buffer, whether it `selected` a line, and the lines its piece read anew when
+    /// output's buffer, and the piece's own progress, which counts the lines it read anew when
     /// lines are numbered.
     Formatted {
         output: &'a mut Vec<u8>,
-        selected: bool,
-        new_lines: usize,
+        progress: Progress,
     },
 }
 
@@ -350,7 +384,9 @@ impl Scan<'_> {
             Self::MatchingLines(count) => Ok(Scan::MatchingLines(count)),
             Self::Matches(count) => Ok(Scan::Matches(count)),
             Self::Presence(found) => Ok(Scan::Presence(found)),
-            Self::Lines { .. } | Self::Bytes(..) | Self::Formatted { .. } => Err(self),
+            Self::Lines { .. } | Self::Bytes(..) | Self::Detailed(_) | Self::Formatted { .. } => {
+                Err(self)
+            }
         }
     }
 }
@@ -392,24 +428,45 @@ struct Assembly<'o, 'e> {
     start: usize,
     /// Receives output as it is added; without it, all output is held.
     emit: Option<Emit<'e>>,
+    /// Bytes of output emitted.
+    emitted: usize,
+    started: Instant,
     /// No later piece can change the output.
     settled: bool,
 }
 
 impl<'o, 'e> Assembly<'o, 'e> {
-    fn new(binary: Binary, out: &'o mut Vec<u8>, emit: Option<Emit<'e>>) -> Self {
+    fn new(
+        files: &FileSearcher,
+        (name, binary): (&[u8], Binary),
+        out: &'o mut Vec<u8>,
+        emit: Option<Emit<'e>>,
+    ) -> Self {
+        let start = out.len();
         Self {
-            progress: Progress::default(),
+            progress: files.start(name, out),
             binary,
             searching: true,
             nul: None,
             context_owed_at_nul: false,
             past_nul: PastNul::default(),
-            start: out.len(),
+            start,
             out,
             emit,
+            emitted: 0,
+            started: Instant::now(),
             settled: false,
         }
+    }
+
+    /// Emits the output not yet emitted, if it goes anywhere.
+    fn emit(&mut self) -> Result<(), WriteError> {
+        if let Some(emit) = &mut self.emit {
+            emit(&self.out[self.start..]).map_err(WriteError)?;
+            self.emitted += self.out.len() - self.start;
+            self.out.truncate(self.start);
+        }
+        Ok(())
     }
 
     /// Adds the next piece of the file, at `place`, with what scanning it found if the file
@@ -428,9 +485,9 @@ impl<'o, 'e> Assembly<'o, 'e> {
         if self.searching
             && let Some(scan) = scan
         {
-            if self.nul.is_none() {
+            if self.nul.is_none() || !self.binary.stops() {
                 self.searching = files.apply(name, scan, &mut self.progress, self.out);
-                emit_from(self.out, self.start, &mut self.emit)?;
+                self.emit()?;
             } else {
                 // Past the NUL byte's line, only whether a line is selected matters.
                 let selected = self.progress.selected;
@@ -442,26 +499,31 @@ impl<'o, 'e> Assembly<'o, 'e> {
         // A search that has what it needs before the NUL byte's line never reaches it, but
         // ripgrep's `--files-without-match` reads on to one.
         let reads_on = self.binary == Binary::Quit && files.mode == Mode::FilesWithoutMatch;
-        if self.nul.is_none() && place.nul.is_some() && (self.searching || reads_on) {
+        // JSON output tells of one that ripgrep reads before it searches any line.
+        let is_told = |nul| self.binary == Binary::Convert && nul < FIRST_READ_LEN;
+        let reaches = self.searching || reads_on || place.nul.is_some_and(is_told);
+        if self.nul.is_none() && place.nul.is_some() && reaches {
             self.nul = place.nul;
-            self.context_owed_at_nul = self.progress.layout.owes_context();
+            self.context_owed_at_nul =
+                self.progress.selected > 0 && self.progress.layout.owes_context();
             self.past_nul = place.past_nul;
         } else if self.nul.is_some() {
             self.past_nul.selected |= place.past_nul.selected;
         }
-        self.settled = match self.nul {
+        self.settled = match self.nul.filter(|_| self.binary.stops()) {
             None => !self.searching && !reads_on,
             Some(_) => {
                 self.binary == Binary::Quit
                     || self.context_owed_at_nul
                     || self.past_nul.selected
-                    || (self.progress.selected > 0 && files.context == (0, 0))
+                    || (self.progress.selected > 0 && files.context_shown() == (0, 0))
             }
         };
         Ok(())
     }
 
-    /// Writes what the file's pieces add up to, and emits the output not yet emitted.
+    /// Writes what the file's pieces add up to, of whose bytes `searched` were searched, and
+    /// emits the output not yet emitted.
     ///
     /// # Returns
     ///
@@ -470,13 +532,24 @@ impl<'o, 'e> Assembly<'o, 'e> {
     /// # Errors
     ///
     /// Returns a [`WriteError`] if emitting fails.
-    fn finish(mut self, files: &FileSearcher, name: &[u8]) -> Result<bool, WriteError> {
+    fn finish(
+        mut self,
+        files: &FileSearcher,
+        name: &[u8],
+        searched: usize,
+    ) -> Result<bool, WriteError> {
         let selected = self.progress.selected > 0;
         let matched = match (self.nul, self.binary) {
-            (None, _) | (_, Binary::Search) => files.finish(name, &self.progress, self.out),
+            (None, _) | (_, Binary::Search | Binary::Convert) => {
+                files.finish(name, &self.progress, self.out)
+            }
             (Some(nul_offset), Binary::Quit) if files.prints_lines() => {
-                if selected {
-                    files.printer.binary_stopped(self.out, name, nul_offset);
+                // JSON output gives the offset at its end.
+                if selected && !files.prints_json() {
+                    match files.pretty {
+                        Some(pretty) => pretty.binary(self.out, None, nul_offset),
+                        None => files.printer.binary_stopped(self.out, name, nul_offset),
+                    }
                 }
                 selected
             }
@@ -487,20 +560,48 @@ impl<'o, 'e> Assembly<'o, 'e> {
                 // ripgrep's search past the NUL byte's line stops at the first line it would
                 // print, after the separator before it.
                 let past = self.past_nul.selected && !self.context_owed_at_nul;
-                let counted = past && (files.context.0 == 0 || self.past_nul.first_selected);
+                let has_before = files.context_shown().0 > 0;
+                let counted = past && (!has_before || self.past_nul.first_selected);
                 if selected && past && files.context != (0, 0) {
                     files.printer.context_break(self.out);
                 }
                 if selected || counted {
-                    files.printer.binary_match(self.out, name, nul_offset);
+                    let heads = (!selected).then_some(name);
+                    match files.pretty {
+                        Some(pretty) => pretty.binary(self.out, heads, nul_offset),
+                        None => files.printer.binary_match(self.out, name, nul_offset),
+                    }
                 }
                 selected || counted
             }
         };
-        emit_from(self.out, self.start, &mut self.emit)?;
+        if let Some(detail) = files.detail {
+            let printed = self.emitted + self.out.len() - self.start;
+            let file = FileTotals {
+                elapsed: self.started.elapsed(),
+                searched,
+                printed: if files.prints_lines() { printed } else { 0 },
+                nul: self.nul,
+                // What a notice stands for counts as a match.
+                noticed: matched && !selected && files.prints_lines(),
+            };
+            detail.finish(name, &self.progress, &file, self.out);
+        }
+        self.emit()?;
         Ok(matched)
     }
 }
+
+/// Bytes at the start of a long piece whose search is timed, to tell whether threads should share
+/// the rest.
+const TIMED_LEN: usize = 16 * 1024;
+/// How long searching [`TIMED_LEN`] bytes takes when sharing the rest is worth waking threads.
+/// Plain literals take a fraction of this.
+const SLOW_SEARCH: Duration = Duration::from_micros(10);
+/// Parts of a shared piece per thread, so that slower cores take fewer.
+const SHARES_PER_THREAD: usize = 4;
+/// Shortest part of a shared piece.
+const MIN_SHARE_LEN: usize = 128 * 1024;
 
 /// Most output that pieces formatted apart may leave in turns not yet run before their
 /// threads wait for their own turns instead.
@@ -568,6 +669,17 @@ impl<'f, 'o, 'e> Shared<'f, 'o, 'e> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(buffer);
+    }
+}
+
+/// Ends a file's search if its thread panics, so that no other thread waits for its turns.
+struct EndOnPanic<'s, 'f, 'o, 'e>(&'s Shared<'f, 'o, 'e>);
+
+impl Drop for EndOnPanic<'_, '_, '_, '_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.end();
+        }
     }
 }
 
@@ -856,14 +968,23 @@ pub struct FileSearcher<'a> {
     pub printer: Printer,
     /// The `--pretty` layout, which replaces the printer's.
     pub pretty: Option<Pretty<'a>>,
+    /// A searcher for each pattern alone, where matches of several may overlap and output
+    /// tells how often each matched; empty if the searcher's own matches do.
+    pub each: &'a [Searcher],
+    /// Finds the other values that matching predicates compare, for `--pretty`.
+    pub fields: Option<&'a Fields>,
     /// Totals for the `--pretty` summary.
     pub tally: Option<&'a Tally>,
     /// Files are parsed as structured documents.
     pub structured: bool,
     /// Searchers chosen by extension, when files are parsed without `--parse`.
     pub formats: Option<&'a FormatSearchers>,
-    /// No match spans lines, so a file's matches and presence add up over its lines. Fuzzy
-    /// matches and patterns with line feeds can span lines.
+    /// Searches files for detailed output, which replaces the printer's lines.
+    pub detail: Option<&'a Detail<'a>>,
+    /// Collects matches for a report instead of printing them.
+    pub report: Option<&'a Report<'a>>,
+    /// No match spans lines, so a file's matches and presence add up over its lines. Those of
+    /// patterns with line feeds can.
     pub line_local: bool,
 }
 
@@ -876,6 +997,7 @@ impl FileSearcher<'_> {
             && !self.selection.whole_line
             && !self.structured
             && self.tally.is_none()
+            && self.detail.is_none()
     }
 
     /// Whether presence output can be produced by a direct streaming search.
@@ -886,6 +1008,7 @@ impl FileSearcher<'_> {
         ) && self.searches_whole_text()
             && !self.structured
             && self.line_local
+            && !self.searcher.config().regex()
             && !self.searcher.config().whole_word()
             && self.searcher.matches_bytes_as_text()
     }
@@ -905,13 +1028,15 @@ impl FileSearcher<'_> {
     }
 
     /// Whether a file searched in pieces of whole lines gives the output it gives searched
-    /// whole. Structured documents parse whole, `--pretty` lays a file's lines out together,
-    /// and the presence and match counts of searchers whose matches can span lines search the
-    /// whole text.
+    /// whole. Of structured documents, [`Self::search_json_lines`] tells; `--pretty` lays a
+    /// file's lines out together, matches of `--multiline` span any number of lines, and the
+    /// presence and match counts of searchers whose matches can span lines search the whole
+    /// text.
     pub fn streams(&self) -> bool {
         !self.structured
             && self.pretty.is_none()
             && self.tally.is_none()
+            && self.detail.is_none_or(Detail::streams)
             && (self.line_local || !self.searches_whole_text())
     }
 
@@ -928,7 +1053,10 @@ impl FileSearcher<'_> {
     /// Whether lines are selected by their matches alone; the summary counts every match, so
     /// its searches take the full path.
     fn plain(&self) -> bool {
-        !self.selection.invert && !self.selection.whole_line && self.tally.is_none()
+        !self.selection.invert
+            && !self.selection.whole_line
+            && self.tally.is_none()
+            && self.detail.is_none()
     }
 
     /// Counts the matching lines of `reader` and writes the count; needs
@@ -979,22 +1107,67 @@ impl FileSearcher<'_> {
         if self.counts_by_stream() && !binary.stops() {
             return Ok((self.count_stream(path, bytes, out)?, false));
         }
-        let whole = Piece::new(bytes, (0, 0), 0, nuls.first());
+        let whole = Piece::new(bytes, (0, 0), 0, &nuls);
         // A file whose search stops before its first line is not searched.
+        let searched = if binary == Binary::Quit {
+            whole.bytes.len()
+        } else {
+            bytes.len()
+        };
         if let Some(tally) = self.tally
-            && (whole.nul.is_none() || !whole.bytes.is_empty())
+            && (whole.nul.is_none() || searched > 0)
         {
-            tally.searched(whole.bytes.len());
+            tally.searched(searched);
         }
         if self.structured {
             return self.search_document(path, bytes, whole.nul, out);
         }
         let place = self.place(path, &whole, binary);
-        let mut assembly = Assembly::new(binary, out, None);
+        let mut assembly = Assembly::new(self, (path, binary), out, None);
         self.scan_piece(&whole, true, |scan| assembly.add(self, path, place, scan))?;
         // Only lines were written before the notice or warning that finishing may write.
-        let headed = assembly.out.len() > assembly.start;
-        Ok((assembly.finish(self, path)?, headed))
+        let selected = assembly.progress.selected > 0;
+        let headed = selected && assembly.out.len() > assembly.start;
+        let matched = assembly.finish(self, path, bytes.len())?;
+        // What a notice stands for counts as a match.
+        if let Some(tally) = self.tally
+            && whole.nul.is_some()
+            && matched
+            && !selected
+        {
+            tally.found(1, std::iter::once(0).filter(|_| self.prints_lines()));
+        }
+        Ok((matched, headed))
+    }
+
+    /// The searcher for the format of the file at `path`, which holds `text`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if structured patterns need a format that neither tells.
+    pub fn searcher_for(&self, path: &[u8], text: &str) -> Result<&Searcher> {
+        let Some(formats) = self.formats else {
+            return Ok(self.searcher);
+        };
+        let json = || starts_like_json(text).then_some(&formats.json);
+        formats.for_path(path).or_else(json).context(
+            "can't tell the format of this text; pass --parse json, yaml, or toml to search it by \
+             path, or -F to search for the pattern as text",
+        )
+    }
+
+    /// Finds the matches in the structured document `text` of the file at `path`, with what
+    /// kept some of it from being searched.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the format of the document isn't known.
+    pub fn find_structured<'t>(
+        &self,
+        path: &[u8],
+        text: &'t str,
+    ) -> Result<(Vec<StructuredMatch<'t>>, Option<anyhow::Error>)> {
+        Ok(find_in_documents(self.searcher_for(path, text)?, text))
     }
 
     /// Searches a structured document, which a NUL byte at `nul` stops before it parses or,
@@ -1006,27 +1179,20 @@ impl FileSearcher<'_> {
         nul: Option<usize>,
         out: &mut Vec<u8>,
     ) -> Result<(bool, bool)> {
-        let searcher = match self.formats {
-            None => self.searcher,
-            Some(formats) => match formats.for_path(path) {
-                Some(searcher) => searcher,
-                None => bail!(
-                    "can't tell the format from the file name; pass --parse json, yaml, or \
-                     toml for structured patterns"
-                ),
-            },
-        };
         let Some(nul_offset) = nul else {
             let len = out.len();
-            let matched = self.search_structured(searcher, path, &lossy_text(text), out)?;
+            let matched = self.search_structured(path, &lossy_text(text), out)?;
             return Ok((matched, out.len() > len));
         };
         if !self.prints_lines() {
             return Ok((false, false));
         }
-        let matched = self.search_structured(searcher, path, &lossy_text(text), &mut Vec::new())?;
+        let matched = self.search_structured(path, &lossy_text(text), &mut Vec::new())?;
         if matched {
-            self.printer.binary_match(out, path, nul_offset);
+            match self.pretty {
+                Some(pretty) => pretty.binary(out, Some(path), nul_offset),
+                None => self.printer.binary_match(out, path, nul_offset),
+            }
         }
         Ok((matched, false))
     }
@@ -1064,32 +1230,27 @@ impl FileSearcher<'_> {
             len,
             binary,
             piece_len,
+            live,
             ..
         } = source;
         // A search that formats bytes finds their NUL bytes in its own pass over them.
-        let defers_nuls = binary != Binary::Search && self.formats_bytes();
-        let mut pieces = Pieces::new(reader, len, piece_len, binary).deferring_nuls(defers_nuls);
-        let mut assembly = Assembly::new(binary, out, emit);
+        let defers_nuls =
+            binary != Binary::Search && (self.formats_bytes() || self.selects_from_bytes());
+        let mut pieces = Pieces::new(reader, len, piece_len, binary)
+            .deferring_nuls(defers_nuls)
+            .live(live);
+        let mut assembly = Assembly::new(self, (name, binary), out, emit);
         let keep = self.kept_lines();
         let mut formatted = Vec::new();
         while !assembly.settled
             && let Some(mut piece) = pieces.next(keep).context("read failed")?
         {
             if piece.unchecked {
-                let how = LineVisit {
-                    nuls: true,
-                    ..LineVisit::default()
-                };
-                let numbered = (assembly.progress.next_line, how);
+                let first_line = assembly.progress.next_line;
                 let scan = (assembly.searching && self.prints_bytes_as_text(piece.bytes))
-                    .then(|| self.format_bytes(name, piece.bytes, numbered, &mut formatted))
+                    .then(|| self.scan_unchecked(name, &piece, first_line, &mut formatted))
                     .flatten();
-                if let Some((selected, new_lines)) = scan {
-                    let scan = Scan::Formatted {
-                        output: &mut formatted,
-                        selected,
-                        new_lines,
-                    };
+                if let Some(scan) = scan {
                     assembly.add(self, name, Place::default(), Some(scan))?;
                     continue;
                 }
@@ -1102,7 +1263,7 @@ impl FileSearcher<'_> {
                 assembly.add(self, name, place, scan)
             })?;
         }
-        Ok(assembly.finish(self, name)?)
+        Ok(assembly.finish(self, name, pieces.searched(len))?)
     }
 
     /// Searches a regular file on many threads, each reading and searching every so many of
@@ -1124,7 +1285,7 @@ impl FileSearcher<'_> {
             first_lines: vec![0; threads],
         };
         let output = Output {
-            assembly: Assembly::new(file.binary, out, emit),
+            assembly: Assembly::new(self, (file.name, file.binary), out, emit),
             error: None,
         };
         let shared = Shared {
@@ -1140,25 +1301,24 @@ impl FileSearcher<'_> {
         thread::scope(|scope| {
             for first in 0..threads {
                 let shared = &shared;
-                scope.spawn(move || self.search_share(shared, first));
+                scope.spawn(move || {
+                    let _guard = EndOnPanic(shared);
+                    self.search_share(shared, first);
+                });
             }
         });
         let output = shared.output.into_inner();
         if let Some(error) = output.error {
             return Err(error);
         }
-        Ok(output.assembly.finish(self, file.name)?)
+        Ok((output.assembly).finish(self, file.name, file.len as usize)?)
     }
 
     /// Reads and searches the pieces of a shared file from piece `first` on, as many pieces
     /// apart as there are threads, adding each to the output in its turn.
     fn search_share<'f>(&'f self, shared: &Shared<'f, '_, '_>, first: usize) {
         let file = shared.file;
-        let mut reader = match File::open(file.path) {
-            Ok(reader) => reader,
-            Err(error) => return shared.fail(first, error),
-        };
-        let numbers = self.formats_alone() && self.printer.line_number;
+        let numbers = self.formats_alone() && self.numbers_lines();
         // Pieces whose bytes format as they are get one pass that both counts their lines
         // and looks for NUL bytes, in place of one of each.
         let watch = Watch {
@@ -1181,7 +1341,7 @@ impl FileSearcher<'_> {
             let start = index as u64 * file.piece_len as u64;
             let segment = start..file.len.min(start + file.piece_len as u64);
             let at = segment.clone();
-            let read = read_piece_at(&mut reader, at, shared.keep, read_binary, &mut buffer);
+            let read = read_piece_at(file.file, at, shared.keep, read_binary, &mut buffer);
             let mut piece = match read {
                 Ok(piece) => piece,
                 Err(error) => return shared.fail(index, error),
@@ -1193,21 +1353,14 @@ impl FileSearcher<'_> {
             }
             if watched.nul {
                 // Read again, with the NUL bytes as the search needs them.
-                let read =
-                    read_piece_at(&mut reader, segment, shared.keep, file.binary, &mut buffer);
+                let read = read_piece_at(file.file, segment, shared.keep, file.binary, &mut buffer);
                 piece = match read {
                     Ok(piece) => piece,
                     Err(error) => return shared.fail(index, error),
                 };
             }
             if numbers {
-                let new_lines = (piece.as_ref()).map_or(0, |piece| match piece.feeds {
-                    // Counted over the whole piece, which numbered lines keep no lines before.
-                    Some(feeds) if piece.new_start == 0 => {
-                        feeds + usize::from(piece.bytes.last().is_some_and(|&byte| byte != b'\n'))
-                    }
-                    Some(_) | None => count_lines(piece.new_bytes()),
-                });
+                let new_lines = piece.as_ref().map_or(0, Piece::new_lines);
                 shared.leave(
                     &shared.numbering,
                     index,
@@ -1264,15 +1417,14 @@ impl FileSearcher<'_> {
             return;
         };
         let mut formatted = shared.spare();
-        let (selected, new_lines) = self.format_alone(file.name, lines, first_line, &mut formatted);
+        let progress = self.format_alone(file.name, lines, first_line, &mut formatted);
         let len = formatted.len();
         let left_output = shared.left_output;
         let waiting = left_output.fetch_add(len, Ordering::Relaxed) + len;
         let turn: Turn<Output> = Box::new(move |output: &mut Output| {
             let scan = Scan::Formatted {
                 output: &mut formatted,
-                selected,
-                new_lines,
+                progress,
             };
             let ends = output.add(self, &file, searching, (place, Some(scan)));
             left_output.fetch_sub(len, Ordering::Relaxed);
@@ -1290,7 +1442,7 @@ impl FileSearcher<'_> {
     /// The number of piece `index`'s first line, counting from zero, once the pieces before
     /// it are numbered; zero when line numbers don't print, and `None` if the search ends.
     fn first_line(&self, shared: &Shared, index: usize) -> Option<usize> {
-        if !self.printer.line_number {
+        if !self.numbers_lines() {
             return Some(0);
         }
         let threads = shared.numbering.wake.len();
@@ -1306,7 +1458,8 @@ impl FileSearcher<'_> {
             let first_end = memchr(b'\n', past).map_or(past.len(), |at| at + 1);
             PastNul {
                 selected: self.selects_a_line(name, past),
-                first_selected: self.context.0 > 0 && self.selects_a_line(name, &past[..first_end]),
+                first_selected: self.context_shown().0 > 0
+                    && self.selects_a_line(name, &past[..first_end]),
             }
         } else {
             PastNul::default()
@@ -1320,10 +1473,14 @@ impl FileSearcher<'_> {
     /// Whether whole lines `bytes` select a line, apart from the rest of their file.
     fn selects_a_line(&self, name: &[u8], bytes: &[u8]) -> bool {
         let mut progress = Progress::default();
-        let piece = Piece::new(bytes, (0, 0), 0, None);
+        let piece = Piece::new(bytes, (0, 0), 0, &Nuls::new(Binary::Search));
+        let uncounted = FileSearcher {
+            tally: None,
+            ..*self
+        };
         self.scan_piece(&piece, true, |scan| {
             if let Some(scan) = scan {
-                self.apply(name, scan, &mut progress, &mut Vec::new());
+                uncounted.apply(name, scan, &mut progress, &mut Vec::new());
             }
         });
         progress.selected > 0
@@ -1332,6 +1489,16 @@ impl FileSearcher<'_> {
     /// Whether files print their lines or matches, rather than a count or a path.
     pub fn prints_lines(&self) -> bool {
         matches!(self.mode, Mode::Lines | Mode::OnlyMatching)
+    }
+
+    /// Whether lines and matches print as JSON.
+    fn prints_json(&self) -> bool {
+        self.detail.is_some_and(Detail::is_json)
+    }
+
+    /// Whether lines print with their numbers.
+    fn numbers_lines(&self) -> bool {
+        self.printer.line_number || self.prints_json()
     }
 
     /// Whether a piece's output depends on nothing but its lines and their numbers: without
@@ -1348,14 +1515,153 @@ impl FileSearcher<'_> {
     /// Whether pieces format their lines apart straight from the searcher's matches in their
     /// bytes, with no text decoded: see [`Searcher::matches_bytes_as_text`].
     fn formats_bytes(&self) -> bool {
-        self.formats_alone() && self.searcher.matches_bytes_as_text()
+        self.formats_alone() && self.detail.is_none() && self.searcher.matches_bytes_as_text()
     }
 
     /// Whether a piece of `bytes` prints as it would from its text. Matches in bytes are the
     /// text's, but where they sit in a line with replaced bytes, which highlights and columns
-    /// show, can differ.
+    /// show, can differ. Regular expressions and whole words match the bytes themselves either
+    /// way.
     fn prints_bytes_as_text(&self, bytes: &[u8]) -> bool {
-        !(self.printer.color || self.printer.column) || simdutf8::basic::from_utf8(bytes).is_ok()
+        !(self.printer.color || self.printer.column)
+            || self.searcher.config().regex()
+            || self.searcher.config().whole_word()
+            || simdutf8::basic::from_utf8(bytes).is_ok()
+    }
+
+    /// Whether pieces select the lines to print, up to a maximum or among their context,
+    /// straight from the searcher's matches in their bytes, with no text decoded.
+    fn selects_from_bytes(&self) -> bool {
+        let is_capped = self.selection.max_count.is_some()
+            && matches!(self.mode, Mode::Lines | Mode::OnlyMatching);
+        (is_capped || self.lays_out_context())
+            && !self.selection.invert
+            && self.pretty.is_none()
+            && self.tally.is_none()
+            && self.detail.is_none()
+            && self.searcher.matches_bytes_as_text()
+    }
+
+    /// Whether lines are needed with their matches, not only as matching.
+    fn needs_matches(&self) -> bool {
+        self.selection.whole_line
+            || self.mode == Mode::OnlyMatching
+            || self.printer.color
+            || self.printer.column
+    }
+
+    /// Searches `piece`, whose lines are numbered from `first_line`, looking for NUL bytes in
+    /// the same pass; needs [`Self::formats_bytes`], which formats into `formatted`, or
+    /// [`Self::selects_from_bytes`].
+    ///
+    /// # Returns
+    ///
+    /// What the piece holds, or `None` if it holds a NUL byte.
+    fn scan_unchecked<'a>(
+        &self,
+        name: &[u8],
+        piece: &Piece<'a>,
+        first_line: usize,
+        formatted: &'a mut Vec<u8>,
+    ) -> Option<Scan<'a>> {
+        if self.selects_from_bytes() {
+            return self.select_from_bytes(piece, true);
+        }
+        let how = LineVisit {
+            nuls: true,
+            ..LineVisit::default()
+        };
+        let (selected, new_lines) =
+            self.format_bytes(name, piece.bytes, (first_line, how), formatted)?;
+        Some(Scan::Formatted {
+            output: formatted,
+            progress: Progress {
+                next_line: new_lines,
+                selected: usize::from(selected),
+                ..Progress::default()
+            },
+        })
+    }
+
+    /// Selects the lines of `piece` from the searcher's matches in its bytes; needs
+    /// [`Self::selects_from_bytes`]. Threads share a long piece whose start searches slowly.
+    ///
+    /// # Returns
+    ///
+    /// The lines, or `None` if `nuls` are looked for and the piece holds one.
+    fn select_from_bytes<'a>(&self, piece: &Piece<'a>, nuls: bool) -> Option<Scan<'a>> {
+        let (bytes, kept) = (piece.bytes, piece.kept_lines);
+        let start_len = if bytes.len() > CONCURRENT_PIECE_LEN {
+            (line_end_from(bytes, TIMED_LEN) + 1).min(bytes.len())
+        } else {
+            bytes.len()
+        };
+        let (start, rest) = bytes.split_at(start_len);
+        let started = Instant::now();
+        let (mut selected, mut lines) = self.select_lines(start, nuls)?;
+        if !rest.is_empty() {
+            let chunks = if started.elapsed() > SLOW_SEARCH {
+                (rest.len() / MIN_SHARE_LEN)
+                    .clamp(1, SHARES_PER_THREAD * rayon::current_num_threads())
+            } else {
+                1
+            };
+            let splits = line_split_points(rest, chunks);
+            let shares = map_chunks(splits.len() - 1, |chunk| {
+                self.select_lines(&rest[splits[chunk]..splits[chunk + 1]], nuls)
+            });
+            for share in shares {
+                let (mut found, count) = share?;
+                for line in &mut found {
+                    line.index += lines;
+                }
+                selected.append(&mut found);
+                lines += count;
+            }
+        }
+        selected.drain(..selected.partition_point(|line| line.index < kept));
+        Some(Scan::Lines {
+            selected,
+            raw: RawLines::new(piece, false),
+            kept,
+            new_lines: lines - kept,
+        })
+    }
+
+    /// Selects lines of `bytes`, whole lines, as [`Self::select_from_bytes`] does, on this
+    /// thread.
+    ///
+    /// # Returns
+    ///
+    /// The selected lines, by index in `bytes`, and how many lines `bytes` holds.
+    fn select_lines<'a>(&self, bytes: &'a [u8], nuls: bool) -> Option<(Vec<Selected<'a>>, usize)> {
+        let whole_line = self.selection.whole_line;
+        let how = LineVisit {
+            with_matches: self.needs_matches(),
+            nuls,
+            ..LineVisit::default()
+        };
+        let mut selected = Vec::new();
+        let lines = (self.searcher).visit_matching_lines::<true>(bytes, how, |line| {
+            let end = terminated_line_content_end(bytes, line.start, line.end);
+            let len = end - line.start;
+            // Matches may reach into the carriage return that ends the line.
+            let matches: SmallVec<[Match; 2]> = (line.matches.iter())
+                .map(|found| Match {
+                    end: found.end.min(len),
+                    ..*found
+                })
+                .filter(|found| !whole_line || spans_line(found, len))
+                .collect();
+            if !whole_line || !matches.is_empty() {
+                selected.push(Selected {
+                    index: line.index,
+                    line: Some(&bytes[line.start..end]),
+                    matches,
+                });
+            }
+        })?;
+        Some((selected, lines))
     }
 
     /// Formats the lines that `bytes`, whole lines of a file from its line `first_line` on,
@@ -1389,11 +1695,6 @@ impl FileSearcher<'_> {
         // The start and index of the line after the last one selected by matches, whose
         // lines print when inverting.
         let mut unmatched = (0, 0);
-        // Lines may come without their matches when nothing printed shows them.
-        let with_matches = whole_line
-            || self.mode == Mode::OnlyMatching
-            || self.printer.color
-            || self.printer.column;
         let mut visit = |line: MatchedLine| {
             let whole: SmallVec<[Match; 1]>;
             let matches = if whole_line {
@@ -1416,7 +1717,7 @@ impl FileSearcher<'_> {
             }
         };
         let how = LineVisit {
-            with_matches,
+            with_matches: self.needs_matches(),
             ..how
         };
         let new_lines = if numbers {
@@ -1438,23 +1739,58 @@ impl FileSearcher<'_> {
     ///
     /// # Returns
     ///
-    /// Whether a line was selected, and how many lines the piece read anew when lines are
-    /// numbered.
+    /// The piece's own progress, which counts the lines it read anew when lines are numbered.
     fn format_alone(
         &self,
         name: &[u8],
         scan: Scan,
         first_line: usize,
         out: &mut Vec<u8>,
-    ) -> (bool, usize) {
+    ) -> Progress {
         // The heading is written once the output is added in order.
         let mut progress = Progress {
             next_line: first_line,
             headed: true,
+            layout: self.layout_from(first_line),
             ..Progress::default()
         };
         self.apply(name, scan, &mut progress, out);
-        (progress.selected > 0, progress.next_line - first_line)
+        progress.next_line -= first_line;
+        progress
+    }
+
+    /// The progress of a file's search before its first piece. What prints even if no line is
+    /// selected is headed in `out` from the start.
+    fn start(&self, name: &[u8], out: &mut Vec<u8>) -> Progress {
+        let mut progress = Progress {
+            layout: self.layout_from(0),
+            ..Progress::default()
+        };
+        if progress.layout.owes_context() && self.pretty.is_none() && !self.prints_json() {
+            self.write_heading(name, &mut progress, out);
+        }
+        progress
+    }
+
+    /// A layout that starts at line `first_line`: `--passthru` owes every line as context.
+    fn layout_from(&self, first_line: usize) -> Layout {
+        if self.prints_lines() && self.detail.is_some_and(Detail::passes_through) {
+            Layout {
+                written_end: Some(first_line),
+                after_end: usize::MAX,
+            }
+        } else {
+            Layout::default()
+        }
+    }
+
+    /// Lines of context before and after selected lines, which are all with `--passthru`.
+    fn context_shown(&self) -> (usize, usize) {
+        if self.detail.is_some_and(Detail::passes_through) {
+            (usize::MAX, usize::MAX)
+        } else {
+            self.context
+        }
     }
 
     /// Lines kept before each piece for context.
@@ -1467,11 +1803,12 @@ impl FileSearcher<'_> {
     }
 
     /// Whether selected lines print among lines of context, as ripgrep prints them for lines
-    /// and, without `--pretty`, for matches.
+    /// and, without `--pretty` or with detailed output, for matches.
     fn lays_out_context(&self) -> bool {
         self.context != (0, 0)
             && (self.mode == Mode::Lines
-                || (self.mode == Mode::OnlyMatching && self.pretty.is_none()))
+                || (self.mode == Mode::OnlyMatching
+                    && (self.pretty.is_none() || self.detail.is_some())))
     }
 
     /// Searches `piece` apart from the rest of its file while the file is `searching`, and
@@ -1486,8 +1823,14 @@ impl FileSearcher<'_> {
             return then(None);
         }
         let bytes = piece.bytes;
+        if let Some(detail) = self.detail {
+            return then(Some(Scan::Detailed(self.scan_detailed(detail, piece))));
+        }
         if self.formats_bytes() && self.prints_bytes_as_text(bytes) {
             return then(Some(Scan::Bytes(bytes, piece.feeds)));
+        }
+        if self.selects_from_bytes() && self.prints_bytes_as_text(bytes) {
+            return then(self.select_from_bytes(piece, false));
         }
         if self.counts_by_stream() {
             // Counted as bytes, like `count_stream`, so replaced bytes never match.
@@ -1508,38 +1851,47 @@ impl FileSearcher<'_> {
             }
             let text = lossy_text(bytes);
             return then(Some(if self.mode == Mode::CountMatches {
-                Scan::Matches(self.searcher.count(&text))
+                Scan::Matches(self.searcher.count_in_lines(&text))
             } else {
-                Scan::Presence(self.searcher.contains(&text))
+                Scan::Presence(self.searcher.contains_in_lines(&text))
+            }));
+        }
+
+        if self.selection.invert
+            && self.searcher.matches_bytes_as_text()
+            && let Some(Scan::Lines { selected, .. }) = self.select_from_bytes(piece, false)
+        {
+            let raw = RawLines::new(piece, true);
+            let (kept, lines) = (piece.kept_lines, raw.len());
+            return then(Some(Scan::Lines {
+                selected: unmatched(selected.iter().map(|line| line.index), kept..lines),
+                raw,
+                kept,
+                new_lines: lines - kept,
             }));
         }
 
         let text = lossy_text(bytes);
-        let mut found = self.searcher.find_lines(&text);
-        if self.selection.whole_line {
-            found.retain_mut(|line| {
-                let len = line.line.len();
-                line.matches.retain(|span| spans_line(span, len));
-                !line.matches.is_empty()
-            });
-        }
-        let prints_raw_lines =
-            self.mode == Mode::Lines || (self.mode == Mode::OnlyMatching && self.printer.column);
+        let found = self.lines_in(&text);
+        let prints_raw_lines = self.mode == Mode::Lines
+            || self.lays_out_context()
+            || (self.mode == Mode::OnlyMatching && self.printer.column);
         let raw = RawLines::new(
-            bytes,
+            piece,
             self.selection.invert
-                || self.lays_out_context()
                 // Text that does not share the bytes' address had bytes replaced.
                 || (prints_raw_lines && !std::ptr::eq(text.as_ptr(), bytes.as_ptr())),
         );
         // Without an index of lines, they are only counted when line numbers print: pieces then
         // number lines from zero, which only line numbers and context would show.
         let new_lines = match raw.len() {
-            0 if self.printer.line_number => count_lines(piece.new_bytes()),
+            0 if self.printer.line_number || self.lays_out_context() => {
+                count_lines(piece.new_bytes())
+            }
             0 => 0,
             indexed => indexed - piece.kept_lines,
         };
-        let selected = self.select(&found, piece.kept_lines, raw.len());
+        let selected = self.select(found, piece.kept_lines, raw.len());
         then(Some(Scan::Lines {
             selected,
             raw,
@@ -1560,7 +1912,7 @@ impl FileSearcher<'_> {
                 .max_count
                 .is_none_or(|max| progress.selected < max)
         };
-        let (mut selected, raw, kept, new_lines) = match scan {
+        let (mut selected, mut raw, kept, new_lines) = match scan {
             Scan::MatchingLines(count) => {
                 progress.selected += count;
                 return wants_more(progress);
@@ -1592,15 +1944,32 @@ impl FileSearcher<'_> {
                 progress.next_line += new_lines;
                 return wants_more(progress);
             }
+            Scan::Detailed(found) => {
+                self.apply_detailed(path, &found, progress, out);
+                return match self.mode {
+                    Mode::Quiet | Mode::FilesWithMatches | Mode::FilesWithoutMatch
+                        if progress.selected > 0 =>
+                    {
+                        wants_more(progress) && self.detail.is_some_and(Detail::sums_up)
+                    }
+                    Mode::Lines
+                    | Mode::OnlyMatching
+                    | Mode::Count
+                    | Mode::CountMatches
+                    | Mode::Quiet
+                    | Mode::FilesWithMatches
+                    | Mode::FilesWithoutMatch => {
+                        wants_more(progress) || progress.layout.owes_context()
+                    }
+                };
+            }
             Scan::Formatted {
                 output,
-                selected,
-                new_lines,
+                progress: piece,
             } => {
-                progress.selected += usize::from(selected);
-                progress.next_line += new_lines;
+                progress.add(&piece);
                 // Selected lines head the file even with no match to print, as when inverted.
-                if selected {
+                if piece.selected > 0 {
                     self.write_heading(path, progress, out);
                 }
                 // Swapping buffers passes the output on without copying it.
@@ -1632,7 +2001,7 @@ impl FileSearcher<'_> {
         };
         progress.selected += selected.len();
         if let Some(tally) = self.tally {
-            let patterns = selected.iter().flat_map(|line| line.matches);
+            let patterns = selected.iter().flat_map(|line| &line.matches);
             tally.found(selected.len(), patterns.map(|span| span.pattern_index));
         }
 
@@ -1642,29 +2011,70 @@ impl FileSearcher<'_> {
             }
             Mode::Count => wants_more(progress),
             Mode::CountMatches => {
-                progress.matches += if self.selection.invert {
-                    selected.len()
-                } else {
-                    selected.iter().map(|line| line.matches.len()).sum()
-                };
+                progress.matches += selected
+                    .iter()
+                    .map(|line| line.matches.len())
+                    .sum::<usize>();
                 wants_more(progress)
             }
             Mode::OnlyMatching if !self.lays_out_context() => {
-                self.write_only_matching(path, &selected, (&raw, first_line), progress, out);
+                self.write_only_matching(path, &selected, (&mut raw, first_line), progress, out);
                 wants_more(progress)
             }
             Mode::Lines | Mode::OnlyMatching => {
                 let lines = first_line..progress.next_line;
-                let slots = progress.layout.place(&selected, self.context, lines);
+                let groups = selected.iter().map(|line| line.index..line.index + 1);
+                let slots = progress.layout.place(groups, self.context, lines);
                 let lines = Laid {
                     selected: &selected,
                     past_max: &past_max,
                     slots: &slots,
                 };
-                self.write_lines(path, &lines, (&raw, first_line), progress, out);
+                self.write_lines(path, &lines, (&mut raw, first_line), progress, out);
                 wants_more(progress) || progress.layout.owes_context()
             }
         }
+    }
+
+    /// Adds what detailed output shows of a piece to its file's `progress`, writing its
+    /// selected lines to `out`.
+    fn apply_detailed(
+        &self,
+        path: &[u8],
+        found: &Detailed,
+        progress: &mut Progress,
+        out: &mut Vec<u8>,
+    ) {
+        let first_line = progress.next_line - found.kept_lines;
+        progress.next_line += found.new_lines;
+        let selected = self.selection.max_count.map_or(found.blocks.len(), |most| {
+            found.blocks.len().min(most - progress.selected)
+        });
+        let blocks = &found.blocks[..selected];
+        let matched_lines = blocks.iter().map(|block| block.lines.len()).sum();
+        progress.selected += selected;
+        progress.matched_lines += matched_lines;
+        progress.matches += (blocks.iter())
+            .map(|block| block.matches.len())
+            .sum::<usize>();
+        if let Some(tally) = self.tally {
+            let matches = blocks.iter().flat_map(|block| &block.matches);
+            tally.found(matched_lines, matches.map(|found| found.pattern_index));
+        }
+        if !self.prints_lines() {
+            return;
+        }
+        let groups = (blocks.iter())
+            .map(|block| first_line + block.lines.start..first_line + block.lines.end);
+        let lines = first_line..progress.next_line;
+        let slots = progress.layout.place(groups, self.context_shown(), lines);
+        if slots.is_empty() || (self.prints_json() && progress.selected == 0) {
+            return;
+        }
+        if self.pretty.is_none() {
+            self.write_heading(path, progress, out);
+        }
+        self.write_detailed((path, first_line), found, (&slots, selected), out);
     }
 
     /// Writes the count or presence a file's pieces add up to.
@@ -1678,9 +2088,66 @@ impl FileSearcher<'_> {
                 self.write_presence(path, progress.selected > 0, out)
             }
             Mode::Count => self.write_count(path, self.capped(progress.selected), out),
+            Mode::CountMatches if self.selection.invert => {
+                self.write_count(path, progress.selected, out)
+            }
             Mode::CountMatches => self.write_count(path, progress.matches, out),
             Mode::Lines | Mode::OnlyMatching => progress.selected > 0,
         }
+    }
+
+    /// The lines of `text` with matches that select them. With [`Self::each`], every match of
+    /// every pattern is among them, whether or not it overlaps another's.
+    pub fn lines_in<'t>(&self, text: &'t str) -> Vec<LineMatch<'t>> {
+        let mut found = self.searcher.find_lines(text);
+        if !self.each.is_empty() {
+            for line in &mut found {
+                line.matches.clear();
+                for (pattern_index, searcher) in self.each.iter().enumerate() {
+                    let matches = searcher.find(line.line).into_iter();
+                    line.matches.extend(matches.map(|found| Match {
+                        pattern_index,
+                        ..found
+                    }));
+                }
+                (line.matches)
+                    .sort_unstable_by_key(|found| (found.start, found.end, found.pattern_index));
+            }
+        }
+        if self.selection.whole_line {
+            found.retain_mut(|line| {
+                let len = line.line.len();
+                line.matches.retain(|span| spans_line(span, len));
+                !line.matches.is_empty()
+            });
+        }
+        found
+    }
+
+    /// The values that predicates matching in the structured document `text` compare, and what
+    /// they are, if there are predicates.
+    pub fn compared<'t>(
+        &self,
+        path: &[u8],
+        text: &'t str,
+    ) -> Option<(&Fields, Vec<StructuredMatch<'t>>)> {
+        let fields = self.fields?;
+        let files = FileSearcher {
+            searcher: &fields.searcher,
+            formats: fields.formats.as_ref(),
+            ..*self
+        };
+        Some((fields, files.find_structured(path, text).ok()?.0))
+    }
+
+    /// The format of the structured document `text` of the file at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if neither the file's name nor its text tells.
+    pub fn format_of(&self, path: &[u8], text: &str) -> Result<StructuredMode> {
+        let mode = self.searcher_for(path, text)?.config().structured_mode();
+        mode.context("the search is not structured")
     }
 
     /// The lines of a piece selected by `found` matches, or of its `line_count` lines the
@@ -1688,40 +2155,34 @@ impl FileSearcher<'_> {
     /// from the piece's first line.
     fn select<'a>(
         &self,
-        found: &'a [LineMatch<'a>],
+        found: Vec<LineMatch<'a>>,
         kept: usize,
         line_count: usize,
     ) -> Vec<Selected<'a>> {
         if !self.selection.invert {
             return found
-                .iter()
+                .into_iter()
                 .filter(|line| line.line_number > kept)
                 .map(|line| Selected {
                     index: line.line_number - 1,
-                    line: Some(line.line),
-                    matches: &line.matches,
+                    line: Some(line.line.as_bytes()),
+                    matches: line.matches,
                 })
                 .collect();
         }
-        let mut matched = found.iter().map(|line| line.line_number - 1).peekable();
-        (kept..line_count)
-            .filter(|index| {
-                while matched.next_if(|matched| matched < index).is_some() {}
-                matched.next_if_eq(index).is_none()
-            })
-            .map(|index| Selected {
-                index,
-                line: None,
-                matches: &[],
-            })
-            .collect()
+        let matched = found.iter().map(|line| line.line_number - 1);
+        unmatched(matched, kept..line_count)
     }
 
-    /// Writes the file's heading before its first output.
+    /// Writes the file's heading, or what begins its JSON output, before its first output.
     fn write_heading(&self, path: &[u8], progress: &mut Progress, out: &mut Vec<u8>) {
         if !progress.headed {
             progress.headed = true;
-            self.printer.heading(out, path);
+            if self.prints_json() {
+                detail::write_json_begin(out, path);
+            } else {
+                self.printer.heading(out, path);
+            }
         }
     }
 
@@ -1731,7 +2192,7 @@ impl FileSearcher<'_> {
         &self,
         path: &[u8],
         selected: &[Selected],
-        (raw, first_line): (&RawLines, usize),
+        (raw, first_line): (&mut RawLines, usize),
         progress: &mut Progress,
         out: &mut Vec<u8>,
     ) {
@@ -1739,10 +2200,11 @@ impl FileSearcher<'_> {
             return;
         }
         if let Some(pretty) = self.pretty {
-            let rows: Vec<(usize, &str, &[Match])> = (selected.iter())
-                .map(|line| (line.index + 1, line.line.unwrap_or_default(), line.matches))
+            let texts: Vec<Cow<str>> = selected.iter().map(Selected::text).collect();
+            let lines: Vec<Line> = (selected.iter().zip(&texts))
+                .map(|(line, text)| Line::selected(line.index + 1, text, &line.matches))
                 .collect();
-            pretty.only_matches(out, path, &rows);
+            pretty.only_matches(out, path, &lines);
             return;
         }
         self.write_heading(path, progress, out);
@@ -1763,19 +2225,17 @@ impl FileSearcher<'_> {
             let number = line.index + 1;
             return (self.printer).line(out, path, number, bytes, &[], MATCH_SEPARATOR);
         }
-        let searched = line.line.unwrap_or_default().as_bytes();
-        for span in line.matches {
-            // Columns count the file's bytes, which replaced bytes may shift.
-            let column = if self.printer.column {
-                aligned_matches(searched, bytes, std::slice::from_ref(span))
-                    .first()
-                    .map_or(span.start, |aligned| aligned.start)
-            } else {
-                span.start
-            };
+        let searched = line.line.unwrap_or_default();
+        // Columns count the file's bytes, which replaced bytes may shift.
+        let aligned = if self.printer.column {
+            aligned_matches(searched, bytes, &line.matches)
+        } else {
+            Cow::Borrowed(&line.matches[..])
+        };
+        for (span, aligned) in line.matches.iter().zip(aligned.iter()) {
             let text = &searched[span.start..span.end];
             self.printer
-                .only_match(out, path, line.index + 1, column + 1, text);
+                .only_match(out, path, line.index + 1, aligned.start + 1, text);
         }
     }
 
@@ -1785,7 +2245,7 @@ impl FileSearcher<'_> {
         &self,
         path: &[u8],
         laid: &Laid,
-        (raw, first_line): (&RawLines, usize),
+        (raw, first_line): (&mut RawLines, usize),
         progress: &mut Progress,
         out: &mut Vec<u8>,
     ) {
@@ -1797,55 +2257,80 @@ impl FileSearcher<'_> {
         if slots.is_empty() {
             return;
         }
-        let raw_line = |index: usize, line: Option<&str>| raw.get(index - first_line, line);
-        // Each slot's selected line, or the index of its context line; `None` for a gap.
-        let shown = |slot: &Slot| match *slot {
+        // Each slot's bytes with its selected line, or the index of its context line; `None` for
+        // a gap. Slots are to be shown in order.
+        let mut shown = |at: usize| match slots[at] {
             Slot::Gap => None,
-            Slot::Selected(position) => Some(Ok(&selected[position])),
+            Slot::Selected(position) => {
+                let line = &selected[position];
+                Some((raw.get(line.index - first_line, line.line), Ok(line)))
+            }
             Slot::Context(index) => {
+                raw.move_to(index - first_line, || {
+                    slots[at..].iter().find_map(|slot| match *slot {
+                        Slot::Selected(position) => {
+                            let line = &selected[position];
+                            Some((line.index - first_line, line.line?))
+                        }
+                        Slot::Gap | Slot::Context(_) => None,
+                    })
+                });
                 let found = past_max.binary_search_by_key(&index, |line| line.index);
-                Some(found.map(|position| &past_max[position]).map_err(|_| index))
+                let found = found.map(|position| &past_max[position]).map_err(|_| index);
+                Some((raw.get(index - first_line, None), found))
             }
         };
         if let Some(pretty) = self.pretty {
             // Pretty rows show text, so a CRLF line's `\r` is dropped instead of drawn.
-            let text_of = |index: usize| {
-                let bytes = raw_line(index, None);
-                String::from_utf8_lossy(bytes.strip_suffix(b"\r").unwrap_or(bytes))
-            };
-            let texts: Vec<Cow<str>> = (slots.iter())
-                .map(|slot| match shown(slot) {
-                    None => Cow::Borrowed(""),
-                    Some(Err(index)) => text_of(index),
-                    Some(Ok(line)) => line.line.map_or_else(|| text_of(line.index), Cow::Borrowed),
+            // Columns count the file's bytes, which replaced bytes may shift.
+            let texts: Vec<(Cow<str>, Option<usize>)> = (0..slots.len())
+                .map(|at| match shown(at) {
+                    None => (Cow::Borrowed(""), None),
+                    Some((bytes, Ok(line))) if line.line.is_some() => {
+                        let text = line.text();
+                        let aligned = aligned_matches(text.as_bytes(), bytes, &line.matches);
+                        let column = aligned.iter().map(|found| found.start + 1).min();
+                        (text, column)
+                    }
+                    Some((bytes, _)) => {
+                        let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+                        (String::from_utf8_lossy(bytes), None)
+                    }
                 })
                 .collect();
-            let rows: Vec<Row> = (slots.iter().zip(&texts))
-                .map(|(slot, text)| match shown(slot) {
-                    None => Row::Gap,
-                    Some(Err(index)) => Row::Context(index + 1, text),
-                    Some(Ok(line)) => Row::Selected(line.index + 1, text, line.matches),
+            let lines: Vec<Line> = (slots.iter().zip(&texts))
+                .filter_map(|(slot, (text, column))| {
+                    Some(match *slot {
+                        Slot::Gap => return None,
+                        // Lines past the limit of `-m` are not among those counted.
+                        Slot::Context(index) => Line::context(index + 1, text),
+                        Slot::Selected(position) => {
+                            let line = &selected[position];
+                            Line {
+                                column: *column,
+                                ..Line::selected(line.index + 1, text, &line.matches)
+                            }
+                        }
+                    })
                 })
                 .collect();
-            pretty.lines(out, path, &rows);
+            pretty.lines(out, path, &lines);
             return;
         }
         self.write_heading(path, progress, out);
-        for slot in slots {
-            match shown(slot) {
+        for at in 0..slots.len() {
+            match shown(at) {
                 None => self.printer.context_break(out),
-                Some(Err(index)) => {
-                    let bytes = raw_line(index, None);
+                Some((bytes, Err(index))) => {
                     self.printer
                         .line(out, path, index + 1, bytes, &[], CONTEXT_SEPARATOR);
                 }
-                Some(Ok(line)) if self.mode == Mode::OnlyMatching => {
-                    self.write_matches(path, line, raw_line(line.index, line.line), out);
+                Some((bytes, Ok(line))) if self.mode == Mode::OnlyMatching => {
+                    self.write_matches(path, line, bytes, out);
                 }
-                Some(Ok(line)) => {
-                    let bytes = raw_line(line.index, line.line);
+                Some((bytes, Ok(line))) => {
                     let highlights = line.line.map_or(Cow::Borrowed(&[][..]), |searched| {
-                        aligned_matches(searched.as_bytes(), bytes, line.matches)
+                        aligned_matches(searched, bytes, &line.matches)
                     });
                     self.printer.line(
                         out,
@@ -1860,39 +2345,86 @@ impl FileSearcher<'_> {
         }
     }
 
-    /// Searches a structured document; each match prints as `path:JQ_PATH:text`.
-    fn search_structured(
-        &self,
-        searcher: &Searcher,
-        path: &[u8],
-        text: &str,
-        out: &mut Vec<u8>,
-    ) -> Result<bool> {
-        let mut found = searcher.find_structured(text)?;
+    /// Searches a structured document; each match prints as `path:JQ_PATH:text`. Lines of JSON
+    /// that don't parse keep none of the others from printing.
+    fn search_structured(&self, path: &[u8], text: &str, out: &mut Vec<u8>) -> Result<bool> {
+        if matches!(self.mode, Mode::Count | Mode::CountMatches)
+            && self.tally.is_none()
+            && self.detail.is_none()
+            && self.pretty.is_none()
+            && self.each.is_empty()
+            && self.report.is_none()
+            && let Ok(count) = self.searcher_for(path, text)?.try_count(text)
+        {
+            return Ok(self.write_count(path, self.capped(count), out));
+        }
+        let (mut found, error) = self.find_structured(path, text)?;
         if let Some(max_count) = self.selection.max_count {
             found.truncate(max_count);
         }
+        let matched = self.write_structured(path, text, &found, out);
+        error.map_or(Ok(matched), Err)
+    }
+
+    /// Writes the matches `found` in a structured document, and returns whether the file
+    /// counts as a success.
+    fn write_structured(
+        &self,
+        path: &[u8],
+        text: &str,
+        found: &[StructuredMatch],
+        out: &mut Vec<u8>,
+    ) -> bool {
         if let Some(tally) = self.tally {
             tally.found(found.len(), found.iter().map(|item| item.pattern_index));
         }
         match self.mode {
             Mode::Quiet | Mode::FilesWithMatches | Mode::FilesWithoutMatch => {
-                Ok(self.write_presence(path, !found.is_empty(), out))
+                self.write_presence(path, !found.is_empty(), out)
             }
-            Mode::Count | Mode::CountMatches => Ok(self.write_count(path, found.len(), out)),
-            Mode::Lines | Mode::OnlyMatching if found.is_empty() => Ok(false),
+            Mode::Count | Mode::CountMatches => self.write_count(path, found.len(), out),
+            Mode::Lines | Mode::OnlyMatching if found.is_empty() => false,
             Mode::Lines | Mode::OnlyMatching => {
                 if let Some(pretty) = self.pretty {
-                    pretty.structured(out, path, text, &found);
-                    return Ok(true);
+                    let Ok(mode) = self.format_of(path, text) else {
+                        return false;
+                    };
+                    let compared = self.compared(path, text);
+                    let found = Found {
+                        text,
+                        mode,
+                        matches: found,
+                        fields: (compared.as_ref()).map(|(fields, found)| (*fields, &found[..])),
+                    };
+                    pretty.structured(out, path, found);
+                    return true;
                 }
                 self.printer.heading(out, path);
-                for item in &found {
-                    self.printer
-                        .structured(out, path, &item.path, item.node_text);
-                }
-                Ok(!found.is_empty())
+                self.write_values(path, (text, 0), found, out, |_| {});
+                true
             }
+        }
+    }
+
+    /// Writes the matches `found` in `text`, which follows `lines_before` lines of the file, as
+    /// the printer prints them, calling `written` with the length of `out` after each.
+    pub fn write_values(
+        &self,
+        path: &[u8],
+        (text, lines_before): (&str, usize),
+        found: &[StructuredMatch],
+        out: &mut Vec<u8>,
+        mut written: impl FnMut(usize),
+    ) {
+        let places =
+            (self.printer.line_number || self.printer.column).then(|| LineStarts::new(text));
+        for item in found {
+            let (line, column) = (places.as_ref()).map_or((0, 0), |lines| lines.place(item.start));
+            let place = (lines_before + line, column);
+            let value = single_line(item.node_text);
+            self.printer
+                .structured(out, path, place, &item.path, &value);
+            written(out.len());
         }
     }
 
@@ -1904,16 +2436,10 @@ impl FileSearcher<'_> {
     }
 
     /// Writes a count; zero counts print only with `--include-zero`, as in ripgrep.
-    fn write_count(&self, path: &[u8], count: usize, out: &mut Vec<u8>) -> bool {
+    pub fn write_count(&self, path: &[u8], count: usize, out: &mut Vec<u8>) -> bool {
         if count > 0 || self.include_zero {
             match self.pretty {
-                // Structured counts are always of matches, as documents have no lines.
-                Some(pretty) => pretty.count(
-                    out,
-                    path,
-                    count,
-                    self.mode == Mode::CountMatches || self.structured,
-                ),
+                Some(pretty) => pretty.count(out, path, count),
                 None => self.printer.count(out, path, count),
             }
         }
@@ -1921,7 +2447,7 @@ impl FileSearcher<'_> {
     }
 
     /// Writes the path for `-l` or `--files-without-match` and returns the file's success.
-    fn write_presence(&self, path: &[u8], found: bool, out: &mut Vec<u8>) -> bool {
+    pub fn write_presence(&self, path: &[u8], found: bool, out: &mut Vec<u8>) -> bool {
         let success = match self.mode {
             Mode::FilesWithoutMatch => !found,
             Mode::Lines
@@ -1941,50 +2467,87 @@ impl FileSearcher<'_> {
     }
 }
 
-/// `bytes` as text, with bytes that are not UTF-8 replaced. Validating with SIMD first keeps
-/// text that is already UTF-8, nearly all of it, from the slower lossy decoder.
-fn lossy_text(bytes: &[u8]) -> Cow<'_, str> {
-    match simdutf8::basic::from_utf8(bytes) {
-        Ok(text) => Cow::Borrowed(text),
-        Err(_) => String::from_utf8_lossy(bytes),
+/// Whether `text` starts like JSON documents: with an object, or an array that a TOML table's
+/// header isn't.
+fn starts_like_json(text: &str) -> bool {
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    match text.strip_prefix('[') {
+        Some(items) => {
+            items.trim_start().starts_with(['{', '[', '"', ']', '-']) || {
+                let item = items.trim_start();
+                item.starts_with(|first: char| first.is_ascii_digit())
+            }
+        }
+        None => text.starts_with('{'),
     }
+}
+
+/// `text` on one line: line breaks in `{...}` and `[...]` with the indentation after them
+/// become spaces, and other line breaks are written as `\n`.
+fn single_line(text: &str) -> Cow<'_, str> {
+    if !text.contains('\n') {
+        return Cow::Borrowed(text);
+    }
+    let encloses = |open, close| text.starts_with(open) && text.ends_with(close);
+    let lines = text.lines();
+    Cow::Owned(if encloses('{', '}') || encloses('[', ']') {
+        lines.map(str::trim).collect::<Vec<_>>().join(" ")
+    } else {
+        lines.collect::<Vec<_>>().join("\\n")
+    })
+}
+
+/// The lines among `lines` that `matched`, indexes in order, leaves out.
+fn unmatched<'a>(matched: impl Iterator<Item = usize>, lines: Range<usize>) -> Vec<Selected<'a>> {
+    let mut matched = matched.peekable();
+    lines
+        .filter(|index| {
+            while matched.next_if(|matched| matched < index).is_some() {}
+            matched.next_if_eq(index).is_none()
+        })
+        .map(|index| Selected {
+            index,
+            line: None,
+            matches: SmallVec::new(),
+        })
+        .collect()
 }
 
 /// Whether `found` spans all `len` bytes of its line's text, as `--line-regexp` selects.
-fn spans_line(found: &Match, len: usize) -> bool {
+pub fn spans_line(found: &Match, len: usize) -> bool {
     found.start == 0 && found.end == len
 }
 
-/// `matches`, offsets into `searched`, moved onto `raw`: the same line before invalid UTF-8
-/// was replaced. A match keeps its highlight where all text before or all text after it is
-/// unchanged.
-fn aligned_matches<'m>(searched: &[u8], raw: &[u8], matches: &'m [Match]) -> Cow<'m, [Match]> {
+/// `matches`, offsets into `searched`, moved onto `raw`: the same line before each invalid
+/// UTF-8 sequence was replaced.
+pub fn aligned_matches<'m>(searched: &[u8], raw: &[u8], matches: &'m [Match]) -> Cow<'m, [Match]> {
     if raw.starts_with(searched) {
         return Cow::Borrowed(matches);
     }
-    let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
-    let same_prefix = searched.iter().zip(raw).take_while(|(a, b)| a == b).count();
-    let same_suffix = (searched.iter().rev())
-        .zip(raw.iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let suffix_start = searched.len() - same_suffix;
+    // Where the text after each replacement starts, in `searched` and in `raw`.
+    let mut texts = vec![(0, 0)];
+    let (mut searched_end, mut raw_end) = (0, 0);
+    for chunk in raw
+        .utf8_chunks()
+        .filter(|chunk| !chunk.invalid().is_empty())
+    {
+        searched_end += chunk.valid().len() + char::REPLACEMENT_CHARACTER.len_utf8();
+        raw_end += chunk.valid().len() + chunk.invalid().len();
+        texts.push((searched_end, raw_end));
+    }
+    let moved = |at: usize| {
+        let next = texts.partition_point(|&(start, _)| start <= at);
+        let (searched_start, raw_start) = texts[next - 1];
+        // Fuzzy matches may start or end within a replacement, which stands for fewer bytes.
+        let next_start = texts.get(next).map_or(raw.len(), |&(_, start)| start);
+        (raw_start + at - searched_start).min(next_start)
+    };
     Cow::Owned(
-        matches
-            .iter()
-            .filter_map(|span| {
-                if span.end <= same_prefix {
-                    Some(*span)
-                } else if span.start >= suffix_start {
-                    // `raw.len() >= same_suffix`, so neither subtraction underflows.
-                    Some(Match {
-                        start: span.start + raw.len() - searched.len(),
-                        end: span.end + raw.len() - searched.len(),
-                        pattern_index: span.pattern_index,
-                    })
-                } else {
-                    None
-                }
+        (matches.iter())
+            .map(|found| Match {
+                start: moved(found.start),
+                end: moved(found.end),
+                pattern_index: found.pattern_index,
             })
             .collect(),
     )
@@ -1992,6 +2555,10 @@ fn aligned_matches<'m>(searched: &[u8], raw: &[u8], matches: &'m [Match]) -> Cow
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+    use std::path::Path;
+
+    use crate::cli::args::Args;
     use crate::cli::pieces::PIECE_LEN;
     use crate::{CaseMode, SearchConfig, SearchConfigBuilder};
 
@@ -2029,9 +2596,13 @@ mod tests {
             context,
             printer,
             pretty: None,
+            each: &[],
+            fields: None,
             tally: None,
             structured: false,
             formats: None,
+            detail: None,
+            report: None,
             line_local: true,
         }
     }
@@ -2164,13 +2735,16 @@ mod tests {
             end,
             pattern_index: 0,
         };
-        let searched = "caf\u{fffd} ERROR x".as_bytes();
-        let raw = b"caf\xe9 ERROR x\r";
-        let matches = [span(0, 3), span(7, 12), span(2, 5)];
+        let searched = "caf\u{fffd} ERROR \u{fffd}\u{fffd}x".as_bytes();
+        let raw = b"caf\xe9 ERROR \xe2\x82\xffx\r";
+        let matches = [span(0, 3), span(7, 12), span(2, 6), span(19, 20)];
 
         let aligned = aligned_matches(searched, raw, &matches);
 
-        assert_eq!(aligned.as_ref(), [span(0, 3), span(5, 10)]);
+        assert_eq!(
+            aligned.as_ref(),
+            [span(0, 3), span(5, 10), span(2, 4), span(14, 15)]
+        );
     }
 
     #[test]
@@ -2185,14 +2759,28 @@ mod tests {
             context: (0, 0),
             printer: PRINTER,
             pretty: None,
+            each: &[],
+            fields: None,
             tally: None,
             structured: false,
             formats: None,
+            detail: None,
+            report: None,
             line_local: true,
         };
         let (out, _) = search_whole(&files, b"caf\xe9 ERROR\r\nok\n", Binary::Search);
 
         assert_eq!(out, b"1:caf\xe9 ERROR\r\n");
+
+        let files = FileSearcher {
+            printer: Printer {
+                column: true,
+                ..PRINTER
+            },
+            ..files
+        };
+        let (out, _) = search_whole(&files, b"\xe9 ERROR \xe9\n", Binary::Search);
+        assert_eq!(out, b"1:3:\xe9 ERROR \xe9\n");
     }
 
     #[test]
@@ -2208,21 +2796,42 @@ mod tests {
             context: (0, 0),
             printer: PRINTER,
             pretty: Some(Pretty {
-                depth: crate::cli::style::Depth::None,
+                theme: &crate::cli::style::Theme::default(),
                 width: None,
-                patterns: 1,
+                several: true,
+                numbers: true,
+                columns: false,
+                headings: true,
                 values: None,
+                limit: crate::cli::pretty::Limit::Rows,
+                trim: false,
             }),
+            each: &[],
+            fields: None,
             tally: Some(&tally),
             structured: false,
             formats: None,
+            detail: None,
+            report: None,
             line_local: true,
         };
         let (out, _) = search_whole(&files, b"ok\r\nERROR one ERROR\r\n", Binary::Search);
 
         assert_eq!(
             String::from_utf8(out).expect("output should be UTF-8"),
-            "t  1 line \u{b7} 2 matches\n2 \u{258e} ERROR one ERROR\n"
+            "t  2 matches on 1 line\n  2 \u{258e} ERROR one ERROR\n"
+        );
+
+        let pretty = files.pretty.map(|pretty| Pretty {
+            columns: true,
+            ..pretty
+        });
+        let files = FileSearcher { pretty, ..files };
+        let (out, _) = search_whole(&files, b"\xe9 ERROR\n", Binary::Search);
+
+        assert_eq!(
+            String::from_utf8(out).expect("output should be UTF-8"),
+            "t  1 match\n1:3 \u{258e} \u{fffd} ERROR\n"
         );
     }
 
@@ -2253,10 +2862,11 @@ mod tests {
             name: b"t",
             reader: text,
             len: None,
-            path: None,
+            file: None,
             binary,
             piece_len,
             parallel: false,
+            live: false,
         };
         let mut out = Vec::new();
         let success = files
@@ -2277,11 +2887,12 @@ mod tests {
         let source = Source {
             name: b"t",
             len: Some(file.metadata().expect("the file has metadata").len()),
-            reader: file,
-            path: Some(path),
+            reader: &file,
+            file: Some(&file),
             binary,
             piece_len,
             parallel: true,
+            live: false,
         };
         let mut out = Vec::new();
         let success = on_threads(3, || {
@@ -2378,6 +2989,231 @@ mod tests {
         }
     }
 
+    /// `output` with the times in it, which differ from run to run, left out.
+    fn untimed(output: &[u8]) -> String {
+        let mut text = String::from_utf8_lossy(output).into_owned();
+        while let Some(start) = text.find("\"elapsed\"") {
+            let end = text[start..]
+                .find('}')
+                .map_or(text.len(), |at| start + at + 1);
+            text.replace_range(start..end, "");
+        }
+        text
+    }
+
+    #[test]
+    fn pieces_give_the_detailed_output_of_the_whole_text() {
+        let searcher =
+            Searcher::new(["hit"], SearchConfig::default()).expect("searcher should compile");
+        let text = long_text();
+        let file = temporary_file(&text);
+        let selections = [
+            SELECTION,
+            Selection {
+                invert: true,
+                ..SELECTION
+            },
+            Selection {
+                max_count: Some(5),
+                ..SELECTION
+            },
+        ];
+        let printer = Printer {
+            column: true,
+            with_filename: true,
+            ..PRINTER
+        };
+        let bare = Printer {
+            line_number: false,
+            heading: true,
+            ..printer
+        };
+        for flags in [
+            &["--json"][..],
+            &["--json", "-r", "<$1>"],
+            &["--vimgrep", "-b"],
+            &["-r", "$1\n$0"],
+            &["--passthru", "-b"],
+            &["--stats", "-M", "9", "--max-columns-preview"],
+        ] {
+            let args = Args::try_parse_from([&["byteseek"], flags, &["hit"]].concat())
+                .expect("the flags parse");
+            let args = args.detail().expect("the flags ask for detail");
+            let expressions = Some(vec!["h(i)t".to_owned()]);
+            let detail = Detail::new(args, expressions, (SearchConfig::default(), false))
+                .expect("the pattern compiles");
+            for (mode, selection, context, printer) in combinations_of(
+                &[Mode::Lines, Mode::OnlyMatching, Mode::CountMatches],
+                &selections,
+                &[printer, bare],
+            ) {
+                let context = if args.passthru { (0, 0) } else { context };
+                let files = FileSearcher {
+                    detail: Some(&detail),
+                    ..file_searcher(&searcher, (mode, selection), context, printer)
+                };
+                let (whole, success) = search_whole(&files, &text, Binary::Search);
+                let case = format!("{flags:?} {mode:?} {selection:?} {context:?} {printer:?}");
+                // What isn't read past `--max-count` is only known of an input with a length.
+                if selection.max_count.is_none() {
+                    for piece_len in [1, 700] {
+                        let (pieces, found) =
+                            search_in_pieces(&files, &text, Binary::Search, piece_len);
+                        assert_eq!(
+                            (untimed(&pieces), found),
+                            (untimed(&whole), success),
+                            "{case} in pieces of {piece_len}"
+                        );
+                    }
+                }
+                for piece_len in [60, 700] {
+                    let (parallel, found) =
+                        search_in_parallel(&files, file.path(), Binary::Search, piece_len);
+                    assert_eq!(
+                        (untimed(&parallel), found),
+                        (untimed(&whole), success),
+                        "{case} on threads in pieces of {piece_len}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Gives a line, then fails: a search that reads on after it has what it needs fails too.
+    struct OneLine(bool);
+
+    impl Read for OneLine {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if mem::replace(&mut self.0, true) {
+                return Err(io::Error::other("read past the first line"));
+            }
+            let line = b"a hit\n";
+            buffer[..line.len()].copy_from_slice(line);
+            Ok(line.len())
+        }
+    }
+
+    #[test]
+    fn detailed_output_comes_line_by_line_and_stops_reading_at_the_most_lines() {
+        let searcher =
+            Searcher::new(["hit"], SearchConfig::default()).expect("searcher should compile");
+        let args = Args::try_parse_from(["byteseek", "--vimgrep", "hit"]).expect("flags parse");
+        let args = args.detail().expect("the flags ask for detail");
+        let detail = Detail::new(
+            args,
+            Some(vec!["hit".to_owned()]),
+            (SearchConfig::default(), false),
+        )
+        .expect("the pattern compiles");
+        for max_count in [None, Some(1)] {
+            let selection = Selection {
+                max_count,
+                ..SELECTION
+            };
+            let files = FileSearcher {
+                detail: Some(&detail),
+                ..file_searcher(&searcher, (Mode::Lines, selection), (0, 0), PRINTER)
+            };
+            let source = Source {
+                name: b"t",
+                reader: OneLine(false),
+                len: None,
+                file: None,
+                binary: Binary::Notice,
+                piece_len: PIECE_LEN,
+                parallel: false,
+                live: true,
+            };
+            let mut emitted = Vec::new();
+            let mut emit = |bytes: &[u8]| {
+                emitted.extend_from_slice(bytes);
+                Ok(())
+            };
+
+            let searched = files.search_reader(source, &mut Vec::new(), Some(&mut emit));
+
+            assert_eq!(emitted, b"1:a hit\n");
+            assert_eq!(searched.is_ok(), max_count.is_some());
+        }
+    }
+
+    #[test]
+    fn matches_within_replacements_stay_in_the_bytes_replaced() {
+        let raw = b"a\xe6\x97b\xff";
+        let searched = String::from_utf8_lossy(raw);
+        let found = |start, end| Match {
+            start,
+            end,
+            pattern_index: 0,
+        };
+        for start in 0..=searched.len() {
+            for end in start..=searched.len() {
+                let aligned = aligned_matches(searched.as_bytes(), raw, &[found(start, end)])[0];
+
+                assert!(aligned.start <= aligned.end && aligned.end <= raw.len());
+            }
+        }
+        let whole = [found(0, 1), found(1, 4), found(4, 5), found(5, 8)];
+        let expected = [found(0, 1), found(1, 3), found(3, 4), found(4, 5)];
+        assert_eq!(
+            aligned_matches(searched.as_bytes(), raw, &whole)[..],
+            expected
+        );
+    }
+
+    #[test]
+    fn a_panic_on_a_thread_ends_the_search_of_the_others() {
+        let ended = thread::spawn(|| {
+            let file = tempfile::tempfile().expect("create a temporary file");
+            let (searching, left_output) = (AtomicBool::new(true), AtomicUsize::new(0));
+            let (spares, mut out) = (Mutex::default(), Vec::new());
+            let searcher =
+                Searcher::new(["hit"], SearchConfig::default()).expect("searcher should compile");
+            let files = file_searcher(&searcher, (Mode::Lines, SELECTION), (0, 0), PRINTER);
+            let assembly = Assembly::new(&files, (b"t", Binary::Search), &mut out, None);
+            let shared = Shared {
+                file: ParallelFile {
+                    name: b"t",
+                    file: &file,
+                    len: 2,
+                    binary: Binary::Search,
+                    piece_len: 1,
+                    threads: 2,
+                },
+                keep: 0,
+                numbering: Turns::new(
+                    Numbering {
+                        next_line: 0,
+                        first_lines: vec![0; 2],
+                    },
+                    2,
+                ),
+                output: Turns::new(
+                    Output {
+                        assembly,
+                        error: None,
+                    },
+                    2,
+                ),
+                searching: &searching,
+                left_output: &left_output,
+                spares: &spares,
+                ended: AtomicBool::new(false),
+            };
+            thread::scope(|scope| {
+                let shared = &shared;
+                scope.spawn(move || shared.take(&shared.output, 1, |_| false));
+                let panicked = scope.spawn(move || {
+                    let _guard = EndOnPanic(shared);
+                    panic!("a piece's search fails");
+                });
+                panicked.join().is_err()
+            })
+        });
+
+        assert!(ended.join().expect("the search ends"));
+    }
+
     /// Lines with matches of `hit` and `café` among invalid UTF-8, line feeds after carriage
     /// returns, and a last line without a line feed.
     fn mixed_text() -> Vec<u8> {
@@ -2402,14 +3238,8 @@ mod tests {
     #[test]
     fn bytes_format_like_their_decoded_text() {
         for pattern in ["hit", "caf\u{e9}", "CAF\u{e9}"] {
-            for (case_mode, whole_word) in [
-                (CaseMode::Sensitive, false),
-                (CaseMode::AsciiInsensitive, false),
-                (CaseMode::Sensitive, true),
-            ] {
-                let config = SearchConfig::builder()
-                    .case_mode(case_mode)
-                    .whole_word(whole_word);
+            for case_mode in [CaseMode::Sensitive, CaseMode::AsciiInsensitive] {
+                let config = SearchConfig::builder().case_mode(case_mode);
                 bytes_format_like_decoded_text_of(pattern, config);
             }
         }
@@ -2484,6 +3314,71 @@ mod tests {
                     "{pattern} {mode:?} {selection:?} {printer:?} on threads"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn context_of_lines_selected_from_bytes_prints_like_that_of_decoded_text() {
+        let config = SearchConfig::builder();
+        let from_bytes = Searcher::new(["hit"], config.build()).expect("searcher should compile");
+        // Overlapping matches keep this searcher on decoded text, with the same matches.
+        let decoded = Searcher::new(["hit", "absent"], config.overlapping(true).build())
+            .expect("searcher should compile");
+        let capped = Selection {
+            max_count: Some(3),
+            ..SELECTION
+        };
+        let whole_line = Selection {
+            whole_line: true,
+            ..SELECTION
+        };
+        let bare = Printer {
+            line_number: false,
+            ..PRINTER
+        };
+        let column = Printer {
+            column: true,
+            ..PRINTER
+        };
+        // Long enough for threads to share its search.
+        let long = [long_text().repeat(20), mixed_text()].concat();
+        for (mode, selection, context, printer) in combinations_of(
+            &[Mode::Lines, Mode::OnlyMatching],
+            &[SELECTION, capped, whole_line],
+            &[PRINTER, bare, column],
+        ) {
+            let expected = file_searcher(&decoded, (mode, selection), context, printer);
+            let files = file_searcher(&from_bytes, (mode, selection), context, printer);
+            for (text, piece_len) in [
+                (&mixed_text(), 1),
+                (&mixed_text(), 60),
+                (&long, 700),
+                (&long, PIECE_LEN),
+            ] {
+                assert_eq!(
+                    search_in_pieces(&files, text, Binary::Notice, piece_len),
+                    search_whole(&expected, text, Binary::Notice),
+                    "{mode:?} {selection:?} {context:?} {printer:?} in pieces of {piece_len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn whole_words_are_never_found_next_to_bytes_that_are_not_utf8() {
+        let config = SearchConfig::builder().whole_word(true).build();
+        let searcher = Searcher::new(["hit"], config).expect("searcher should compile");
+        let columns = Printer {
+            column: true,
+            ..PRINTER
+        };
+        for printer in [PRINTER, columns] {
+            let files = file_searcher(&searcher, (Mode::Lines, SELECTION), (0, 0), printer);
+
+            let (out, _) = search_whole(&files, b"\xffhit\nhit\xc3\n\xff hit\n", Binary::Search);
+
+            let column = if printer.column { "3:" } else { "" };
+            assert_eq!(out, [b"3:", column.as_bytes(), b"\xff hit\n"].concat());
         }
     }
 
@@ -2722,12 +3617,13 @@ mod tests {
         let len = file.metadata().expect("the file has metadata").len();
         let source = Source {
             name: b"t",
-            reader: file,
+            reader: &file,
             len: Some(len),
-            path: Some(path),
+            file: Some(&file),
             binary,
             piece_len: 64 * 1024,
             parallel: true,
+            live: false,
         };
         let (mut emitted, mut writes) = (Vec::new(), 0);
         let mut emit = |bytes: &[u8]| {

@@ -9,6 +9,9 @@ from ._byteseek import (
     Searcher,
     StructuredFileMatchResult,
     StructuredMatch,
+    dumps,
+    loads,
+    pdumps,
 )
 from ._enums import (
     CaseMode,
@@ -32,4 +35,7 @@ __all__ = [
     "StructuredMatchKind",
     "StructuredMode",
     "StructuredPredicateHandling",
+    "dumps",
+    "loads",
+    "pdumps",
 ]

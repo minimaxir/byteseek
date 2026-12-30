@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use memchr::memchr;
+use memchr::{memchr, memrchr};
 
 use crate::line_end_from;
 
@@ -56,6 +56,19 @@ pub(crate) fn next_line_content<const TABS: bool>(
 #[inline]
 pub(super) fn count_indent(bytes: &[u8], pos: usize) -> usize {
     skip_spaces(bytes, pos) - pos
+}
+
+/// Returns the start of the last content line before the line at `line_start`.
+pub(super) fn previous_content_line(bytes: &[u8], line_start: usize) -> Option<usize> {
+    let mut end = line_start;
+    while end > 0 {
+        let start = memrchr(b'\n', &bytes[..end - 1]).map_or(0, |newline| newline + 1);
+        if !matches!(bytes[skip_spaces(bytes, start)], b'\n' | b'#') {
+            return Some(start);
+        }
+        end = start;
+    }
+    None
 }
 
 /// Returns the line start following `pos`, or the input length at EOF.

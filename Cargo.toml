@@ -30,27 +30,35 @@ default = ["cli"]
 cli = [
     "dep:anyhow",
     "dep:clap",
+    "dep:encoding_rs",
     "dep:gethostname",
     "dep:jiff",
-    "dep:regex-syntax",
     "dep:simdutf8",
+    "dep:rustix",
+    "dep:terminal-colorsaurus",
     "dep:terminal_size",
     "dep:tracing",
     "dep:tracing-subscriber",
     "dep:unicode-width",
 ]
 # The Python package ships the command line as its `byteseek` console script.
-python = ["cli", "dep:pyo3", "dep:serde"]
+python = ["cli", "dep:fast-float2", "dep:pyo3"]
 
 [dependencies]
 aho-corasick = "1.1.5"
 anyhow = { version = "1.0.104", optional = true }
+# Decodes YAML !!binary scalars.
+base64 = "0.22.1"
 # Splits bytes that need not be UTF-8 into lines; `ignore` already builds it.
 bstr = { version = "1.14.0", default-features = false, features = ["std"] }
 clap = { version = "4.6.9", features = [
     "derive",
     "wrap_help",
 ], optional = true }
+# Reads UTF-16 and other encodings that files are in.
+encoding_rs = { version = "0.8.35", optional = true }
+# Correctly rounded decimal floats without serde_json's slower roundtrip path.
+fast-float2 = { version = "0.2.4", optional = true }
 # Names this machine in the `file://` hyperlinks of `--pretty`, as terminals expect.
 gethostname = { version = "1.1.0", optional = true }
 grep-matcher = "0.1.10"
@@ -66,22 +74,28 @@ jiff = { version = "1.0.2", optional = true, default-features = false, features 
     "tz-system",
     "tzdb-zoneinfo",
 ] }
-json-spanned-value = "0.2.2"
 libyaml-safer = "0.3.0"
 memchr = "2.8.3"
+# Safe 16-byte SIMD masks for JSON string and whitespace scanning.
+wide = "1.8.0"
 # The stable ABI lets one wheel per platform serve Python 3.11 and newer.
 pyo3 = { version = "0.29.3", optional = true, features = ["abi3-py311"] }
 rayon = "1.12.0"
-# Tells regular expressions that are plain literals, like `foo\.bar`, from the rest.
-regex-syntax = { version = "0.8.12", optional = true }
-# Reads JSON values into Python objects in one pass, for `StructuredMatch.value()`.
-serde = { version = "1.0.229", optional = true }
-serde_json = "1.0.154"
+# Matches regular expressions, telling which of several patterns matched, and finds those that
+# are plain literals, like `foo\.bar`; `grep-regex` already builds both.
+regex-automata = "0.4.19"
+regex-syntax = "0.8.12"
+# Reads JSON values into Python objects in one pass, for `StructuredMatch.value()`, tells which
+# lines of JSON Lines parse, and what is wrong with the others.
+serde = "1.0.229"
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 # Checks searched text is UTF-8 with SIMD, many times faster than `std` on ASCII.
 simdutf8 = { version = "0.1.5", optional = true }
 smallvec = { version = "1.15.1", features = ["union"] }
 # Moves deep parses and visits onto a heap stack segment when a thread's stack runs low.
 stacker = "0.1.25"
+# Asks the terminal for its background and text colors, which `--pretty` fits its own to.
+terminal-colorsaurus = { version = "1.0.3", optional = true }
 terminal_size = { version = "0.4.4", optional = true }
 thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["parsing"] }
@@ -91,7 +105,6 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
     "fmt",
     "std",
 ], optional = true }
-triple_accel = "0.4.0"
 unicode-width = { version = "0.2.3", optional = true }
 
 [target.'cfg(windows)'.dependencies]
@@ -112,12 +125,29 @@ required-features = ["cli"]
 codegen-units = 1
 lto = "fat"
 
+[target.'cfg(unix)'.dependencies]
+# Tells whether this process may ask the terminal anything, which a background job may not.
+rustix = { version = "1", optional = true, features = ["process", "stdio", "termios"] }
+
 [dev-dependencies]
+# TOML parsers that reading values is compared with.
+basic-toml = "0.1.10"
 criterion = { version = "0.8.2", features = ["html_reports"] }
 grep-searcher = "0.1.18"
+indexmap = { version = "2.13.0", features = ["serde"] }
 # Tracks the peak of allocated bytes for the memory comparison benchmark.
 peakmem-alloc = "0.3.0"
+serde = { version = "1.0.229", features = ["derive"] }
+# YAML parsers that reading values is compared with.
+serde-saphyr = "3.2.0"
+serde_norway = "0.9.42"
+serde_yaml_ng = "0.10.0"
+# JSON parser that reading values is compared with.
+sonic-rs = "0.5.12"
 tempfile = "3.27.0"
+toml = "1.2.3"
+# Searches with tables of edits, which fuzzy search is compared with.
+triple_accel = "0.4.0"
 # Reports the peak resident set size of the command-line tools the benchmarks run.
 wait4 = "0.2.0"
 
@@ -167,4 +197,16 @@ harness = false
 
 [[bench]]
 name = "holmes_comparison"
+harness = false
+
+[[bench]]
+name = "json_values_comparison"
+harness = false
+
+[[bench]]
+name = "toml_values_comparison"
+harness = false
+
+[[bench]]
+name = "yaml_values_comparison"
 harness = false

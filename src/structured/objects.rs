@@ -17,15 +17,15 @@ fn shared_hasher() -> DefaultHashBuilder {
 /// A clause's first satisfying scalar span within one object.
 type ClauseSpan = Option<(usize, usize)>;
 
-/// Per-object clause states for one predicate pattern, keyed by object path.
+/// Per-object clause states for one predicate pattern, keyed by object identity.
 ///
-/// Object paths live in one byte arena and are indexed by a hash table of object ids, so
-/// recording a hit allocates nothing per object. Objects are kept in first-hit order.
+/// Keys live in one byte arena and are indexed by a hash table of object ids, so recording a hit
+/// allocates nothing per object. Objects are kept in first-hit order.
 pub(super) struct PredicateObjects {
     clause_count: usize,
     hasher: DefaultHashBuilder,
     index: HashTable<u32>,
-    /// Concatenated object paths; object `i` spans `path_ends[i - 1]..path_ends[i]`.
+    /// Concatenated object keys; object `i` spans `path_ends[i - 1]..path_ends[i]`.
     paths: Vec<u8>,
     path_ends: Vec<usize>,
     /// Hash of each object path, kept so merging tables and growing the index never rehash.
@@ -68,24 +68,24 @@ impl PredicateObjects {
         &paths[start..path_ends[object]]
     }
 
-    /// Records `span` for `clause_index` of the object at `object_path` unless that clause
+    /// Records `span` for `clause_index` of the object at `object_key` unless that clause
     /// already holds an earlier span.
-    pub(super) fn record(&mut self, object_path: &[u8], clause_index: usize, span: (usize, usize)) {
-        let object = self.object_id(object_path);
+    pub(super) fn record(&mut self, object_key: &[u8], clause_index: usize, span: (usize, usize)) {
+        let object = self.object_id(object_key);
         self.spans[object * self.clause_count + clause_index].get_or_insert(span);
     }
 
-    fn object_id(&mut self, object_path: &[u8]) -> usize {
+    fn object_id(&mut self, object_key: &[u8]) -> usize {
         // Clauses of one object are usually visited consecutively; skip hashing for them.
         if let Some(last) = self.path_ends.len().checked_sub(1)
-            && Self::path(&self.paths, &self.path_ends, last) == object_path
+            && Self::path(&self.paths, &self.path_ends, last) == object_key
         {
             return last;
         }
-        self.object_id_with_hash(object_path, self.hasher.hash_one(object_path))
+        self.object_id_with_hash(object_key, self.hasher.hash_one(object_key))
     }
 
-    fn object_id_with_hash(&mut self, object_path: &[u8], hash: u64) -> usize {
+    fn object_id_with_hash(&mut self, object_key: &[u8], hash: u64) -> usize {
         let Self {
             index,
             paths,
@@ -96,13 +96,13 @@ impl PredicateObjects {
             ..
         } = self;
         if let Some(&object) = index.find(hash, |&object| {
-            Self::path(paths, path_ends, object as usize) == object_path
+            Self::path(paths, path_ends, object as usize) == object_key
         }) {
             return object as usize;
         }
 
         let object = path_ends.len();
-        paths.extend_from_slice(object_path);
+        paths.extend_from_slice(object_key);
         path_ends.push(paths.len());
         path_hashes.push(hash);
         spans.resize(spans.len() + *clause_count, None);
@@ -132,8 +132,8 @@ impl PredicateObjects {
     /// recorded here.
     pub(super) fn absorb(&mut self, later: Self) {
         for (object, clause_spans) in later.spans.chunks_exact(later.clause_count).enumerate() {
-            let object_path = Self::path(&later.paths, &later.path_ends, object);
-            let merged = self.object_id_with_hash(object_path, later.path_hashes[object]);
+            let object_key = Self::path(&later.paths, &later.path_ends, object);
+            let merged = self.object_id_with_hash(object_key, later.path_hashes[object]);
             let merged_spans = &mut self.spans[merged * self.clause_count..][..self.clause_count];
             for (merged_span, span) in merged_spans.iter_mut().zip(clause_spans) {
                 if let Some(span) = *span {
@@ -143,7 +143,7 @@ impl PredicateObjects {
         }
     }
 
-    /// Maps `(object_path, first_clause_span)` of every object whose clauses all hold a span,
+    /// Maps `(object_key, first_clause_span)` of every object whose clauses all hold a span,
     /// in first-hit order, in parallel for large tables.
     pub(super) fn map_complete<T: Send>(
         &self,

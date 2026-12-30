@@ -17,7 +17,7 @@ const MIN_GROUP_LEN: usize = 16 * 1024;
 const GROUPS_PER_THREAD: usize = 8;
 
 /// A recursive scalar scan whose results can be split across array elements.
-pub(super) trait SplitScan: Sync {
+pub(crate) trait SplitScan: Sync {
     type State: Send;
 
     /// Whether the scan reads paths; if not, array elements are neither counted nor added
@@ -117,7 +117,7 @@ pub(super) fn split_scan<S: SplitScan>(bytes: &[u8], scan: &S) -> Vec<S::State> 
     let pos = skip_ws(bytes, 0);
     match bytes.get(pos) {
         Some(b'[') => {
-            scan_array_split(bytes, scan, pos, 0, &mut path, &mut states);
+            split_array(bytes, scan, pos, 0, &mut path, &mut states);
         }
         Some(b'{') if !scan.skips_container(pos, None, 0) => {
             // Mirrors the sequential object loop, including stopping at a malformed member.
@@ -127,7 +127,7 @@ pub(super) fn split_scan<S: SplitScan>(bytes: &[u8], scan: &S) -> Vec<S::State> 
                 let path_len = path.len();
                 append_json_key_segment(&mut path, bytes, key_start, key_end);
                 i = if bytes.get(i) == Some(&b'[') {
-                    scan_array_split(bytes, scan, i, 1, &mut path, &mut states)
+                    split_array(bytes, scan, i, 1, &mut path, &mut states)
                 } else {
                     let state = states.last_mut().expect("states start non-empty");
                     scan.scan(state, i, 1, &mut path)
@@ -156,7 +156,7 @@ pub(super) fn split_scan<S: SplitScan>(bytes: &[u8], scan: &S) -> Vec<S::State> 
 /// A group is kept only if the previous group ended exactly at its start after the expected
 /// number of elements. From the first group that breaks this chain, the rest of the array is
 /// rescanned sequentially.
-fn scan_array_split<S: SplitScan>(
+pub(crate) fn split_array<S: SplitScan>(
     bytes: &[u8],
     scan: &S,
     pos: usize,

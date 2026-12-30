@@ -1,186 +1,230 @@
-use smallvec::SmallVec;
+use std::cmp::Reverse;
 
-use super::{BooleanClause, CompiledBooleanPattern, Expr};
+use super::parser::ParsedExpr;
 
-/// Most clauses a query is expanded into for line counting. Each clause is another haystack
-/// search, so larger expansions are evaluated as written instead.
-const MAX_CLAUSES: usize = 64;
+/// A query with its negations pushed down to its terms, by De Morgan's laws.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Formula {
+    Term {
+        term: usize,
+        negated: bool,
+    },
+    /// Holds when every member does if `all`, and when any does otherwise. Members of a query
+    /// are never groups of the same kind.
+    Group {
+        all: bool,
+        members: Vec<Self>,
+    },
+}
 
-impl<T> Expr<T> {
-    pub(super) fn try_map<U, E>(
-        self,
-        map_literal: &mut impl FnMut(T) -> Result<U, E>,
-    ) -> Result<Expr<U>, E> {
-        Ok(match self {
-            Self::Literal(value) => Expr::Literal(map_literal(value)?),
-            Self::Not(expr) => Expr::Not(Box::new((*expr).try_map(map_literal)?)),
-            Self::And(left, right) => Expr::And(
-                Box::new((*left).try_map(map_literal)?),
-                Box::new((*right).try_map(map_literal)?),
-            ),
-            Self::Or(left, right) => Expr::Or(
-                Box::new((*left).try_map(map_literal)?),
-                Box::new((*right).try_map(map_literal)?),
-            ),
+impl Formula {
+    /// Converts `parsed`, or its negation when `negated`, numbering its terms with `intern`.
+    pub(super) fn new<E>(
+        parsed: ParsedExpr,
+        negated: bool,
+        intern: &mut impl FnMut(String) -> Result<usize, E>,
+    ) -> Result<Self, E> {
+        let (all, left, right) = match parsed {
+            ParsedExpr::Literal(text) => {
+                let term = intern(text)?;
+                return Ok(Self::Term { term, negated });
+            }
+            ParsedExpr::Not(operand) => return Self::new(*operand, !negated, intern),
+            ParsedExpr::And(left, right) => (!negated, left, right),
+            ParsedExpr::Or(left, right) => (negated, left, right),
+        };
+        let mut members = Self::new(*left, negated, intern)?.into_members(all);
+        members.extend(Self::new(*right, negated, intern)?.into_members(all));
+        Ok(Self::Group { all, members })
+    }
+
+    fn into_members(self, of_all: bool) -> Vec<Self> {
+        match self {
+            Self::Group { all, members } if all == of_all => members,
+            Self::Term { .. } | Self::Group { .. } => vec![self],
+        }
+    }
+
+    /// Orders the members of each group for [`Self::holds`] to be decided early: likely false
+    /// ones first where all must hold, and likely true ones first where any must.
+    pub(super) fn order_members(&mut self, term_lengths: &[usize]) {
+        if let Self::Group { all, members } = self {
+            members
+                .iter_mut()
+                .for_each(|it| it.order_members(term_lengths));
+            // Few lines have a given term, and fewer a long one. The groups in a group are of
+            // the other kind, so they hold more often than a term where all must, and less
+            // often where any must.
+            members.sort_by_key(|member| match (member, *all) {
+                (Self::Term { term, negated }, true) => {
+                    (if *negated { 2 } else { 0 }, Reverse(term_lengths[*term]))
+                }
+                (Self::Group { .. }, true) => (1, Reverse(0)),
+                (Self::Term { negated: true, .. }, false) => (0, Reverse(0)),
+                (Self::Term { term, .. }, false) => (1, Reverse(usize::MAX - term_lengths[*term])),
+                (Self::Group { .. }, false) => (2, Reverse(0)),
+            });
+        }
+    }
+
+    /// What is left to evaluate where `known` is present, in the order for a formula of its
+    /// own. A group without members is left if nothing is: it holds if all of them must.
+    pub(super) fn given(&self, known: usize, term_lengths: &[usize]) -> Self {
+        let mut left = match self {
+            Self::Term { term, negated } if *term == known => Self::Group {
+                all: !*negated,
+                members: Vec::new(),
+            },
+            Self::Term { .. } => self.clone(),
+            Self::Group { all, members } => {
+                let mut left = Vec::with_capacity(members.len());
+                for member in members {
+                    match member.given(known, term_lengths) {
+                        Self::Group {
+                            all: holds,
+                            members,
+                        } if members.is_empty() => {
+                            if holds != *all {
+                                return Self::Group {
+                                    all: holds,
+                                    members,
+                                };
+                            }
+                        }
+                        member => left.extend(member.into_members(*all)),
+                    }
+                }
+                match <[Self; 1]>::try_from(left) {
+                    Ok([only]) => only,
+                    Err(members) => Self::Group { all: *all, members },
+                }
+            }
+        };
+        left.order_members(term_lengths);
+        left
+    }
+
+    /// Evaluates the formula, asking `is_present` only for the terms that can still decide it.
+    pub(super) fn holds(&self, is_present: &mut impl FnMut(usize) -> bool) -> bool {
+        match self {
+            Self::Term { term, negated } => is_present(*term) != *negated,
+            Self::Group { all: true, members } => members.iter().all(|it| it.holds(is_present)),
+            Self::Group {
+                all: false,
+                members,
+            } => members.iter().any(|it| it.holds(is_present)),
+        }
+    }
+
+    /// Finds sets of terms of which every text needs one for the formula to come out as
+    /// `outcome`. There are none if a text without terms does. `prune` drops sets as they
+    /// multiply.
+    pub(super) fn needed_terms(
+        &self,
+        outcome: bool,
+        prune: &impl Fn(&mut Vec<Vec<usize>>),
+    ) -> Vec<Vec<usize>> {
+        match self {
+            Self::Term { term, negated } if *negated != outcome => vec![vec![*term]],
+            Self::Term { .. } => Vec::new(),
+            Self::Group { all, members } => Self::group_needs(*all, members, outcome, prune),
+        }
+    }
+
+    /// [`Self::needed_terms`] of a group.
+    pub(super) fn group_needs(
+        all: bool,
+        members: &[Self],
+        outcome: bool,
+        prune: &impl Fn(&mut Vec<Vec<usize>>),
+    ) -> Vec<Vec<usize>> {
+        let mut needs = members.iter().map(|it| it.needed_terms(outcome, prune));
+        if all == outcome {
+            // Every member must come out this way, so the needs of any one will do.
+            let mut sets = needs.flatten().collect();
+            prune(&mut sets);
+            return sets;
+        }
+        let mut unions = vec![Vec::new()];
+        while !unions.is_empty()
+            && let Some(sets) = needs.next()
+        {
+            unions = (unions.iter())
+                .flat_map(|union| sets.iter().map(|set| [union.as_slice(), set].concat()))
+                .collect();
+            prune(&mut unions);
+        }
+        unions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boolean_query::parser::parse_query;
+
+    /// Parses `query`, numbering its terms by their letters from `a` on.
+    fn formula(query: &str) -> Formula {
+        parse_query(query, 0, &mut |term: String| {
+            usize::from(term.as_bytes()[0] - b'a')
         })
+        .expect("test queries are valid")
     }
-}
 
-impl Expr<usize> {
-    /// Marks the terms under an even number of `NOT`s, which count toward a match, when
-    /// `positive`; `marks` is indexed by term.
-    pub(super) fn mark_positive_terms(&self, positive: bool, marks: &mut [bool]) {
-        match self {
-            Self::Literal(index) => marks[*index] |= positive,
-            Self::Not(expr) => expr.mark_positive_terms(!positive, marks),
-            Self::And(left, right) | Self::Or(left, right) => {
-                left.mark_positive_terms(positive, marks);
-                right.mark_positive_terms(positive, marks);
+    #[test]
+    fn negations_reach_terms_and_like_groups_merge() {
+        assert_eq!(formula("NOT (NOT a)"), formula("a"));
+        assert_eq!(formula("NOT (a AND NOT b)"), formula("NOT a OR b"));
+        assert_eq!(
+            formula("NOT (a OR (b OR NOT c))"),
+            Formula::Group {
+                all: true,
+                members: [(0, true), (1, true), (2, false)]
+                    .map(|(term, negated)| Formula::Term { term, negated })
+                    .to_vec(),
             }
-        }
+        );
     }
 
-    pub(super) fn evaluate(&self, present_terms: &[bool]) -> bool {
-        self.evaluate_with(&mut |index| present_terms.get(index).copied().unwrap_or(false))
-    }
+    #[test]
+    fn what_is_left_given_a_term_holds_where_the_formula_does() {
+        let lengths = [3; 5];
+        let queries = [
+            "a",
+            "NOT a",
+            "a AND b",
+            "a OR b",
+            "NOT a AND b",
+            "((a AND b) OR (c AND d)) AND e",
+            "((a AND b) OR (c AND NOT a)) AND NOT d",
+            "(a OR b) AND (c OR (a AND NOT d)) OR e",
+        ];
+        for query in queries {
+            let whole = formula(query);
+            for known in 0..5 {
+                let left = whole.given(known, &lengths);
+                for present in (0..32_u32).filter(|present| present >> known & 1 == 1) {
+                    let mut has = |term: usize| present >> term & 1 == 1;
+                    let expected = whole.holds(&mut has);
+                    let holds = left.holds(&mut |term| {
+                        assert_ne!(term, known, "{query}");
+                        has(term)
+                    });
 
-    /// One traversal supports eager presence bits and lazily resolved, cached terms.
-    #[inline]
-    pub(super) fn evaluate_with(&self, resolve: &mut impl FnMut(usize) -> bool) -> bool {
-        match self {
-            Self::Literal(index) => resolve(*index),
-            Self::Not(expr) => !expr.evaluate_with(resolve),
-            Self::And(left, right) => left.evaluate_with(resolve) && right.evaluate_with(resolve),
-            Self::Or(left, right) => left.evaluate_with(resolve) || right.evaluate_with(resolve),
-        }
-    }
-
-    fn clauses(&self) -> Option<Vec<BooleanClause>> {
-        match self {
-            Self::Literal(index) => {
-                let mut positive_terms = SmallVec::new();
-                positive_terms.push(*index);
-                Some(vec![BooleanClause {
-                    positive_terms,
-                    negative_terms: SmallVec::new(),
-                }])
-            }
-            Self::Not(expr) => match expr.as_ref() {
-                Self::Literal(index) => {
-                    let mut negative_terms = SmallVec::new();
-                    negative_terms.push(*index);
-                    Some(vec![BooleanClause {
-                        positive_terms: SmallVec::new(),
-                        negative_terms,
-                    }])
+                    assert_eq!(holds, expected, "{query} given {known} of {present:b}");
                 }
-                Self::Not(_) | Self::And(_, _) | Self::Or(_, _) => None,
-            },
-            Self::And(left, right) => {
-                let left_clauses = left.clauses()?;
-                let right_clauses = right.clauses()?;
-                // Clauses multiply, so a short query can expand past what fits in memory.
-                let clause_count = left_clauses.len() * right_clauses.len();
-                if clause_count > MAX_CLAUSES {
-                    return None;
-                }
-                let mut clauses = Vec::with_capacity(clause_count);
-                for left_clause in &left_clauses {
-                    for right_clause in &right_clauses {
-                        let mut positive_terms = left_clause.positive_terms.clone();
-                        append_unique(
-                            &mut positive_terms,
-                            right_clause.positive_terms.iter().copied(),
-                        );
-
-                        let mut negative_terms = left_clause.negative_terms.clone();
-                        append_unique(
-                            &mut negative_terms,
-                            right_clause.negative_terms.iter().copied(),
-                        );
-
-                        clauses.push(BooleanClause {
-                            positive_terms,
-                            negative_terms,
-                        });
-                    }
-                }
-                Some(clauses)
-            }
-            Self::Or(left, right) => {
-                let mut clauses = left.clauses()?;
-                clauses.extend(right.clauses()?);
-                (clauses.len() <= MAX_CLAUSES).then_some(clauses)
             }
         }
     }
 
-    fn prefilter_terms(&self, term_lengths: &[usize]) -> Option<Vec<usize>> {
-        match self {
-            Self::Literal(index) => Some(vec![*index]),
-            Self::Not(_) => None,
-            Self::And(left, right) => match (
-                left.prefilter_terms(term_lengths),
-                right.prefilter_terms(term_lengths),
-            ) {
-                (Some(left_terms), Some(right_terms)) => {
-                    let left_weight = prefilter_weight(left_terms.as_slice(), term_lengths);
-                    let right_weight = prefilter_weight(right_terms.as_slice(), term_lengths);
-                    if left_weight <= right_weight {
-                        Some(left_terms)
-                    } else {
-                        Some(right_terms)
-                    }
-                }
-                (Some(terms), None) | (None, Some(terms)) => Some(terms),
-                (None, None) => None,
-            },
-            Self::Or(left, right) => {
-                let mut left_terms = left.prefilter_terms(term_lengths)?;
-                append_unique(&mut left_terms, right.prefilter_terms(term_lengths)?);
-                Some(left_terms)
-            }
-        }
+    #[test]
+    fn needed_terms_are_ones_every_line_of_an_outcome_has() {
+        let needs = |query, outcome| formula(query).needed_terms(outcome, &|_| ());
+
+        assert_eq!(needs("a AND b AND NOT c", true), [[0], [1]]);
+        assert_eq!(needs("(a AND b) OR c", true), [[0, 2], [1, 2]]);
+        // A line without terms holds, so no term is needed to.
+        assert!(needs("a OR NOT b", true).is_empty());
+        assert_eq!(needs("a OR NOT b", false), [[1]]);
     }
-}
-
-pub(super) fn collect_line_count_clauses(
-    patterns: &[CompiledBooleanPattern],
-) -> Option<Vec<BooleanClause>> {
-    let mut clauses = Vec::new();
-    for pattern in patterns {
-        clauses.extend(pattern.expression.clauses()?);
-    }
-    Some(clauses)
-}
-
-pub(super) fn collect_prefilter_terms(
-    patterns: &[CompiledBooleanPattern],
-    term_lengths: &[usize],
-) -> Vec<usize> {
-    let mut prefilter_terms = Vec::new();
-
-    for pattern in patterns {
-        if let Some(pattern_terms) = pattern.expression.prefilter_terms(term_lengths) {
-            append_unique(&mut prefilter_terms, pattern_terms);
-        }
-    }
-
-    prefilter_terms
-}
-
-/// Extends either an inline SmallVec or a Vec, preserving first-occurrence order.
-fn append_unique(
-    terms: &mut (impl AsRef<[usize]> + Extend<usize>),
-    additions: impl IntoIterator<Item = usize>,
-) {
-    for term in additions {
-        if !terms.as_ref().contains(&term) {
-            terms.extend(std::iter::once(term));
-        }
-    }
-}
-
-fn prefilter_weight(terms: &[usize], term_lengths: &[usize]) -> usize {
-    terms.iter().copied().map(|index| term_lengths[index]).sum()
 }
